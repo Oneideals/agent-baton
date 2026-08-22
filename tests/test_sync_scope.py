@@ -1,0 +1,114 @@
+"""定时器同步的提交范围与提交信息。
+
+后果 1:定时器不得替人提交源码。
+后果 2:提交信息必须跟着提交内容走,不能一律 wip/[TODO]。
+后果 3:定时器不得动人的暂存区(否则 add 与 commit 之间会被截胡)。
+"""
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
+import baton_core as hc
+
+
+def git(project, *args, **kw):
+    return subprocess.run(["git", "-C", str(project), *args],
+                          capture_output=True, text=True, check=False, **kw)
+
+
+class SyncScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-scope-test-")
+        self.home = pathlib.Path(self.tmp.name)
+        self.store = hc.Store(self.home / ".agent-baton")
+        self.project = self.home / "repo"
+        self.project.mkdir()
+        git(self.project, "init", "-q")
+        git(self.project, "config", "user.email", "test@example.com")
+        git(self.project, "config", "user.name", "Test")
+        (self.project / "a.txt").write_text("one\n")
+        git(self.project, "add", "a.txt")
+        git(self.project, "commit", "-qm", "init")
+        self.store.register_project(self.project)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def committed_files(self):
+        """最新提交里都有哪些文件。仓库只有 init 提交时返回空集。"""
+        out = git(self.project, "show", "--name-only", "--pretty=format:", "HEAD").stdout
+        return {l.strip() for l in out.splitlines() if l.strip()}
+
+    # ---- 后果 1:半成品不得被自动发布 ----
+
+    def test_timer_does_not_commit_source_files(self):
+        """排除:沿用 add -A 的实现 —— 那正是把未完成源码推上远端的那条路径。"""
+        (self.project / "half_done.py").write_text("def broken(:\n")
+        (self.project / "a.txt").write_text("edited but not ready\n")
+
+        self.store.sync_all_projects_git(push=False)
+
+        self.assertNotIn("half_done.py", self.committed_files())
+        self.assertNotIn("a.txt", self.committed_files())
+        dirty = git(self.project, "status", "--porcelain").stdout
+        self.assertIn("half_done.py", dirty, "源码应当仍留在工作区")
+
+    def test_manual_sync_still_commits_source(self):
+        """反向:显式的单项目 sync-git 是人主动发起的,必须照旧提交源码。
+        少了这条,后果 1 的修复可以退化成"什么都不提交"而测试全绿。"""
+        (self.project / "feature.py").write_text("def ok():\n    return 1\n")
+
+        res = self.store.git_sync(self.project, tool="claude",
+                                  summary="add feature", push=False)
+
+        self.assertTrue(res["committed"], res)
+        self.assertIn("feature.py", self.committed_files())
+
+    # ---- 后果 3:不得动人的暂存区 ----
+
+    def test_timer_leaves_staged_index_untouched(self):
+        """排除:用 add + commit 而非 commit --only 的实现 —— 它会把人已经
+        暂存好的文件一并带走,等于把后果 1 换个形式重演。"""
+        (self.project / "staged.py").write_text("ready\n")
+        git(self.project, "add", "staged.py")
+
+        self.store.sync_all_projects_git(push=False)
+
+        staged = git(self.project, "diff", "--cached", "--name-only").stdout
+        self.assertIn("staged.py", staged, "人暂存的文件被定时器动了")
+        self.assertNotIn("staged.py", self.committed_files())
+
+    # ---- 后果 2:信息跟着内容走 ----
+
+    def test_manual_sync_without_open_issues_is_not_labelled_wip(self):
+        """排除:靠 summary 字符串嗅探判定"自动"的实现 —— sync-git 的默认
+        summary 恰好是 'sync project progress',于是人工同步也被打成 wip/[TODO]。"""
+        (self.project / "feature.py").write_text("done\n")
+
+        self.store.git_sync(self.project, tool="claude",
+                            summary="sync project progress", push=False)
+
+        msg = git(self.project, "log", "-1", "--pretty=%B").stdout
+        self.assertNotIn("wip(", msg)
+        self.assertNotIn("[TODO]", msg)
+
+    def test_open_issue_still_produces_todo(self):
+        """反向:真有未决问题时 [TODO] 必须还在,否则"去掉 wip"会顺手
+        把真正的待办标记也一并删掉。"""
+        self.store.start(self.project, "claude", "t", ["a.txt"], session_id="s1")
+        (self.project / "a.txt").write_text("changed\n")
+        self.store.finish(self.project, "claude", "partial", "s1",
+                          issues=[{"id": "x", "status": "open", "text": "还没写测试"}],
+                          push=False)
+
+        self.store.git_sync(self.project, tool="claude", summary="partial", push=False)
+
+        msg = git(self.project, "log", "-1", "--pretty=%B").stdout
+        self.assertIn("[TODO]", msg)
+
+
+if __name__ == "__main__":
+    unittest.main()
