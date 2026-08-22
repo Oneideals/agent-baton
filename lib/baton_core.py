@@ -24,6 +24,16 @@ ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
 LEASE_HOURS = 4
+# baton 自己写出的只读投影。它们不是项目的工作成果,不该被计入工作区变更 ——
+# 否则投影会报告自己造成的变动,且 state 永远翻不回 clean。
+# git 对未跟踪目录是整体折叠上报的(?? .agent-baton/),不会逐个列出里面的文件,
+# 所以这里必须同时匹配目录形式与文件形式。
+BATON_META_PATHS = ("PROGRESS.md", ".agent-baton", ".agent-baton.md")
+
+
+def _is_baton_meta(path: str) -> bool:
+    p = (path or "").rstrip("/")
+    return any(p == m or p.startswith(m + "/") for m in BATON_META_PATHS)
 CATEGORY_LABELS = {
     "preference": "偏好",
     "decision": "决策",
@@ -408,6 +418,7 @@ class Store:
                 elif record == "!":
                     changes.append({"status": "!!", "path": item[2:]})
                 i += 1
+            changes = [c for c in changes if not _is_baton_meta(c.get("path"))]
             return {"state": "dirty" if changes else "clean", "head": head.stdout.strip(), "branch": branch.stdout.strip(), "changes": changes}
         except (IndexError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
             return {"state": "unknown", "error": str(exc)}

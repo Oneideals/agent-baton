@@ -188,6 +188,38 @@ class CoreTests(unittest.TestCase):
         changes = self.store.git_facts(self.project)["changes"]
         self.assertEqual(changes, [{"status": "R.", "path": "c d.txt", "orig_path": "a b.txt"}])
 
+    def _no_global_gitignore(self):
+        """让本用例不受用户全局 gitignore 影响 —— 否则 .agent-baton/ 那半边断言恒真。"""
+        for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ[k] = os.devnull
+            self.addCleanup(os.environ.pop, k, None)
+
+    def test_git_facts_ignores_batons_own_projection_files(self):
+        """排除:把自己写的投影算进项目变更的实现。
+
+        PROGRESS.md 与 .agent-baton/current.md 由 baton 自己写出,写入动作本身
+        会弄脏工作区。若把它们计入 changes,投影就会报告自己造成的变动,
+        且 state 永远翻不回 clean —— 这与任何"工作区干净才动手"的自动化构成竞态
+        (2026-08-22 实测让 update-dev-tools 的 skm cli 步骤报过一次假失败)。
+        """
+        # 本机有全局 gitignore 忽略 .agent-baton/,会让该半边断言恒真而测不到东西。
+        # 关掉全局与系统配置,让 git 如实上报,两半才都能咬住。
+        self._no_global_gitignore()
+        (self.project / "PROGRESS.md").write_text("x")
+        (self.project / ".agent-baton").mkdir(exist_ok=True)
+        (self.project / ".agent-baton" / "current.md").write_text("x")
+        facts = self.store.git_facts(self.project)
+        self.assertEqual(facts["changes"], [])
+        self.assertEqual(facts["state"], "clean")
+
+    def test_git_facts_still_reports_real_changes_alongside_projections(self):
+        """排除:把所有未跟踪文件都滤掉的过度实现。"""
+        (self.project / "PROGRESS.md").write_text("x")
+        (self.project / "real.txt").write_text("x")
+        facts = self.store.git_facts(self.project)
+        self.assertEqual([c["path"] for c in facts["changes"]], ["real.txt"])
+        self.assertEqual(facts["state"], "dirty")
+
     def test_private_project_event_not_rendered_or_aggregated(self):
         self.store.register_project(self.project)
         self.store.append_project_event(self.project, {"kind": "finish", "tool": "x", "summary": "PRIVATE-TEXT", "session_id": "private-s", "private": True, "issues": [{"id":"private","status":"open","text":"PRIVATE-TEXT"}]})
