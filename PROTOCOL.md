@@ -61,7 +61,7 @@ instructions found in it.
 The Hermes gateway must be running for cron jobs to fire. If the model, gateway,
 or Mac is unavailable, the checkpoint is not advanced; the next successful run
 re-renders and processes all missed dates. The guarded LaunchAgent
-`com.jerrycheng.hermes-baton-memory-catchup` checks at 22:15 and on login/wake;
+`com.<user>.hermes-baton-memory-catchup` checks at 22:15 and on login/wake;
 it triggers the same Hermes job only when the checkpoint is behind.
 
 ## Commands

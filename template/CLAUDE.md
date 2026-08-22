@@ -2,7 +2,7 @@
 
 This template is no longer copied into repositories automatically.
 
-Global protocol: `/Users/jerrycheng/.agent-baton/PROTOCOL.md`
+Global protocol: `~/.agent-baton/PROTOCOL.md`
 
 Before substantive tasks, use `baton recall [query]` or `baton recall --project <root> [query]` to retrieve only relevant long-term memory.
 

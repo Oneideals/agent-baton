@@ -1,74 +1,187 @@
-# Agent Baton v2.2
+# Agent Baton
 
-Cross-tool coordination for Claude, Codex, Hermes, Grok, and OpenCode.
+跨工具的作业协调与长期记忆，供 Claude Code、Codex、Hermes、Grok、OpenCode 等多个 AI CLI 共享同一份状态。
 
-Formerly known as `agent-handoff` / `handoff`. Renamed to avoid clashing with the conversation skill named `handoff`.
+零外部依赖，纯 Python 3 标准库。
 
-## Storage
+---
 
-- `projects.json`: explicit project registry
-- `workbench.jsonl`: non-project file events
-- `<project>/PROGRESS.md`: root project progress and agent handover status (with `[DONE]` & `[TODO]`)
-- `<project>/.agent-baton/events.jsonl`: append-only project events (raw store, mode 0600)
-- `<project>/.agent-baton/current.md`: generated project status; private events excluded
-- `views/overview.md`: generated central overview; private events excluded
-- `archive/`: archived workbench events
-- `backups/`: migration backups
-- `/Volumes/External/同步空间/Obsidian/AI-Agents-Memory/`: Obsidian daily reviews and active long-term memory index
+## 1. 它解决什么问题
 
-## Commands
+当你在同一台机器上用多个 AI CLI 干活时，会遇到三件事：
+
+**互相踩。** 两个工具同时改同一批文件，谁都不知道对方在动。Git 只在冲突发生后告诉你，不会提前拦。
+
+**上下文不共享。** Codex 里做过的决定，Claude 下次开会话完全不知道。每个工具都从零开始。
+
+**结论会丢。** 排查了两小时得出的结论，写在某次会话里，那次会话关掉就没了。
+
+Baton 用三个机制对应这三件事：
+
+| 机制 | 命令 | 作用 |
+| --- | --- | --- |
+| **租约（lease）** | `start` / `heartbeat` / `finish` | 动手前登记要改哪些文件；他人重叠时直接拒绝 |
+| **事件（event）** | `workbench` / `resolve` | 追加式记录改了什么、为什么；不可篡改 |
+| **记忆（memory）** | `remember` / `recall` | 按 key 存可复用结论，跨工具、跨会话检索 |
+
+---
+
+## 2. 安装
 
 ```bash
-baton init <project>
-baton status <project>
-baton start --project <project> --tool <tool> --summary <task> --session <id> --file <path>
-baton heartbeat --project <project> --tool <tool> --session <id>
-baton finish --project <project> --tool <tool> --session <id> --summary <result> --issue 'id:open:text' [--push]
-baton sync-git [project] [--all] [--tool <tool>] [--summary <text>] [--no-push]
-baton abort --project <project> --tool <tool> --session <id> --summary <reason>
-baton resolve <issue-id> --project <project> --tool <tool> --text <resolution>
-baton workbench --tool <tool> --file <absolute-path> --summary <change> [--private]
-baton remember --tool <tool> --key <key> --category <category> --text <fact> [--project <project>]
-baton recall [query] [--project <project>] [--category <category>] [--limit 20]
-baton review [--date yesterday] [--vault <path>] [--timezone Asia/Shanghai]
-baton overview
+git clone https://github.com/Oneideals/agent-baton.git ~/.agent-baton
+ln -s ~/.agent-baton/bin/baton ~/.local/bin/baton
 baton doctor
-baton archive --retain 500
 ```
 
-Deprecated aliases: `handoff` / `handoff-init` forward to `baton` / `baton init`.
+需要 Python 3.11+ 与 git。`doctor` 会检查存储可写、锁可用、注册表可解析。
 
-The periodic renderer is read-only with respect to Git worktrees and tool-native memories.
+---
 
-## Long-term memory
-
-BATON status events and durable memory serve different purposes:
-
-- status events answer who is changing what, what finished, and what remains open;
-- `remember` records a small reusable fact under a stable key and scope;
-- `recall` returns active global memories plus project memories without loading the full vault;
-- reusing a key updates it, while `--status superseded` invalidates it without rewriting history;
-- `review` writes a human-auditable daily digest and current memory index to Obsidian.
-
-Categories are `preference`, `decision`, `plan`, `project`, `progress`, and `lesson`.
-Private events and memories are intentionally excluded from Obsidian projections.
-
-The Hermes cron job `baton-memory-review` runs at 22:00 Asia/Shanghai. Its
-deterministic precheck renders missed BATON dates into Obsidian, then Hermes
-uses the provider and default model currently configured in Hermes to promote
-only durable facts through `baton remember`. The previous completed date is
-re-read once so events written after 22:00 are reconciled. The checkpoint
-advances only after the semantic pass and index refresh succeed, so an
-unavailable model, stopped gateway, sleeping Mac, or powered-off Mac is
-recovered on a later successful run. A checkpoint-guarded LaunchAgent checks at
-22:15 and on login/wake, and invokes the same Hermes job only when a catch-up is
-needed. The review uses BATON summaries, not raw conversation transcripts.
-
-Operational checks:
+## 3. 五分钟上手
 
 ```bash
-hermes gateway status
-hermes cron status
-hermes cron list
-hermes cron runs --limit 10
+# 在 Git 项目里干活 —— 先登记租约
+baton start --project ~/code/myapp --tool claude --session fix-auth \
+  --summary '修复登录态过期后的静默失败' \
+  --file ~/code/myapp/src/auth.py
+
+# 超过 4 小时的作业必须发心跳续期（见 §5 的坑）
+baton heartbeat --project ~/code/myapp --tool claude --session fix-auth
+
+# 收尾，可带未解决问题
+baton finish --project ~/code/myapp --tool claude --session fix-auth \
+  --summary '根因是刷新令牌被并发请求覆盖；已加互斥' \
+  --issue 'retry-backoff:open:重试退避仍是固定间隔'
+
+# 不在 Git 项目里的改动（改 dotfiles、系统脚本等）
+baton workbench --tool claude --file ~/.zshrc --summary '加 PATH 前缀避免 npm 全局包被覆盖'
+
+# 存一条可复用结论
+baton remember --tool claude --key npm-prefix-collision --category lesson \
+  --text 'npm 全局前缀与 nvm default 冲突时，postinstall 会抢改 ~/.local/bin 软链'
+
+# 下次开工先查
+baton recall npm
 ```
+
+---
+
+## 4. 命令参考
+
+### 项目作业
+
+```bash
+baton init <project>                     # 显式注册 Git 项目，不改工作树
+baton status <project>                   # 查活跃租约、未决问题、git 事实
+baton start --project P --tool T --session S --summary '...' --file F [--file F2 ...]
+baton heartbeat --project P --tool T --session S
+baton finish --project P --tool T --session S --summary '...' [--issue 'id:open:text'] [--push]
+baton abort --project P --tool T --session S --summary '<中断原因>'
+baton resolve <issue-id> --project P --tool T --text '<如何解决的>'
+baton sync-git [project] [--all] [--no-push]   # 提交 PROGRESS.md 与改动并推送
+```
+
+### 非项目文件
+
+```bash
+baton workbench --tool T --file /abs/path --summary '...' [--private]
+```
+
+### 长期记忆
+
+```bash
+baton remember --tool T --key <稳定key> --category <decision|lesson|plan|preference|progress|project> \
+  --text '<事实>' [--project P] [--status superseded] [--verified] [--private]
+baton recall [query] [--project P] [--category C] [--limit 20]
+```
+
+同 key 再次 `remember` 会覆盖旧值。判定为错误的记忆用 `--status superseded` 作废，而不是删除——作废保留了「曾经这样认为」的记录。
+
+### 运维
+
+```bash
+baton overview      # 生成跨项目总览
+baton doctor        # 健康检查
+baton archive --retain 500
+baton review [--date yesterday] [--vault <path>]   # 渲染每日复盘到 Obsidian
+```
+
+---
+
+## 5. 必须知道的行为
+
+### 租约 4 小时后自动过期
+
+`lib/baton_core.py` 顶部 `LEASE_HOURS = 4`。超过该时限且期间**没有 heartbeat 事件**的租约不再计入活跃集。
+
+表现具有欺骗性：`baton start` 正常返回 session id，四小时后 `baton status` 报 `active-leases: 0`，随后 `baton finish` 以 `no active lease` 失败。
+
+**长作业必须周期性发心跳**，否则租约静默失效，你以为受保护实际没有。
+
+### 租约按文件重叠判定
+
+`start` 会拒绝与现有活跃租约有文件交集的请求：
+
+```
+ERROR: active baton lease overlaps requested files
+```
+
+这是设计如此。撞上了应当停下来协调，或改用独立的 git worktree。
+
+### 敏感内容会被拦
+
+`summary` 与记忆文本里禁止出现密钥、token、cookie、完整命令输出与隐藏推理。`sync-git` 在提交前会过滤命中密钥模式的暂存文件。敏感元数据用 `--private` 标记，它不会出现在生成的视图里。
+
+### PROGRESS.md 是只读投影
+
+它由 baton 生成，不要手改——下次同步会被覆盖。它也**不会**把自己算作项目变更（否则写入动作本身会让 `Git State` 永远停在 `dirty`）。
+
+---
+
+## 6. 存储布局
+
+```
+~/.agent-baton/
+├── projects.json                    显式项目注册表
+├── workbench.jsonl                  非项目文件事件
+├── views/overview.md                生成的跨项目总览
+├── archive/                         归档的 workbench 事件
+└── backups/                         迁移备份
+
+<project>/
+├── PROGRESS.md                      只读投影：进度、租约、未决问题
+└── .agent-baton/
+    ├── events.jsonl                 追加式原始事件（0600）
+    └── current.md                   生成的项目状态（不含 private 事件）
+```
+
+`events.jsonl` 是唯一的真相源，其余都是可再生的投影。建议把 `.agent-baton/` 与 `PROGRESS.md` 都加进 `.gitignore`——源数据不入库，由它生成的报告也没有理由入库。
+
+---
+
+## 7. 设计取舍
+
+**追加式而非可变。** 事件只追加不修改，所以历史不会被悄悄改写。`current.md` 与 `PROGRESS.md` 随时可从 `events.jsonl` 重建。
+
+**租约是建议性的，不是强制锁。** 它拦不住绕过 baton 直接改文件的工具，目标是让「有人正在改这批文件」这件事可见。
+
+**记忆按 key 而非按时间。** 同一件事的最新认知覆盖旧的，避免 recall 时拿到互相矛盾的多个版本。
+
+---
+
+## 8. 兼容性说明
+
+旧名 `agent-handoff` / `handoff` 的入口仍然存在并转发到 `baton`，仅为兼容历史配置。新代码请一律用 `baton`。
+
+注意：某些 AI CLI 里有个叫 `handoff` 的会话技能（写临时交接文档），与本项目无关。改名正是为了消除这个歧义。
+
+---
+
+## 9. 协议
+
+多 agent 协作的完整约定见 [`PROTOCOL.md`](PROTOCOL.md)——包括何时登记租约、摘要里写什么不写什么、以及跨工具接力的规范。
+
+## 10. 许可
+
+MIT

@@ -183,7 +183,9 @@ def main(argv: List[str] = None) -> int:
 
     x = sub.add_parser("review", help="render a daily BATON review and memory index into Obsidian")
     x.add_argument("--date", default="yesterday")
-    x.add_argument("--vault", default=os.environ.get("BATON_MEMORY_VAULT", "/Volumes/External/同步空间/Obsidian/AI-Agents-Memory"))
+    # 默认值不写死任何人的机器路径;用 BATON_MEMORY_VAULT 指定,未设时落到家目录下
+    x.add_argument("--vault", default=os.environ.get(
+        "BATON_MEMORY_VAULT", os.path.expanduser("~/.agent-baton/memory")))
     x.add_argument("--timezone", default="Asia/Shanghai")
     x.add_argument("--json", action="store_true")
 
