@@ -1,0 +1,5 @@
+#!/bin/bash
+if [[ -t 2 ]]; then
+  echo "[deprecated] 'handoff-init' renamed to 'baton-init'. Forwarding..." >&2
+fi
+exec "$HOME/.agent-baton/bin/baton" init "${1:-.}"

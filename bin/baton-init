@@ -1,0 +1,4 @@
+#!/bin/bash
+# Compatibility entrypoint. Explicit registration only; never modifies the Git worktree.
+set -e
+exec "$HOME/.agent-baton/bin/baton" init "${1:-.}"

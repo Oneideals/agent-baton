@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Cross-tool baton v2 CLI."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import sys
+from typing import Dict, List
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "lib"))
+from baton_core import ActiveLeaseError, MEMORY_CATEGORIES, MEMORY_STATES, Store, atomic_write, now_utc
+
+
+def store() -> Store:
+    return Store(pathlib.Path(os.environ.get("AGENT_BATON_HOME", "~/.agent-baton")).expanduser())
+
+
+def issue_arg(value: str) -> Dict[str, str]:
+    parts = value.split(":", 2)
+    if len(parts) != 3 or parts[1] not in ("open", "resolved", "superseded"):
+        raise argparse.ArgumentTypeError("issue format: ID:open|resolved|superseded:TEXT")
+    return {"id": parts[0], "status": parts[1], "text": parts[2]}
+
+
+def print_status(status: Dict) -> None:
+    print(f"project: {status['project']}")
+    git = status["git"]
+    print(f"git: {git.get('state')} branch={git.get('branch','?')} head={git.get('head','?')}")
+    if git.get("error"):
+        print(f"git-error: {git['error']}")
+    for change in git.get("changes", []):
+        print(f"  {change['status']} {change['path']}")
+    print(f"active-leases: {len(status['active_leases'])}")
+    for lease in status["active_leases"]:
+        print(f"  {lease.get('tool')} {lease.get('session_id')} {lease.get('summary')} files={','.join(lease.get('files',[]))}")
+    print(f"open-issues: {len(status['open_issues'])}")
+    for issue in status["open_issues"]:
+        print(f"  {issue.get('id')}: {issue.get('text')}")
+    print(f"events: {status['events']}")
+
+
+def print_memories(memories: List[Dict]) -> None:
+    if not memories:
+        print("no matching memory")
+        return
+    for event in memories:
+        scope = event.get("project") or "global"
+        verified = "verified" if event.get("verified") else "recorded"
+        print(f"[{event.get('category')}] {event.get('memory_key')} ({scope}, {verified}, {event.get('ts')})")
+        print(f"  {event.get('summary', '')}")
+        print(f"  source={event.get('tool', '?')}/{event.get('id', '?')}")
+
+
+def legacy_timestamp(raw: str) -> str:
+    try:
+        value = raw.strip().replace(" ", "T")
+        parsed = __import__("datetime").datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=__import__("datetime").timezone.utc)
+        return parsed.astimezone(__import__("datetime").timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (TypeError, ValueError):
+        return now_utc()
+
+
+def migrate_markdown(root: pathlib.Path, st: Store) -> int:
+    count = 0
+    prior = st.read_jsonl(root / ".agent-baton" / "events.jsonl")
+    existing_hashes = {e.get("legacy_hash") for e in prior}
+    existing_sources = {e.get("legacy_source") for e in prior}
+    for log in sorted(root.glob(".agent-baton/*.md")):
+        if log.name == "current.md":
+            continue
+        text = log.read_text(encoding="utf-8", errors="replace")
+        digest = __import__("hashlib").sha256(text.encode("utf-8")).hexdigest()
+        if digest in existing_hashes or str(log) in existing_sources:
+            continue
+        tool = "unknown"
+        timestamp = now_utc()
+        for line in text.splitlines():
+            if line.startswith("tool:"):
+                tool = line.split(":", 1)[1].strip()
+            elif line.startswith("time:"):
+                raw = line.split(":", 1)[1].strip()
+                timestamp = legacy_timestamp(raw)
+        files = []
+        for line in text.splitlines():
+            if line.startswith("|") and not line.startswith("|---"):
+                cells = [x.strip() for x in line.strip("|").split("|")]
+                if cells and cells[0] != "文件":
+                    files.append(cells[0])
+        st.append_project_event(root, {
+            "kind": "import", "tool": tool, "ts": timestamp,
+            "summary": f"Imported legacy baton log: {log.name}",
+            "files": files, "legacy_source": str(log), "legacy_hash": digest,
+            "narrative": text[:4000],
+            "verified": False,
+        })
+        count += 1
+    return count
+
+
+def main(argv: List[str] = None) -> int:
+    p = argparse.ArgumentParser(prog="baton")
+    p.add_argument("--version", action="version", version="baton 2.2")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    x = sub.add_parser("init", help="explicitly register a Git project; does not modify the worktree")
+    x.add_argument("path", nargs="?", default=".")
+
+    x = sub.add_parser("status")
+    x.add_argument("path", nargs="?", default=".")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("start")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--summary", required=True)
+    x.add_argument("--file", action="append", default=[])
+    x.add_argument("--session")
+
+    x = sub.add_parser("finish")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--summary", required=True)
+    x.add_argument("--session", required=True)
+    x.add_argument("--issue", action="append", default=[], type=issue_arg)
+    x.add_argument("--push", action="store_true", help="automatically stage, commit, and push to GitHub")
+
+    x = sub.add_parser("heartbeat")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--session", required=True)
+    x.add_argument("--summary", default="active")
+
+    x = sub.add_parser("abort")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--session", required=True)
+    x.add_argument("--summary", required=True)
+
+    x = sub.add_parser("resolve")
+    x.add_argument("issue_id")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--text", required=True)
+    x.add_argument("--session")
+
+    x = sub.add_parser("sync-git", help="commit PROGRESS.md and changes and push to GitHub")
+    x.add_argument("path", nargs="?", default=".")
+    x.add_argument("--tool", default="agent")
+    x.add_argument("--summary", default="sync project progress")
+    x.add_argument("--all", action="store_true", help="sync all registered projects")
+    x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("workbench")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--summary", required=True)
+    x.add_argument("--file", action="append", default=[])
+    x.add_argument("--private", action="store_true")
+
+    x = sub.add_parser("remember", help="record or supersede a scoped long-term memory")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--key", required=True)
+    x.add_argument("--category", required=True, choices=sorted(MEMORY_CATEGORIES))
+    x.add_argument("--text", required=True)
+    x.add_argument("--project")
+    x.add_argument("--file", action="append", default=[])
+    x.add_argument("--status", choices=sorted(MEMORY_STATES), default="active")
+    x.add_argument("--verified", action="store_true")
+    x.add_argument("--private", action="store_true")
+
+    x = sub.add_parser("recall", help="retrieve active long-term memories by scope and query")
+    x.add_argument("query", nargs="?", default="")
+    x.add_argument("--project")
+    x.add_argument("--category", choices=sorted(MEMORY_CATEGORIES))
+    x.add_argument("--limit", type=int, default=20)
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("review", help="render a daily BATON review and memory index into Obsidian")
+    x.add_argument("--date", default="yesterday")
+    x.add_argument("--vault", default=os.environ.get("BATON_MEMORY_VAULT", "/Volumes/External/同步空间/Obsidian/AI-Agents-Memory"))
+    x.add_argument("--timezone", default="Asia/Shanghai")
+    x.add_argument("--json", action="store_true")
+
+    sub.add_parser("overview")
+    sub.add_parser("doctor")
+    x = sub.add_parser("archive")
+    x.add_argument("--retain", type=int, default=500)
+    x = sub.add_parser("migrate")
+    x.add_argument("path", nargs="?", default=".")
+
+    args = p.parse_args(argv)
+    st = store()
+    try:
+        if args.command == "init":
+            root = st.register_project(pathlib.Path(args.path))
+            print(f"registered: {root}")
+        elif args.command == "status":
+            status = st.project_status(pathlib.Path(args.path))
+            print(json.dumps(status, ensure_ascii=False, indent=2) if args.json else "", end="") if args.json else print_status(status)
+        elif args.command == "start":
+            event = st.start(pathlib.Path(args.project), args.tool, args.summary, args.file, args.session)
+            print(event["session_id"])
+        elif args.command == "finish":
+            event = st.finish(pathlib.Path(args.project), args.tool, args.summary, args.session, args.issue, push=args.push)
+            print(event["id"])
+            if args.push and event.get("git_sync"):
+                gs = event["git_sync"]
+                if gs.get("committed"):
+                    print(f"git: committed {gs.get('commit')}")
+                if gs.get("pushed"):
+                    print(f"git: pushed to {gs.get('branch')}")
+                if gs.get("push_error"):
+                    print(f"git-warning: {gs.get('push_error')}", file=sys.stderr)
+        elif args.command == "heartbeat":
+            print(st.heartbeat(pathlib.Path(args.project), args.tool, args.session, args.summary)["id"])
+        elif args.command == "abort":
+            print(st.abort(pathlib.Path(args.project), args.tool, args.session, args.summary)["id"])
+        elif args.command == "resolve":
+            print(st.resolve(pathlib.Path(args.project), args.tool, args.issue_id, args.text, args.session)["id"])
+        elif args.command == "sync-git":
+            if args.all:
+                results = st.sync_all_projects_git(push=args.push)
+                if args.json:
+                    print(json.dumps(results, ensure_ascii=False, indent=2))
+                else:
+                    for r in results:
+                        c = f"commit={r.get('commit')}" if r.get("committed") else "clean"
+                        p = "pushed" if r.get("pushed") else ("push-error" if r.get("push_error") else "not-pushed")
+                        print(f"- {r['project']}: {c}, {p}")
+            else:
+                res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    c = f"commit={res.get('commit')}" if res.get("committed") else "clean"
+                    p = "pushed" if res.get("pushed") else ("push-error: " + str(res.get("push_error")) if res.get("push_error") else "not-pushed")
+                    print(f"git-sync: {res['project']} ({c}, {p})")
+        elif args.command == "workbench":
+            print(st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})["id"])
+        elif args.command == "remember":
+            project = pathlib.Path(args.project) if args.project else None
+            event = st.remember(
+                args.tool, args.key, args.category, args.text,
+                project=project, files=args.file, status=args.status,
+                verified=args.verified, private=args.private,
+            )
+            print(event["id"])
+        elif args.command == "recall":
+            project = pathlib.Path(args.project) if args.project else None
+            memories = st.recall(args.query, project=project, category=args.category, limit=args.limit)
+            if args.json:
+                print(json.dumps(memories, ensure_ascii=False, indent=2))
+            else:
+                print_memories(memories)
+        elif args.command == "review":
+            result = st.review_memory(pathlib.Path(args.vault), date=args.date, timezone=args.timezone)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(result["daily"])
+                all_page = pathlib.Path(result["pages"][0]).read_text()
+                print(all_page)
+                print(result["landing"])
+        elif args.command == "overview":
+            print(st.write_overview())
+        elif args.command == "doctor":
+            problems = st.doctor()
+            if problems:
+                print("\n".join(f"ERROR {x}" for x in problems))
+                return 1
+            print("OK")
+        elif args.command == "archive":
+            print(st.archive(args.retain))
+        elif args.command == "migrate":
+            root = st.register_project(pathlib.Path(args.path))
+            print(migrate_markdown(root, st))
+        return 0
+    except (ValueError, ActiveLeaseError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

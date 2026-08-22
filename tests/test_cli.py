@@ -1,0 +1,119 @@
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin" / "baton"
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-cli-test-")
+        self.home = pathlib.Path(self.tmp.name)
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.repo, check=True)
+        (self.repo / "a").write_text("x")
+        subprocess.run(["git", "add", "a"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=self.repo, check=True)
+        self.env = dict(os.environ, AGENT_BATON_HOME=str(self.home / ".agent-baton"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run([str(CLI), *args], env=self.env, capture_output=True, text=True)
+
+    def test_cli_init_and_status(self):
+        r = self.run_cli("init", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.repo / "AGENTS.md").exists())
+        r = self.run_cli("status", str(self.repo), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["git"]["state"], "clean")
+
+    def test_cli_start_finish_resolve(self):
+        self.run_cli("init", str(self.repo))
+        r = self.run_cli("start", "--project", str(self.repo), "--tool", "claude", "--summary", "edit", "--file", "a", "--session", "s1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "s1")
+        (self.repo / "a").write_text("y")
+        r = self.run_cli("finish", "--project", str(self.repo), "--tool", "claude", "--summary", "partial", "--session", "s1", "--issue", "todo:open:add test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_cli("resolve", "todo", "--project", str(self.repo), "--tool", "hermes", "--text", "done")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        status = json.loads(self.run_cli("status", str(self.repo), "--json").stdout)
+        self.assertEqual(status["open_issues"], [])
+
+    def test_cli_workbench_private_and_overview(self):
+        self.run_cli("workbench", "--tool", "codex", "--summary", "visible", "--file", "/tmp/x")
+        self.run_cli("workbench", "--tool", "codex", "--summary", "hidden", "--private")
+        r = self.run_cli("overview")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = pathlib.Path(r.stdout.strip()).read_text()
+        self.assertIn("visible", text)
+        self.assertNotIn("hidden", text)
+
+    def test_doctor_fails_on_malformed_jsonl(self):
+        home = pathlib.Path(self.env["AGENT_BATON_HOME"])
+        home.mkdir(parents=True)
+        (home / "workbench.jsonl").write_text("bad\n")
+        r = self.run_cli("doctor")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("malformed", r.stdout)
+
+    def test_migrate_is_idempotent_and_skips_current_view(self):
+        self.run_cli("init", str(self.repo))
+        d = self.repo / ".agent-baton"; d.mkdir()
+        (d / "old.md").write_text("tool: claude\ntime: 2026-07-16 12:00\n\n## 改动的文件\n\n| 文件 | 操作 | 状态 |\n|---|---|---|\n| a | edit | done |\n")
+        (d / "current.md").write_text("generated")
+        self.assertEqual(self.run_cli("migrate", str(self.repo)).stdout.strip(), "1")
+        self.assertEqual(self.run_cli("migrate", str(self.repo)).stdout.strip(), "0")
+        rows = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["ts"].endswith("Z"))
+
+    def test_cli_remember_recall_and_review(self):
+        r = self.run_cli(
+            "remember", "--tool", "codex", "--key", "language", "--category", "preference",
+            "--text", "Use Chinese", "--verified",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_cli("recall", "Chinese", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)[0]["memory_key"], "language")
+
+        vault = self.home / "vault"
+        r = self.run_cli("review", "--date", "today", "--vault", str(vault), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        result = json.loads(r.stdout)
+        self.assertTrue(pathlib.Path(result["index"]).exists())
+        pages = "".join(pathlib.Path(p).read_text() for p in result["pages"])
+        self.assertIn("language", pages)
+
+    def test_cli_finish_and_sync_git(self):
+        self.run_cli("init", str(self.repo))
+        self.run_cli("start", "--project", str(self.repo), "--tool", "trae", "--summary", "add feature", "--file", "a", "--session", "s1")
+        (self.repo / "a").write_text("updated content")
+        
+        # Test sync-git with --no-push
+        r = self.run_cli("sync-git", str(self.repo), "--tool", "trae", "--summary", "add feature", "--no-push", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertTrue(data["committed"])
+        self.assertIsNotNone(data["commit"])
+
+        # Ensure PROGRESS.md is present and committed
+        self.assertTrue((self.repo / "PROGRESS.md").exists())
+        progress_text = (self.repo / "PROGRESS.md").read_text(encoding="utf-8")
+        self.assertIn("trae", progress_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

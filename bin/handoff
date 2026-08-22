@@ -1,0 +1,6 @@
+#!/bin/bash
+# Deprecated alias: conversation skill is named "handoff"; this CLI is now "baton".
+if [[ -t 2 ]]; then
+  echo "[deprecated] 'handoff' CLI renamed to 'baton' (avoids skill name clash). Forwarding..." >&2
+fi
+exec "$HOME/.agent-baton/bin/baton" "$@"

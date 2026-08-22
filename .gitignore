@@ -1,0 +1,16 @@
+# 运行时状态与数据,不入库
+*.log
+workbench.jsonl
+projects.json
+projects.json.bak-*
+LAST-BACKUP
+LAST-RENAME-BACKUP
+backups/
+views/
+memory/
+
+# Python 缓存
+__pycache__/
+*.pyc
+.pytest_cache/
+.lock

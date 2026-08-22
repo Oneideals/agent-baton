@@ -1,0 +1,364 @@
+import json
+import multiprocessing
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+import sys
+sys.path.insert(0, str(ROOT / "lib"))
+
+try:
+    import baton_core as hc
+except ImportError:
+    hc = None
+
+
+def append_worker(root, index):
+    import sys
+    sys.path.insert(0, str(pathlib.Path(root).parent / "lib"))
+    from baton_core import Store
+    Store(pathlib.Path(root)).append_event({"kind": "workbench", "tool": "worker", "summary": str(index)})
+
+
+def start_worker(root, project, index, queue):
+    import sys
+    sys.path.insert(0, str(pathlib.Path(root).parent / "lib"))
+    from baton_core import ActiveLeaseError, Store
+    try:
+        Store(pathlib.Path(root)).start(pathlib.Path(project), "worker", str(index), ["a.txt"], session_id="s" + str(index))
+        queue.put("ok")
+    except ActiveLeaseError:
+        queue.put("blocked")
+
+
+@unittest.skipIf(hc is None, "baton_core not implemented")
+class CoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-v2-test-")
+        self.home = pathlib.Path(self.tmp.name)
+        self.store = hc.Store(self.home / ".agent-baton")
+        self.project = self.home / "repo"
+        self.project.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.project, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.project, check=True)
+        (self.project / "a.txt").write_text("one\n")
+        subprocess.run(["git", "add", "a.txt"], cwd=self.project, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=self.project, check=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_register_project_does_not_modify_worktree(self):
+        before = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.project, text=True)
+        self.store.register_project(self.project)
+        after = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.project, text=True)
+        self.assertEqual(before, after)
+        self.assertFalse((self.project / "AGENTS.md").exists())
+        self.assertFalse((self.project / ".agent-baton").exists())
+
+    def test_append_event_has_uuid_utc_and_private_redaction(self):
+        event = self.store.append_event({
+            "kind": "workbench",
+            "tool": "hermes",
+            "summary": "API key sk-abcdefghijklmnop changed",
+            "files": [str(self.home / ".zshrc")],
+            "private": False,
+        })
+        self.assertRegex(event["id"], r"^[0-9a-f-]{36}$")
+        self.assertTrue(event["ts"].endswith("Z"))
+        self.assertNotIn("sk-abcdefghijklmnop", event["summary"])
+        self.assertIn("[REDACTED]", event["summary"])
+        self.assertEqual(oct(self.store.workbench_path.stat().st_mode & 0o777), "0o600")
+
+    def test_private_event_not_rendered(self):
+        self.store.append_event({"kind": "workbench", "tool": "claude", "summary": "secret", "private": True})
+        text = self.store.render_overview()
+        self.assertNotIn("secret", text)
+
+    def test_issue_lifecycle_uses_latest_status(self):
+        self.store.register_project(self.project)
+        self.store.append_project_event(self.project, {
+            "kind": "finish", "tool": "codex", "summary": "partial", "session_id": "s1",
+            "issues": [{"id": "auth-test", "status": "open", "text": "add auth test"}],
+        })
+        self.store.append_project_event(self.project, {
+            "kind": "resolve", "tool": "hermes", "summary": "done",
+            "issues": [{"id": "auth-test", "status": "resolved", "text": "add auth test"}],
+        })
+        status = self.store.project_status(self.project)
+        self.assertEqual(status["open_issues"], [])
+
+    def test_status_reports_unknown_when_git_fails(self):
+        self.store.register_project(self.project)
+        with mock.patch("baton_core.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 1)):
+            status = self.store.project_status(self.project)
+        self.assertEqual(status["git"]["state"], "unknown")
+        self.assertIn("error", status["git"])
+
+    def test_start_detects_active_lease_and_base_head(self):
+        self.store.register_project(self.project)
+        first = self.store.start(self.project, "claude", "auth", ["a.txt"], session_id="s1")
+        self.assertTrue(first["base_head"])
+        with self.assertRaises(hc.ActiveLeaseError):
+            self.store.start(self.project, "codex", "same", ["a.txt"], session_id="s2")
+
+    def test_finish_closes_lease_and_captures_git_facts(self):
+        self.store.register_project(self.project)
+        self.store.start(self.project, "claude", "edit", ["a.txt"], session_id="s1")
+        (self.project / "a.txt").write_text("two\n")
+        event = self.store.finish(self.project, "claude", "edited", session_id="s1")
+        self.assertEqual(event["kind"], "finish")
+        self.assertIn("a.txt", [x["path"] for x in event["git"]["changes"]])
+        self.assertEqual(self.store.active_leases(self.project), [])
+
+    def test_malformed_jsonl_is_reported_not_silently_ignored(self):
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        self.store.workbench_path.write_text("{bad json}\n")
+        problems = self.store.doctor()
+        self.assertTrue(any("malformed" in p for p in problems))
+
+    def test_atomic_overview_write_and_permissions(self):
+        self.store.append_event({"kind": "workbench", "tool": "hermes", "summary": "changed zshrc"})
+        path = self.store.write_overview()
+        self.assertTrue(path.exists())
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+        self.assertFalse(any(path.parent.glob("*.tmp")))
+
+    def test_archive_keeps_recent_events(self):
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        for i in range(5):
+            self.store.append_event({"kind": "workbench", "tool": "x", "summary": str(i)})
+        archived = self.store.archive(retain=2)
+        self.assertEqual(archived, 3)
+        self.assertEqual(len(self.store.read_jsonl(self.store.workbench_path)), 2)
+
+    def test_concurrent_writers_do_not_lose_events(self):
+        ctx = multiprocessing.get_context("spawn")
+        procs = [ctx.Process(target=append_worker, args=(str(self.store.root), i)) for i in range(12)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(10)
+            self.assertEqual(p.exitcode, 0)
+        rows = self.store.read_jsonl(self.store.workbench_path)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual({x["summary"] for x in rows}, {str(i) for i in range(12)})
+
+    def test_invalid_event_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.store._append(self.store.workbench_path, {"schema": 2, "id": "x", "ts": "bad", "kind": "evil"})
+
+    def test_heartbeat_keeps_lease_and_abort_closes_it(self):
+        self.store.register_project(self.project)
+        self.store.start(self.project, "claude", "edit", ["a.txt"], session_id="s1")
+        self.store.heartbeat(self.project, "claude", "s1", "still active")
+        self.assertEqual(len(self.store.active_leases(self.project)), 1)
+        self.store.abort(self.project, "claude", "s1", "stopped")
+        self.assertEqual(self.store.active_leases(self.project), [])
+
+    def test_concurrent_overlapping_start_is_atomic(self):
+        self.store.register_project(self.project)
+        ctx = multiprocessing.get_context("spawn")
+        q = ctx.Queue()
+        ps = [ctx.Process(target=start_worker, args=(str(self.store.root), str(self.project), i, q)) for i in range(12)]
+        for p in ps: p.start()
+        for p in ps: p.join(10)
+        results = [q.get(timeout=2) for _ in ps]
+        self.assertEqual(results.count("ok"), 1)
+        self.assertEqual(len(self.store.active_leases(self.project)), 1)
+
+    def test_archive_refuses_malformed_jsonl_without_data_loss(self):
+        self.store.append_event({"kind": "workbench", "tool": "x", "summary": "good"})
+        with self.store.workbench_path.open("a") as fh: fh.write("{truncated\n")
+        before = self.store.workbench_path.read_bytes()
+        with self.assertRaises(ValueError): self.store.archive(retain=1)
+        self.assertEqual(self.store.workbench_path.read_bytes(), before)
+
+    def test_git_facts_preserve_spaces_and_rename_paths(self):
+        old = self.project / "a b.txt"
+        old.write_text("x")
+        subprocess.run(["git", "add", "a b.txt"], cwd=self.project, check=True)
+        subprocess.run(["git", "commit", "-qm", "space"], cwd=self.project, check=True)
+        subprocess.run(["git", "mv", "a b.txt", "c d.txt"], cwd=self.project, check=True)
+        changes = self.store.git_facts(self.project)["changes"]
+        self.assertEqual(changes, [{"status": "R.", "path": "c d.txt", "orig_path": "a b.txt"}])
+
+    def test_private_project_event_not_rendered_or_aggregated(self):
+        self.store.register_project(self.project)
+        self.store.append_project_event(self.project, {"kind": "finish", "tool": "x", "summary": "PRIVATE-TEXT", "session_id": "private-s", "private": True, "issues": [{"id":"private","status":"open","text":"PRIVATE-TEXT"}]})
+        view = (self.project / ".agent-baton/current.md").read_text()
+        self.assertNotIn("PRIVATE-TEXT", view)
+        self.assertEqual(self.store.project_status(self.project)["open_issues"], [])
+
+    def test_duplicate_active_session_and_wrong_tool_finish_rejected(self):
+        self.store.register_project(self.project)
+        self.store.start(self.project, "claude", "one", ["a.txt"], session_id="same")
+        with self.assertRaises(hc.ActiveLeaseError):
+            self.store.start(self.project, "claude", "two", ["other.txt"], session_id="same")
+        with self.assertRaises(hc.ActiveLeaseError):
+            self.store.finish(self.project, "codex", "bad", session_id="same")
+
+    def test_paths_are_normalized_and_outside_project_rejected(self):
+        self.store.register_project(self.project)
+        self.store.start(self.project, "claude", "one", ["a.txt"], session_id="s1")
+        with self.assertRaises(hc.ActiveLeaseError):
+            self.store.start(self.project, "codex", "two", ["./a.txt"], session_id="s2")
+        self.store.abort(self.project, "claude", "s1", "stop")
+        with self.assertRaises(ValueError):
+            self.store.start(self.project, "codex", "outside", ["../outside"], session_id="s3")
+
+    def test_naive_timestamp_rejected(self):
+        event = {"schema":2,"id":"x","ts":"2026-07-16T12:00:00","kind":"workbench","tool":"x","summary":"x","private":False}
+        with self.assertRaises(ValueError): self.store._append(self.store.workbench_path, event)
+
+    def test_doctor_validates_semantic_schema(self):
+        self.store.workbench_path.write_text(json.dumps({"schema":2,"id":"x","ts":"2026-07-16T12:00:00Z","kind":"workbench","tool":"x","summary":"x","private":"yes","issues":"bad"})+"\n")
+        self.assertTrue(any("invalid event" in x for x in self.store.doctor()))
+
+    def test_archive_retain_must_be_positive(self):
+        with self.assertRaises(ValueError): self.store.archive(retain=0)
+
+    def test_scoped_memory_recall_and_supersede(self):
+        self.store.remember("codex", "reply-language", "preference", "Use Chinese for operational work")
+        self.store.remember("codex", "auth-design", "decision", "Use signed callbacks", project=self.project, verified=True)
+
+        memories = self.store.recall(project=self.project)
+        self.assertEqual({x["memory_key"] for x in memories}, {"reply-language", "auth-design"})
+        self.assertTrue(next(x for x in memories if x["memory_key"] == "auth-design")["verified"])
+        self.assertEqual([x["memory_key"] for x in self.store.recall()], ["reply-language"])
+
+        self.store.remember(
+            "codex", "auth-design", "decision", "Replaced by OAuth PKCE",
+            project=self.project, status="superseded",
+        )
+        memories = self.store.recall(project=self.project)
+        self.assertEqual([x["memory_key"] for x in memories], ["reply-language"])
+
+    def test_private_memory_is_not_recalled_or_rendered(self):
+        self.store.remember("codex", "public", "lesson", "Public lesson")
+        self.store.remember("codex", "private", "lesson", "Private lesson", private=True)
+        self.assertEqual([x["memory_key"] for x in self.store.recall()], ["public"])
+        rendered = "".join(self.store.render_memory_index("2026-07-25T01:00:00+08:00").values())
+        self.assertNotIn("Private lesson", rendered)
+
+        self.store.remember("codex", "public", "lesson", "Private replacement", private=True)
+        self.assertEqual(self.store.recall(), [])
+        rendered = "".join(self.store.render_memory_index("2026-07-25T01:00:00+08:00").values())
+        self.assertNotIn("Public lesson", rendered)
+
+    def test_memory_survives_workbench_archive(self):
+        self.store.remember("codex", "durable", "project", "Keep this fact")
+        self.store.append_event({"kind": "workbench", "tool": "codex", "summary": "one"})
+        self.store.append_event({"kind": "workbench", "tool": "codex", "summary": "two"})
+        self.store.archive(retain=1)
+        self.assertEqual(self.store.recall()[0]["memory_key"], "durable")
+
+    def test_doctor_checks_archived_memory_events(self):
+        archive = self.store.root / "archive" / "workbench-20260725010000.jsonl"
+        archive.parent.mkdir(parents=True)
+        archive.write_text("{broken\n")
+        self.assertTrue(any("malformed" in problem for problem in self.store.doctor()))
+
+    def test_review_writes_idempotent_obsidian_projection(self):
+        vault = self.home / "vault"
+        self.store.append_event({"kind": "workbench", "tool": "codex", "summary": "Updated tool docs", "files": ["/tmp/doc"]})
+        self.store.append_event({"kind": "workbench", "tool": "codex", "summary": "Hidden", "private": True})
+        self.store.remember("codex", "tool-policy", "decision", "Keep skill updates explicit")
+
+        first = self.store.review_memory(vault, date="today")
+        daily = pathlib.Path(first["daily"]).read_text()
+        index = pathlib.Path(first["index"]).read_text()
+        landing = pathlib.Path(first["landing"]).read_text()
+        self.assertIn("Updated tool docs", daily)
+        self.assertNotIn("Hidden", daily)
+        self.assertIn("永久记忆-全量", index)
+        all_page = pathlib.Path(first["pages"][0]).read_text()
+        self.assertIn("tool-policy", all_page)
+        self.assertIn("Keep skill updates explicit", all_page)
+        self.assertIn("[[长期记忆/永久记忆]]", landing)
+
+        second = self.store.review_memory(vault, date="today")
+        self.assertEqual(first["daily"], second["daily"])
+        self.assertEqual(len(list((vault / "每日复盘").glob("*.md"))), 1)
+
+    def test_progress_md_rendered_at_project_root(self):
+        self.store.register_project(self.project)
+        self.store.start(self.project, "claude", "implement login", ["a.txt"], session_id="s1")
+        progress_path = self.project / "PROGRESS.md"
+        self.assertTrue(progress_path.exists())
+        text = progress_path.read_text(encoding="utf-8")
+        self.assertIn("Project Progress & Agent Handover", text)
+        self.assertIn("Active Leases", text)
+        self.assertIn("claude", text)
+        self.assertIn("implement login", text)
+
+        (self.project / "a.txt").write_text("two\n")
+        self.store.finish(
+            self.project, "claude", "finished auth", "s1",
+            issues=[{"id": "oauth", "status": "open", "text": "implement oauth callback"}]
+        )
+        text_after = progress_path.read_text(encoding="utf-8")
+        self.assertIn("[TODO] `oauth` — implement oauth callback", text_after)
+        self.assertIn("finished auth", text_after)
+
+    def test_git_sync_commits_with_done_and_todo(self):
+        self.store.register_project(self.project)
+        self.store.start(self.project, "antigravity", "task1", ["a.txt"], session_id="s1")
+        (self.project / "a.txt").write_text("modified\n")
+        
+        # Finish with open issue -> [TODO]
+        event = self.store.finish(
+            self.project, "antigravity", "partial feature", "s1",
+            issues=[{"id": "test1", "status": "open", "text": "write unit tests"}],
+            push=False,
+        )
+        sync_res = self.store.git_sync(self.project, tool="antigravity", summary="partial feature", push=False)
+        self.assertTrue(sync_res["committed"])
+        self.assertIsNotNone(sync_res["commit"])
+
+        log = subprocess.check_output(["git", "log", "-n", "1", "--pretty=%B"], cwd=self.project, text=True)
+        self.assertIn("[TODO]", log)
+        self.assertIn("antigravity", log)
+        self.assertIn("partial feature", log)
+        self.assertIn("[TODO] `test1`: write unit tests", log)
+
+    def test_git_sync_unstages_sensitive_files(self):
+        self.store.register_project(self.project)
+        # Create sensitive files and safe files
+        (self.project / ".env").write_text("DB_PASSWORD=secret\n")
+        claude_dir = self.project / ".claude"
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        (claude_dir / "settings.local.json").write_text("{}\n")
+        (self.project / ".env.example").write_text("DB_PASSWORD=example\n")
+        (self.project / "safe.py").write_text("print('hello')\n")
+
+        res = self.store.git_sync(self.project, tool="antigravity", summary="add safe.py", push=False)
+        self.assertTrue(res["committed"])
+        self.assertIn(".env", res["unstaged_sensitive"])
+        self.assertIn(".claude/settings.local.json", res["unstaged_sensitive"])
+
+        # Check committed files
+        committed_files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=self.project, text=True).splitlines()
+        self.assertIn("safe.py", committed_files)
+        self.assertIn(".env.example", committed_files)
+        self.assertNotIn(".env", committed_files)
+        self.assertNotIn(".claude/settings.local.json", committed_files)
+
+    def test_git_sync_aborts_on_hardcoded_secret(self):
+        self.store.register_project(self.project)
+        # Write a hardcoded secret in a regular file
+        (self.project / "api.py").write_text("OPENAI_KEY = 'sk-1234567890abcdef1234567890abcdef'\n")
+        res = self.store.git_sync(self.project, tool="antigravity", summary="leak secret", push=False)
+        self.assertFalse(res["committed"])
+        self.assertIn("SECURITY ALERT", str(res.get("push_error")))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
