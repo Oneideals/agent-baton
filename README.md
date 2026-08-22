@@ -137,6 +137,16 @@ ERROR: active baton lease overlaps requested files
 
 它由 baton 生成，不要手改——下次同步会被覆盖。它也**不会**把自己算作项目变更（否则写入动作本身会让 `Git State` 永远停在 `dirty`）。
 
+### 自动同步只碰投影，不代你提交源码
+
+`sync_all_projects_git`（定时器与 `sync-git --all` 走的路径）以 `scope="projection"` 调用 `git_sync`，提交范围限定在 `PROGRESS.md` 与 `.agent-baton/`。你未完成的源码不会被自动提交，更不会被推上远端。
+
+实现上它把暂存动作导向一个临时索引（`GIT_INDEX_FILE`，落在 `git rev-parse --absolute-git-dir` 下，以兼容 linked worktree），所以**你自己 `git add` 好的东西一个字节都不会被动**——否则「半成品被自动提交」只是换个形式重演。
+
+显式的单项目 `baton sync-git <path>` 与 `finish --push` 仍是全量提交：那是人主动发起的。
+
+提交信息跟着范围走：投影同步是 `chore(baton): 同步进度投影`，不带 `wip`、不带 `[TODO]`；`[TODO]` 只在真有未决问题时出现在标题里。
+
 ---
 
 ## 6. 存储布局

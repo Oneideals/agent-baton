@@ -48,13 +48,16 @@ class SyncScopeTests(unittest.TestCase):
         """排除:沿用 add -A 的实现 —— 那正是把未完成源码推上远端的那条路径。"""
         (self.project / "half_done.py").write_text("def broken(:\n")
         (self.project / "a.txt").write_text("edited but not ready\n")
+        head_before = git(self.project, "rev-parse", "HEAD").stdout.strip()
 
         self.store.sync_all_projects_git(push=False)
 
-        self.assertNotIn("half_done.py", self.committed_files())
-        self.assertNotIn("a.txt", self.committed_files())
+        # 断言 HEAD 没动,而不是断言"新提交里没有 a.txt" —— a.txt 本来就在
+        # 初始提交里,后者无论定时器做了什么都会通过。
+        self.assertEqual(head_before, git(self.project, "rev-parse", "HEAD").stdout.strip())
         dirty = git(self.project, "status", "--porcelain").stdout
         self.assertIn("half_done.py", dirty, "源码应当仍留在工作区")
+        self.assertIn("a.txt", dirty, "改动过的源码应当仍是未提交状态")
 
     def test_manual_sync_still_commits_source(self):
         """反向:显式的单项目 sync-git 是人主动发起的,必须照旧提交源码。
@@ -96,8 +99,11 @@ class SyncScopeTests(unittest.TestCase):
         self.assertNotIn("[TODO]", msg)
 
     def test_open_issue_still_produces_todo(self):
-        """反向:真有未决问题时 [TODO] 必须还在,否则"去掉 wip"会顺手
-        把真正的待办标记也一并删掉。"""
+        """反向:真有未决问题时标题行的 [TODO] 必须还在,否则"去掉 wip"会顺手
+        把真正的待办标记也一并删掉。
+
+        断言必须只看标题行 —— 正文里本来就有一行 "[TODO] `x` — …" 列举未决
+        问题,拿整条信息 grep "[TODO]" 的话,标题标签删没删都通过。"""
         self.store.start(self.project, "claude", "t", ["a.txt"], session_id="s1")
         (self.project / "a.txt").write_text("changed\n")
         self.store.finish(self.project, "claude", "partial", "s1",
@@ -106,8 +112,46 @@ class SyncScopeTests(unittest.TestCase):
 
         self.store.git_sync(self.project, tool="claude", summary="partial", push=False)
 
-        msg = git(self.project, "log", "-1", "--pretty=%B").stdout
-        self.assertIn("[TODO]", msg)
+        subject = git(self.project, "log", "-1", "--pretty=%s").stdout.strip()
+        self.assertIn("[TODO]", subject, f"标题行丢了待办标记: {subject!r}")
+
+
+class SyncScopeWorktreeTests(unittest.TestCase):
+    """linked worktree 里 .git 是文件不是目录。
+
+    这条是实跑真实项目时才暴露的:delta-hub 的 worktree 报 commit failed,
+    因为临时索引被拼到了 <worktree>/.git/... —— 一个非法路径。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-wt-test-")
+        self.home = pathlib.Path(self.tmp.name)
+        self.store = hc.Store(self.home / ".agent-baton")
+        self.main = self.home / "repo"
+        self.main.mkdir()
+        git(self.main, "init", "-q")
+        git(self.main, "config", "user.email", "test@example.com")
+        git(self.main, "config", "user.name", "Test")
+        (self.main / "a.txt").write_text("one\n")
+        git(self.main, "add", "a.txt")
+        git(self.main, "commit", "-qm", "init")
+        self.wt = self.home / "wt"
+        git(self.main, "worktree", "add", "-q", "-b", "side", str(self.wt))
+        self.store.register_project(self.wt)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_projection_sync_in_worktree_does_not_error(self):
+        """排除:把临时索引拼成 <project>/.git/... 的实现。
+        断言 push_error 为空 —— 那条路径下 git 会报 commit failed。"""
+        (self.wt / "wip.py").write_text("half\n")
+
+        res = self.store.git_sync(self.wt, tool="baton-sync", summary="daily sync",
+                                  push=False, scope="projection")
+
+        self.assertIsNone(res["push_error"], res["push_error"])
+        self.assertIn("wip.py", git(self.wt, "status", "--porcelain").stdout)
 
 
 if __name__ == "__main__":

@@ -1217,7 +1217,10 @@ class Store:
         push: bool = True,
         auto_stage: bool = True,
         timeout: int = 15,
+        scope: str = "all",
     ) -> Dict[str, Any]:
+        if scope not in ("all", "projection"):
+            raise ValueError(f"unknown git_sync scope: {scope!r}")
         project = self.project_root(project)
         self.write_project_view(project)
 
@@ -1245,9 +1248,52 @@ class Store:
             GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
         )
 
-        if auto_stage:
+        # scope="projection"(定时器)只提交 baton 自己生成的投影,绝不代人提交源码。
+        # 做法是把暂存动作导向一个临时索引:先从 HEAD 读一份树,再只把投影路径加进去。
+        # 这样下游的敏感文件过滤、密钥扫描、diff --cached 全都照旧走索引,
+        # 而人真正的暂存区一个字节都不动 —— 用 git add + commit 则会把人已经
+        # 暂存好的源码一并带走,等于换个形式重演"半成品被自动提交"。
+        temp_index = None
+        if scope == "projection":
+            # 临时索引必须落在真正的 git 目录里。在 linked worktree 中 .git 是
+            # 一个文件而非目录,拼 project/".git"/... 会得到非法路径,commit 直接失败。
+            gitdir_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--absolute-git-dir"],
+                                        capture_output=True, text=True, env=git_env, timeout=timeout)
+            gitdir = pathlib.Path(gitdir_res.stdout.strip()) if gitdir_res.returncode == 0 else (project / ".git")
+            temp_index = gitdir / f"baton-index-{os.getpid()}"
+            git_env["GIT_INDEX_FILE"] = str(temp_index)
+            subprocess.run(["git", "-C", str(project), "read-tree", "HEAD"], capture_output=True, env=git_env, timeout=timeout)
+            for rel in BATON_META_PATHS:
+                if (project / rel).exists():
+                    # 投影被 .gitignore 忽略时 add 会失败,那正是期望结果:无可提交。
+                    subprocess.run(["git", "-C", str(project), "add", "--", rel], capture_output=True, env=git_env, timeout=timeout)
+        elif auto_stage:
             subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, env=git_env, timeout=timeout)
 
+        try:
+            return self._git_sync_staged(
+                project, git_env, result, scope=scope, tool=tool, summary=summary,
+                issues=issues, push=push, timeout=timeout, status=status, branch=branch,
+            )
+        finally:
+            if temp_index is not None and temp_index.exists():
+                temp_index.unlink()
+
+    def _git_sync_staged(
+        self,
+        project: pathlib.Path,
+        git_env: Dict[str, str],
+        result: Dict[str, Any],
+        *,
+        scope: str,
+        tool: str,
+        summary: Optional[str],
+        issues: Optional[List[Dict[str, str]]],
+        push: bool,
+        timeout: int,
+        status: Dict[str, Any],
+        branch: str,
+    ) -> Dict[str, Any]:
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
         if unstaged:
@@ -1268,7 +1314,7 @@ class Store:
             change_info = self._extract_git_changes(project, git_env, timeout=timeout)
 
             # Prevent spam commits when ONLY PROGRESS.md changed during auto sync
-            is_auto_sync = (tool == "baton-sync" or summary in (None, "daily sync", "sync project progress"))
+            is_auto_sync = (scope == "projection")
             if change_info["is_progress_only"] and is_auto_sync:
                 subprocess.run(["git", "-C", str(project), "reset", "HEAD", "PROGRESS.md"], capture_output=True, env=git_env, timeout=timeout)
                 return result
@@ -1276,15 +1322,16 @@ class Store:
             open_issues = status.get("open_issues", [])
             resolved_in_args = [i for i in (issues or []) if i.get("status") == "resolved"]
             has_todos = bool(open_issues)
-            tag = "[TODO]" if (has_todos or is_auto_sync) else "[DONE]"
+            tag = "[TODO]" if has_todos else "[DONE]"
 
             top_scopes = change_info["top_scopes"]
             scope_str = ", ".join(top_scopes[:3])
             file_count = len(change_info["non_meta_files"]) or len(change_info["all_files"])
 
             if is_auto_sync:
-                semantic_desc = self.infer_semantic_change_summary(project, change_info, status, git_env, timeout=timeout)
-                subject = f"wip({scope_str}): {semantic_desc} [TODO]"
+                # 范围既然只有投影,标题就该如实说是投影同步 —— 旧模板一律打
+                # wip/[TODO],把测试完备的成品也标成半成品,语义是反的。
+                subject = "chore(baton): 同步进度投影"
             else:
                 clean_summary = (summary or "").strip() or "Update project state"
                 if re.match(r"^[a-zA-Z]+(\([^\)]+\))?:", clean_summary):
@@ -1402,7 +1449,7 @@ class Store:
         results = []
         for proj in self.registered_projects():
             try:
-                res = self.git_sync(proj, tool="baton-sync", summary="daily sync", push=push)
+                res = self.git_sync(proj, tool="baton-sync", summary="daily sync", push=push, scope="projection")
                 results.append(res)
             except Exception as exc:
                 results.append({"project": str(proj), "error": str(exc), "committed": False, "pushed": False})
