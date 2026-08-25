@@ -518,12 +518,18 @@ class Store:
         session_id: str,
         issues: Optional[List[Dict[str, str]]] = None,
         push: bool = False,
+        root_causes: Optional[List[Dict[str, Any]]] = None,
+        release_notes: Optional[List[str]] = None,
+        file_notes: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         event = self._transition(project, tool, session_id, {"kind": "finish", "summary": summary, "git": self.git_facts(project), "issues": issues or []})
         if push:
             try:
-                sync_result = self.git_sync(project, tool=tool, summary=summary, issues=issues, push=True)
+                sync_result = self.git_sync(
+                    project, tool=tool, summary=summary, issues=issues, push=True,
+                    root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
+                )
                 event["git_sync"] = sync_result
             except Exception as exc:
                 event["git_sync"] = {"project": str(project), "committed": False, "pushed": False, "push_error": str(exc)}
@@ -1136,7 +1142,48 @@ class Store:
         return stat_str
 
     @staticmethod
-    def _format_chinese_change_details(all_files: List[tuple[str, str]]) -> List[str]:
+    def _format_root_causes(items: Optional[List[Dict[str, Any]]]) -> List[str]:
+        """五段式 ①：🔴 现象 ➔ 🔍 根因 ➔ 💡 方案 三元组。
+
+        空输入返回空列表 —— 整段连标题一起不出现，而不是留一个空壳标题。
+        """
+        if not items:
+            return []
+        lines = ["", "## 🎯 本次解决的核心问题与根因复盘 (Resolved Issues & Root Cause Analysis)", ""]
+        for n, item in enumerate(items, 1):
+            lines.append(f"{n}. **【{item.get('title', '未命名问题')}】**")
+            if item.get("symptom"):
+                lines.append(f"   - **🔴 问题现象**：{item['symptom']}")
+            if item.get("cause"):
+                lines.append(f"   - **🔍 根本原因**：{item['cause']}")
+            fixes = [f for f in (item.get("fixes") or []) if str(f).strip()]
+            if len(fixes) == 1:
+                lines.append(f"   - **💡 解决方案**：{fixes[0]}")
+            elif fixes:
+                lines.append("   - **💡 解决方案**：")
+                for i, fix in enumerate(fixes, 1):
+                    lines.append(f"     {i}. {fix}")
+        lines.extend(["", "---"])
+        return lines
+
+    @staticmethod
+    def _format_release_notes(notes: Optional[List[str]]) -> List[str]:
+        """五段式 ②：可直接复制到官网公告的用户向文案。"""
+        clean = [n.strip() for n in (notes or []) if n and n.strip()]
+        if not clean:
+            return []
+        lines = [
+            "",
+            "## 📢 官网/用户端发布日志 (Release Notes)",
+            "> *💡 本段内容可直接一键复制发布至官网更新公告或客户端通知中心：*",
+            "",
+        ]
+        lines.extend(f"- {n}" for n in clean)
+        lines.extend(["", "---"])
+        return lines
+
+    @staticmethod
+    def _format_chinese_change_details(all_files: List[tuple[str, str]], file_notes: Optional[Dict[str, str]] = None) -> List[str]:
         non_meta = [f for f in all_files if f[1] not in ("PROGRESS.md", ".agent-baton/current.md")]
         if not non_meta:
             return ["1. **项目管理与进度看板**", "   - 更新项目根目录进展看板 (`PROGRESS.md`)"]
@@ -1171,6 +1218,13 @@ class Store:
             for st, path in file_list:
                 fname = pathlib.PurePosixPath(path).name
                 lp = path.lower()
+                # 调用方给了这个文件的说明就用它。下面那串按文件名硬编码的规则只认得
+                # local-monitor 的布局，换个仓库全部落到「更新 `路径`」的报菜名兜底。
+                note = (file_notes or {}).get(path)
+                if note:
+                    verb = {"A": "新增", "D": "删除", "R": "重命名"}.get(st, "修改")
+                    sub_items.append(f"{verb} `{path}`（{note}）")
+                    continue
                 if fname == "background.js":
                     sub_items.append("重构 background.js 插件后台通信与跨页面消息调度")
                 elif fname == "content.js":
@@ -1218,6 +1272,9 @@ class Store:
         auto_stage: bool = True,
         timeout: int = 15,
         scope: str = "all",
+        root_causes: Optional[List[Dict[str, Any]]] = None,
+        release_notes: Optional[List[str]] = None,
+        file_notes: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
@@ -1274,6 +1331,7 @@ class Store:
             return self._git_sync_staged(
                 project, git_env, result, scope=scope, tool=tool, summary=summary,
                 issues=issues, push=push, timeout=timeout, status=status, branch=branch,
+                root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
             )
         finally:
             if temp_index is not None and temp_index.exists():
@@ -1293,6 +1351,9 @@ class Store:
         timeout: int,
         status: Dict[str, Any],
         branch: str,
+        root_causes: Optional[List[Dict[str, Any]]] = None,
+        release_notes: Optional[List[str]] = None,
+        file_notes: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
@@ -1351,9 +1412,18 @@ class Store:
                 "",
                 f"Agent Tool: {tool}",
                 f"Timestamp: {now_utc()}",
+            ]
+
+            # 五段式的 ① ② 段。这两段承载的是「为什么」与「对用户意味着什么」，
+            # 从 git diff 里推导不出来 —— 只有干活的 agent 知道，所以它们是入参而非推断。
+            # 不传就整段不出现：老调用方的输出结构一个字节都不变。
+            body_lines.extend(self._format_root_causes(root_causes))
+            body_lines.extend(self._format_release_notes(release_notes))
+
+            body_lines.extend([
                 "",
                 f"## 📦 变更模块与统计（共 {file_count} 个文件）",
-            ]
+            ])
             if change_info["scope_counts"]:
                 scope_breakdown = ", ".join(f"{k} ({v} 个文件)" for k, v in sorted(change_info["scope_counts"].items(), key=lambda x: x[1], reverse=True))
                 body_lines.append(f"- 涉及领域: {scope_breakdown}")
@@ -1361,8 +1431,8 @@ class Store:
                 body_lines.append(f"- 变动统计: {self._translate_stat_summary(change_info['stat_summary'])}")
 
             body_lines.append("")
-            body_lines.append("### 📝 核心改动明细：")
-            body_lines.extend(self._format_chinese_change_details(change_info["all_files"]))
+            body_lines.append("### 📝 核心改动明细（代码级）：")
+            body_lines.extend(self._format_chinese_change_details(change_info["all_files"], file_notes))
 
             if resolved_in_args:
                 body_lines.extend(["", "## 🎯 已完成任务 ([DONE])"])

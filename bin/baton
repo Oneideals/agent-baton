@@ -8,7 +8,7 @@ import os
 import pathlib
 import re
 import sys
-from typing import Dict, List
+from typing import Any, Dict, List
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
@@ -17,6 +17,77 @@ from baton_core import ActiveLeaseError, MEMORY_CATEGORIES, MEMORY_STATES, Store
 
 def store() -> Store:
     return Store(pathlib.Path(os.environ.get("AGENT_BATON_HOME", "~/.agent-baton")).expanduser())
+
+
+def _reject_mojibake(text: str, flag: str) -> str:
+    """挡住 U+FFFD。
+
+    它只会在编码坏掉时出现，正常输入里没有理由带它。提交信息一旦落盘就永久留在
+    git 历史里，且没人会去读第二遍 —— 所以在入口拦，不要等人在 GitHub 上看见。
+    """
+    if "�" in text:
+        bad = text.index("�")
+        raise argparse.ArgumentTypeError(
+            f"{flag} 含 U+FFFD 替换字符（第 {bad} 字符附近：{text[max(0, bad-12):bad+12]!r}），"
+            "说明文本编码已损坏，拒绝写进提交历史"
+        )
+    return text
+
+
+def root_cause_arg(value: str) -> Dict[str, Any]:
+    """--root-cause 收 JSON 对象，或 @路径 从文件读。
+
+    在 argparse 阶段就校验:格式错了要在碰 git 之前失败,而不是暂存完再炸。
+    """
+    raw = value
+    if value.startswith("@"):
+        try:
+            raw = pathlib.Path(value[1:]).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise argparse.ArgumentTypeError(f"cannot read {value[1:]}: {exc}")
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--root-cause needs JSON (or @file): {exc}. "
+            'e.g. \'{"title":"...","symptom":"...","cause":"...","fixes":["..."]}\''
+        )
+    _reject_mojibake(raw, "--root-cause")
+    if not isinstance(obj, dict):
+        raise argparse.ArgumentTypeError("--root-cause must be a JSON object, one per problem")
+    if not str(obj.get("title", "")).strip():
+        raise argparse.ArgumentTypeError("--root-cause needs a non-empty \"title\"")
+    fixes = obj.get("fixes")
+    if fixes is not None and not isinstance(fixes, list):
+        raise argparse.ArgumentTypeError("--root-cause \"fixes\" must be a list of strings")
+    return obj
+
+
+def file_note_arg(value: str) -> tuple:
+    """--file-note 'path=说明'。按第一个 = 切,说明里可以再出现 =。"""
+    path, sep, note = value.partition("=")
+    if not sep or not path.strip() or not note.strip():
+        raise argparse.ArgumentTypeError("file-note format: PATH=说明")
+    _reject_mojibake(note, "--file-note")
+    return (path.strip(), note.strip())
+
+
+def release_note_arg(value: str) -> str:
+    return _reject_mojibake(value, "--release-note")
+
+
+def add_commit_body_args(x) -> None:
+    """五段式 ① ② ④ 的语义入参。
+
+    这三段的内容从 git diff 里推导不出来 —— 只有干活的 agent 知道现象、根因、
+    对用户的意义。不传就整段不出现，老调用方的输出一个字节都不变。
+    """
+    x.add_argument("--root-cause", action="append", default=[], type=root_cause_arg,
+                   metavar="JSON", help="五段式①根因复盘,JSON 或 @file,可重复")
+    x.add_argument("--release-note", action="append", default=[], type=release_note_arg,
+                   metavar="TEXT", help="五段式②用户向发布日志,可重复")
+    x.add_argument("--file-note", action="append", default=[], type=file_note_arg,
+                   metavar="PATH=说明", help="五段式④某文件的代码级说明,可重复")
 
 
 def issue_arg(value: str) -> Dict[str, str]:
@@ -105,7 +176,7 @@ def migrate_markdown(root: pathlib.Path, st: Store) -> int:
 
 def main(argv: List[str] = None) -> int:
     p = argparse.ArgumentParser(prog="baton")
-    p.add_argument("--version", action="version", version="baton 2.2")
+    p.add_argument("--version", action="version", version="baton 2.3")
     sub = p.add_subparsers(dest="command", required=True)
 
     x = sub.add_parser("init", help="explicitly register a Git project; does not modify the worktree")
@@ -129,6 +200,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--session", required=True)
     x.add_argument("--issue", action="append", default=[], type=issue_arg)
     x.add_argument("--push", action="store_true", help="automatically stage, commit, and push to GitHub")
+    add_commit_body_args(x)
 
     x = sub.add_parser("heartbeat")
     x.add_argument("--project", default=".")
@@ -156,6 +228,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--all", action="store_true", help="sync all registered projects (projection scope only)")
     x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
     x.add_argument("--json", action="store_true")
+    add_commit_body_args(x)
 
     x = sub.add_parser("workbench")
     x.add_argument("--tool", required=True)
@@ -209,7 +282,9 @@ def main(argv: List[str] = None) -> int:
             event = st.start(pathlib.Path(args.project), args.tool, args.summary, args.file, args.session)
             print(event["session_id"])
         elif args.command == "finish":
-            event = st.finish(pathlib.Path(args.project), args.tool, args.summary, args.session, args.issue, push=args.push)
+            event = st.finish(pathlib.Path(args.project), args.tool, args.summary, args.session, args.issue, push=args.push,
+                              root_causes=args.root_cause, release_notes=args.release_note,
+                              file_notes=dict(args.file_note))
             print(event["id"])
             if args.push and event.get("git_sync"):
                 gs = event["git_sync"]
@@ -236,7 +311,9 @@ def main(argv: List[str] = None) -> int:
                         p = "pushed" if r.get("pushed") else ("push-error" if r.get("push_error") else "not-pushed")
                         print(f"- {r['project']}: {c}, {p}")
             else:
-                res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push)
+                res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push,
+                                  root_causes=args.root_cause, release_notes=args.release_note,
+                                  file_notes=dict(args.file_note))
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
