@@ -22,6 +22,23 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
 2. Finish the lease and automatically commit & push to GitHub:
    `baton finish --project <root> --tool <tool> --session <session-id> --summary <result> --push`
    *(This automatically regenerates root `PROGRESS.md` with `[DONE]`/`[TODO]` milestones, creates a standardized commit, and pushes to the current branch.)*
+
+   The commit body follows a five-section format. Sections 3-5 are generated from the
+   diff; sections 1-2 carry *why* and *what it means for users* — neither can be derived
+   from a diff, so you must supply them. Omit them and you get a three-section commit.
+
+   ```
+   --root-cause '<json>'        # 1. root-cause analysis; {title, symptom, cause, fixes[]};
+                                #    repeatable; use @path for long text
+   --release-note '<text>'      # 2. user-facing note, copy-pasteable to a changelog; repeatable
+   --file-note '<path>=<what>'  # 4. per-file code-level description; without it the section
+                                #    degrades to "更新 `path`"; repeatable
+   --issue '<id>:resolved:<t>'  # 5. completed tasks; omitted entirely when not passed
+   ```
+
+   Arguments are validated at parse time — malformed input fails before Git is touched.
+   Text containing `U+FFFD` is rejected: a corrupted commit message is permanent and
+   nobody re-reads it. Requires baton 2.3+; check with `baton --version`.
 3. If the task produced reusable context, explicitly record it with a stable key:
    `baton remember --tool <tool> --key <key> --category <preference|decision|plan|project|progress|lesson> --text <fact> [--project <root>]`
 4. Record open issues with stable IDs:
