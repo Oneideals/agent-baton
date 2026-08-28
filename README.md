@@ -1,6 +1,6 @@
 # Agent Baton
 
-跨工具的作业协调与长期记忆，供 Claude Code、Codex、Hermes、Grok、OpenCode 等多个 AI CLI 共享同一份状态。
+跨工具的作业协调与长期记忆，供 Antigravity、Claude Code、Codex、Hermes、Grok、OpenCode 等多个 AI CLI/客户端共享同一份状态。
 
 零外部依赖，纯 Python 3 标准库。
 
