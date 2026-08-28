@@ -342,8 +342,10 @@ def main(argv: List[str] = None) -> int:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 if res.get("committed"):
-                    print(f"checkpoint: created {res.get('commit')} ({res.get('summary')})")
-                    print("💡 Rollback hint: `baton rollback` or `git reset --hard HEAD~1`")
+                    sha = res.get("commit")
+                    summary = res.get("summary")
+                    print(f"📌 [CHECKPOINT] {sha} — {summary}")
+                    print(f"   ↩️  Rollback: `baton rollback` or `baton rollback --commit {sha}`")
                 else:
                     print(f"checkpoint: {res.get('message', 'clean')}")
         elif args.command == "rollback":

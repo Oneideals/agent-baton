@@ -86,11 +86,12 @@ def main() -> None:
         rule = (
             "【Baton 协作与交付硬性约定】\n"
             "1. 动手改代码前登记租约: `baton start --project <root> --tool antigravity --session <session-id> --summary '<任务>' --file <path1> <path2>`\n"
-            "2. 每轮修改完成时打本地快照 (防后悔可秒级无损回退，严禁擅自 --push): `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'` 并释放租约 `baton finish --project <root> ...`\n"
-            "3. 用户若想回退某轮改动: 执行 `baton rollback [steps]` 或 `git reset --hard HEAD~1` 精准恢复\n"
-            "4. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式提交与推送（自动压缩本地 WIP 快照）: `USER_APPROVED=1 baton finish --project <root> --tool antigravity --session <session-id> --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --push`\n"
-            "5. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
-            "6. 严禁使用单行 `git commit -m` 绕过 5 段式发版标准。"
+            "2. 每轮代码修改完成时: 执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'` 打本地快照，并释放租约 `baton finish --project <root> ...`（严禁擅自 --push）\n"
+            "3. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA、修改摘要与快捷回退指令（如 `baton rollback` 或指定 SHA），方便用户随时撤销！\n"
+            "4. 用户若指示回退: 执行 `baton rollback [steps]` 或 `baton rollback --commit <sha>` 精准恢复\n"
+            "5. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式发版推送（自动压缩本地 WIP 快照）: `USER_APPROVED=1 baton finish --project <root> --tool antigravity --session <session-id> --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --push`\n"
+            "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
+            "7. 严禁使用单行 `git commit -m` 绕过 5 段式发版标准。"
         )
     else:
         body_parts.append(f"当前不在 Git 项目内 (cwd: {cwd})\n")
