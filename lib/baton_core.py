@@ -652,6 +652,51 @@ class Store:
         event["target_sha"] = target_sha
         return event
 
+    def list_checkpoints(self, project: pathlib.Path, timeout: int = 15) -> Dict[str, Any]:
+        project = self.project_root(project)
+        git_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+        branch_res = subprocess.run(["git", "-C", str(project), "branch", "--show-current"], capture_output=True, text=True, env=git_env, timeout=timeout)
+        branch = branch_res.stdout.strip() or "main"
+
+        upstream_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"], capture_output=True, text=True, env=git_env, timeout=timeout)
+        has_upstream = (upstream_res.returncode == 0)
+        upstream_ref = "@{u}" if has_upstream else f"origin/{branch}"
+
+        log_res = subprocess.run(
+            ["git", "-C", str(project), "log", f"{upstream_ref}..HEAD", "--pretty=format:%h%x09%an%x09%cr%x09%s"],
+            capture_output=True, text=True, env=git_env, timeout=timeout
+        )
+        if log_res.returncode != 0:
+            log_res = subprocess.run(
+                ["git", "-C", str(project), "log", "-n", "10", "--pretty=format:%h%x09%an%x09%cr%x09%s"],
+                capture_output=True, text=True, env=git_env, timeout=timeout
+            )
+
+        checkpoints = []
+        if log_res.returncode == 0 and log_res.stdout.strip():
+            lines = log_res.stdout.strip().splitlines()
+            for idx, line in enumerate(lines, 1):
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    sha, author, rel_time, subj = parts[0], parts[1], parts[2], parts[3]
+                    checkpoints.append({
+                        "index": idx,
+                        "sha": sha,
+                        "author": author,
+                        "time": rel_time,
+                        "summary": subj,
+                        "is_head": (idx == 1),
+                    })
+
+        return {
+            "project": str(project),
+            "branch": branch,
+            "upstream": upstream_ref if has_upstream else "none",
+            "count": len(checkpoints),
+            "checkpoints": checkpoints,
+        }
+
     def remember(
         self,
         tool: str,

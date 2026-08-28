@@ -34,6 +34,7 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
        > - **本轮摘要**: `<requirement summary>`
        > - **↩️ 快捷回滚**: 随时回复“回退本轮修改”或在终端运行 `baton rollback`（或 `baton rollback --commit <commit-sha>`）
        ```
+     - **Review Pending Checkpoints**: Run `baton checkpoints` to inspect all unpushed local snapshots, their SHAs, relative times, and summaries before release.
      - **Deterministic Rollback**: If the user wants to revert any turn, run `baton rollback [steps]` or `git reset --hard HEAD~1`.
      - **STRICT GATE**: Present the results to the user and **WAIT FOR USER VALIDATION in UI/environment**. Do NOT push to remote!
    - **Phase 3: User Verified & Explicit Push Instruction (Delivery & Squash Push)**:

@@ -426,6 +426,33 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(all_commits), 2)  # init + squashed release commit
         self.assertIn("feat: complete feature [DONE]", all_commits[0])
 
+    def test_list_checkpoints(self):
+        self.store.register_project(self.project)
+        # Create a mock remote
+        remote_dir = self.home / "remote_list.git"
+        subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=self.project, check=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.project, check=True)
+
+        # Initially 0 checkpoints
+        res0 = self.store.list_checkpoints(self.project)
+        self.assertEqual(res0["count"], 0)
+        self.assertEqual(res0["checkpoints"], [])
+
+        # Make two checkpoints
+        (self.project / "a.py").write_text("a=1\n")
+        self.store.checkpoint(self.project, tool="antigravity", summary="add a.py")
+        (self.project / "b.py").write_text("b=2\n")
+        self.store.checkpoint(self.project, tool="antigravity", summary="add b.py")
+
+        res2 = self.store.list_checkpoints(self.project)
+        self.assertEqual(res2["count"], 2)
+        self.assertEqual(len(res2["checkpoints"]), 2)
+        self.assertTrue(res2["checkpoints"][0]["is_head"])
+        self.assertIn("add b.py", res2["checkpoints"][0]["summary"])
+        self.assertFalse(res2["checkpoints"][1]["is_head"])
+        self.assertIn("add a.py", res2["checkpoints"][1]["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

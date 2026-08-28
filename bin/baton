@@ -246,6 +246,10 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--session")
     x.add_argument("--json", action="store_true")
 
+    x = sub.add_parser("checkpoints", help="list all unpushed local WIP checkpoints pending release")
+    x.add_argument("project", nargs="?", default=".")
+    x.add_argument("--json", action="store_true")
+
     x = sub.add_parser("workbench")
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True)
@@ -354,6 +358,30 @@ def main(argv: List[str] = None) -> int:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 print(f"rollback: {res.get('summary')}")
+        elif args.command == "checkpoints":
+            res = st.list_checkpoints(pathlib.Path(args.project))
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                count = res.get("count", 0)
+                branch = res.get("branch", "main")
+                upstream = res.get("upstream", "origin/main")
+                if count == 0:
+                    print(f"✨ 当前没有待发版的未推送快照 (Local branch `{branch}` is clean and up to date with `{upstream}`).")
+                else:
+                    print(f"📌 当前待发版的本地快照 (Ahead of {upstream}): 共 {count} 个\n")
+                    for cp in res["checkpoints"]:
+                        head_tag = " (HEAD)" if cp["is_head"] else "       "
+                        print(f"  [{cp['index']}] {cp['sha']}{head_tag} {cp['time']:<10} {cp['summary']}")
+                    print("\n" + "-" * 68)
+                    print("💡 快捷回退指令：")
+                    print("   - 撤销最新一轮快照: `baton rollback` 或 `git reset --hard HEAD~1`")
+                    if count >= 2:
+                        second_sha = res["checkpoints"][1]["sha"]
+                        print(f"   - 回退到指定快照: `baton rollback --commit <sha>` (例如: `baton rollback --commit {second_sha}`)")
+                        print("   - 撤销最近 N 轮: `baton rollback <N>` (例如: `baton rollback 2`)")
+                    print("🚀 正式发版推送指令：")
+                    print(f"   - 验收后推送: `USER_APPROVED=1 baton finish --push` (将自动压缩合并上述 {count} 个快照)")
         elif args.command == "workbench":
             print(st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})["id"])
         elif args.command == "remember":
