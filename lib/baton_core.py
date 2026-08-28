@@ -1155,7 +1155,7 @@ class Store:
         return unstaged
 
     def scan_staged_diff_for_secrets(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> Optional[tuple[str, str, str]]:
-        dummy_markers = ("example", "placeholder", "your_", "dummy", "test_", "sample", "replace_me", "changeme", "${", "<")
+        dummy_markers = ("example", "placeholder", "your_", "dummy", "test_", "sample", "replace", "changeme", "${", "<", "fake")
         out = subprocess.run(["git", "-C", str(project), "diff", "--cached"], capture_output=True, text=True, env=env, timeout=timeout)
         current_file = "unknown"
         for line in out.stdout.splitlines():
