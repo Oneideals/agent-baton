@@ -230,6 +230,22 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
 
+    x = sub.add_parser("checkpoint", help="create a local WIP snapshot commit for safe rollback without pushing")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--summary", required=True)
+    x.add_argument("--session")
+    x.add_argument("--file", action="append", default=[])
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("rollback", help="safely roll back local unpushed WIP checkpoint(s)")
+    x.add_argument("steps", nargs="?", type=int, default=1, help="number of checkpoint steps to roll back (default 1)")
+    x.add_argument("--project", default=".")
+    x.add_argument("--commit", dest="sha", help="specific commit SHA to roll back to")
+    x.add_argument("--tool", default="agent")
+    x.add_argument("--session")
+    x.add_argument("--json", action="store_true")
+
     x = sub.add_parser("workbench")
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True)
@@ -320,6 +336,22 @@ def main(argv: List[str] = None) -> int:
                     c = f"commit={res.get('commit')}" if res.get("committed") else "clean"
                     p = "pushed" if res.get("pushed") else ("push-error: " + str(res.get("push_error")) if res.get("push_error") else "not-pushed")
                     print(f"git-sync: {res['project']} ({c}, {p})")
+        elif args.command == "checkpoint":
+            res = st.checkpoint(pathlib.Path(args.project), args.tool, args.summary, session_id=args.session, files=args.file)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                if res.get("committed"):
+                    print(f"checkpoint: created {res.get('commit')} ({res.get('summary')})")
+                    print("💡 Rollback hint: `baton rollback` or `git reset --hard HEAD~1`")
+                else:
+                    print(f"checkpoint: {res.get('message', 'clean')}")
+        elif args.command == "rollback":
+            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"rollback: {res.get('summary')}")
         elif args.command == "workbench":
             print(st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})["id"])
         elif args.command == "remember":

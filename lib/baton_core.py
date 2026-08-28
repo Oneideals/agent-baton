@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
-EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory"}
+EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback"}
 ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
@@ -537,6 +537,120 @@ class Store:
 
     def resolve(self, project: pathlib.Path, tool: str, issue_id: str, text: str, session_id: Optional[str] = None) -> Dict[str, Any]:
         return self.append_project_event(project, {"kind": "resolve", "tool": tool, "session_id": session_id, "summary": text, "issues": [{"id": issue_id, "status": "resolved", "text": text}]})
+
+    def checkpoint(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        summary: str,
+        session_id: Optional[str] = None,
+        files: Optional[List[str]] = None,
+        timeout: int = 15,
+    ) -> Dict[str, Any]:
+        project = self.project_root(project)
+        git_env = dict(
+            os.environ,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
+        )
+        if files:
+            for f in files:
+                subprocess.run(["git", "-C", str(project), "add", "--", f], capture_output=True, env=git_env, timeout=timeout)
+        else:
+            subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, env=git_env, timeout=timeout)
+
+        unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
+        secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout)
+        if secret_violation:
+            subprocess.run(["git", "-C", str(project), "reset", "HEAD"], capture_output=True, env=git_env, timeout=timeout)
+            rule_name, redacted, filepath = secret_violation
+            raise ValueError(f"SECURITY ALERT: Checkpoint aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`.")
+
+        staged_check = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"], capture_output=True, env=git_env, timeout=timeout)
+        if staged_check.returncode == 0:
+            return {"project": str(project), "committed": False, "commit": None, "summary": summary, "message": "no changes to checkpoint"}
+
+        change_info = self._extract_git_changes(project, git_env, timeout=timeout)
+        top_scopes = change_info.get("top_scopes") or ["core"]
+        primary_scope = top_scopes[0] if top_scopes else "core"
+
+        clean_summary = summary.strip()
+        if not clean_summary.lower().startswith("wip"):
+            commit_subject = f"wip({primary_scope}): {clean_summary}"
+        else:
+            commit_subject = clean_summary
+
+        body_lines = [
+            commit_subject,
+            "",
+            f"Agent Tool: {tool}",
+            f"Session ID: {session_id or 'none'}",
+            f"Timestamp: {now_utc()}",
+            "",
+            "### 📌 Local Checkpoint Snapshot (Safe Rollback Point)",
+            f"- 摘要: {clean_summary}",
+        ]
+        if change_info.get("stat_summary"):
+            body_lines.append(f"- 变动统计: {self._translate_stat_summary(change_info['stat_summary'])}")
+
+        commit_msg = "\n".join(body_lines) + "\n"
+        commit_res = subprocess.run(["git", "-C", str(project), "commit", "-m", commit_msg], capture_output=True, text=True, env=git_env, timeout=timeout)
+        if commit_res.returncode != 0:
+            raise ValueError(f"git commit failed: {commit_res.stderr.strip()}")
+
+        head_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, env=git_env, timeout=timeout)
+        sha = head_res.stdout.strip()
+
+        event = self.append_project_event(project, {
+            "kind": "checkpoint",
+            "tool": tool,
+            "session_id": session_id,
+            "summary": clean_summary,
+            "commit": sha,
+            "files": [f[1] for f in change_info.get("all_files", [])],
+        })
+        event["committed"] = True
+        event["commit"] = sha
+        if unstaged:
+            event["unstaged_sensitive"] = unstaged
+        return event
+
+    def rollback(
+        self,
+        project: pathlib.Path,
+        steps: int = 1,
+        sha: Optional[str] = None,
+        tool: str = "agent",
+        session_id: Optional[str] = None,
+        timeout: int = 15,
+    ) -> Dict[str, Any]:
+        project = self.project_root(project)
+        git_env = dict(
+            os.environ,
+            GIT_TERMINAL_PROMPT="0",
+        )
+        target = sha.strip() if sha else f"HEAD~{steps}"
+
+        check = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", target], capture_output=True, text=True, env=git_env, timeout=timeout)
+        if check.returncode != 0:
+            raise ValueError(f"cannot rollback: invalid git target {target!r}")
+        target_sha = check.stdout.strip()[:7]
+
+        res = subprocess.run(["git", "-C", str(project), "reset", "--hard", target], capture_output=True, text=True, env=git_env, timeout=timeout)
+        if res.returncode != 0:
+            raise ValueError(f"rollback failed: {res.stderr.strip()}")
+
+        event = self.append_project_event(project, {
+            "kind": "rollback",
+            "tool": tool,
+            "session_id": session_id,
+            "summary": f"Rolled back to {target} ({target_sha})",
+            "target": target,
+            "target_sha": target_sha,
+        })
+        event["rolled_back"] = True
+        event["target_sha"] = target_sha
+        return event
 
     def remember(
         self,
@@ -1325,6 +1439,19 @@ class Store:
                     # 投影被 .gitignore 忽略时 add 会失败,那正是期望结果:无可提交。
                     subprocess.run(["git", "-C", str(project), "add", "--", rel], capture_output=True, env=git_env, timeout=timeout)
         elif auto_stage:
+            # 当执行全量发版推送 (scope="all" 且 push=True) 时，自动将本地累积的未推送 WIP 快照提交
+            # 压缩 (Soft Reset) 回上游基线，确保最终只生成一个高标准的五段式发版 Commit
+            if push:
+                upstream_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
+                                              capture_output=True, text=True, env=git_env, timeout=timeout)
+                if upstream_res.returncode == 0:
+                    upstream_sha = upstream_res.stdout.strip()
+                    unpushed_log = subprocess.run(["git", "-C", str(project), "log", f"{upstream_sha}..HEAD", "--oneline"],
+                                                  capture_output=True, text=True, env=git_env, timeout=timeout)
+                    unpushed_lines = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
+                    if unpushed_lines and all(re.search(r"\b(wip|checkpoint|chore\(baton\))\b", l, re.I) for l in unpushed_lines):
+                        subprocess.run(["git", "-C", str(project), "reset", "--soft", upstream_sha],
+                                       capture_output=True, env=git_env, timeout=timeout)
             subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, env=git_env, timeout=timeout)
 
         try:

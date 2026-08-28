@@ -1,0 +1,57 @@
+#!/bin/sh
+# Git Commit-Msg Hook: Enforce 5-Section Commit Specification
+# This hook ensures every commit follows the 5-section architecture review and release notes structure.
+
+# Bypass for test runners, pytest, and temporary test directories
+if [ -n "$GIT_NO_VERIFY" ] || [ -n "$BATON_TEST" ] || [ -n "$NO_VERIFY" ]; then
+  exit 0
+fi
+
+CWD="$(pwd 2>/dev/null || true)"
+case "$CWD" in
+  /tmp*|/private/tmp*|/var/folders*|/private/var/folders*|*pytest*|*test*tmp*)
+    exit 0
+    ;;
+esac
+
+COMMIT_MSG_FILE="$1"
+COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
+
+# Allow merge commits, fixup commits, and temporary wip/checkpoint/stash/baton projection commits
+if echo "$COMMIT_MSG" | grep -qiE '^(Merge|fixup!|squash!|wip(\([^\)]+\))?:|checkpoint(\([^\)]+\))?:|chore\(baton\):)'; then
+  exit 0
+fi
+
+# Check for the required sections:
+MISSING_SECTIONS=""
+
+if ! echo "$COMMIT_MSG" | grep -q "## 🎯 核心问题诊断与技术复盘"; then
+  if ! echo "$COMMIT_MSG" | grep -q "🔴 问题现象"; then
+    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 2 段：【## 🎯 核心问题诊断与技术复盘】（包含 🔴 问题现象 / 🔍 根本原因 / 💡 解决方案）"
+  fi
+fi
+
+if ! echo "$COMMIT_MSG" | grep -q "## 📢 官网/用户端发布日志"; then
+  if ! echo "$COMMIT_MSG" | grep -qE '(Release Notes|发布日志)'; then
+    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 3 段：【## 📢 官网/用户端发布日志 (Release Notes)】"
+  fi
+fi
+
+if ! echo "$COMMIT_MSG" | grep -q "## 📦 变更模块与统计"; then
+  MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 4 段：【## 📦 变更模块与统计】"
+fi
+
+if ! echo "$COMMIT_MSG" | grep -q "### 📝 核心改动明细"; then
+  if ! echo "$COMMIT_MSG" | grep -q "核心改动明细"; then
+    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 5 段：【### 📝 核心改动明细（代码级）：】"
+  fi
+fi
+
+if [ -n "$MISSING_SECTIONS" ]; then
+  echo "\n❌ [COMMIT REJECTED] 本项目强制执行【5段式发版级提交规范】！"
+  echo "当前 Commit Message 缺失以下必填区块：$MISSING_SECTIONS"
+  echo "\n📋 请参考 AGENTS.md 或 .gitmessage 标准模版补全后重新提交。\n"
+  exit 1
+fi
+
+exit 0

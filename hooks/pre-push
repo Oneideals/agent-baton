@@ -1,0 +1,51 @@
+#!/bin/sh
+# Git Pre-Push Hook: Human-in-the-loop Approval Gate
+# Prevents unauthorized or premature pushes by AI agents without explicit user approval.
+
+# 1. Bypass for test runners, pytest, and temporary test directories
+if [ -n "$GIT_NO_VERIFY" ] || [ -n "$BATON_TEST" ] || [ -n "$NO_VERIFY" ]; then
+  exit 0
+fi
+
+CWD="$(pwd 2>/dev/null || true)"
+case "$CWD" in
+  /tmp*|/private/tmp*|/var/folders*|/private/var/folders*|*pytest*|*test*tmp*)
+    exit 0
+    ;;
+esac
+
+# 2. Read ref updates from stdin: <local ref> <local sha1> <remote ref> <remote sha1>
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
+    # Branch deletion
+    continue
+  fi
+
+  # Check if the commits being pushed are just baton projection syncs
+  if [ -n "$remote_sha" ] && [ "$remote_sha" != "0000000000000000000000000000000000000000" ]; then
+    NON_PROJECTION_COMMITS=$(git log "${remote_sha}..${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null || true)
+  else
+    NON_PROJECTION_COMMITS=$(git log -n 5 "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null || true)
+  fi
+
+  # If there are real code commits being pushed, require USER_APPROVED=1 or ALLOW_PUSH=1
+  if [ -n "$NON_PROJECTION_COMMITS" ]; then
+    if [ "$USER_APPROVED" != "1" ] && [ "$ALLOW_PUSH" != "1" ]; then
+      echo ""
+      echo "🚫 [PUSH REJECTED] 防抢跑物理安全门禁已生效！"
+      echo "---------------------------------------------------------------"
+      echo "❌ 拦截原因：检测到待推送的代码变更尚未获得用户的明确验收授权。"
+      echo "💡 规范要求："
+      echo "   1. 修改代码后，必须先请用户在前端 UI / 真实环境中完成实测验收；"
+      echo "   2. 严禁 AI Agent 自作主张直接执行 git push 或 baton finish --push；"
+      echo "   3. 仅在收到用户明确指令（如'验证通过'、'提交推送'）后，方可带授权标志推送："
+      echo "      👉 USER_APPROVED=1 git push"
+      echo "      👉 USER_APPROVED=1 baton finish ... --push"
+      echo "---------------------------------------------------------------"
+      echo ""
+      exit 1
+    fi
+  fi
+done
+
+exit 0

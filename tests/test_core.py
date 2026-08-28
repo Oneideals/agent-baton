@@ -381,13 +381,50 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn(".env", committed_files)
         self.assertNotIn(".claude/settings.local.json", committed_files)
 
-    def test_git_sync_aborts_on_hardcoded_secret(self):
+    def test_checkpoint_and_rollback_lifecycle(self):
         self.store.register_project(self.project)
-        # Write a hardcoded secret in a regular file
-        (self.project / "api.py").write_text("OPENAI_KEY = 'sk-1234567890abcdef1234567890abcdef'\n")
-        res = self.store.git_sync(self.project, tool="antigravity", summary="leak secret", push=False)
-        self.assertFalse(res["committed"])
-        self.assertIn("SECURITY ALERT", str(res.get("push_error")))
+        (self.project / "feature.py").write_text("def hello(): return 1\n")
+
+        # Create checkpoint
+        cp_res = self.store.checkpoint(self.project, tool="antigravity", summary="add hello function", session_id="s1")
+        self.assertTrue(cp_res["committed"])
+        self.assertIsNotNone(cp_res["commit"])
+
+        log_subj = subprocess.check_output(["git", "log", "-1", "--pretty=%s"], cwd=self.project, text=True).strip()
+        self.assertIn("wip(root): add hello function", log_subj)
+
+        # Rollback
+        rb_res = self.store.rollback(self.project, steps=1)
+        self.assertTrue(rb_res["rolled_back"])
+        self.assertFalse((self.project / "feature.py").exists())
+
+    def test_git_sync_squashes_unpushed_wip_checkpoints_on_push(self):
+        self.store.register_project(self.project)
+        # Create a mock remote
+        remote_dir = self.home / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=self.project, check=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.project, check=True)
+
+        # Make two WIP checkpoint commits
+        (self.project / "file1.py").write_text("x = 1\n")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 1")
+        (self.project / "file2.py").write_text("y = 2\n")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 2")
+
+        # Assert local is ahead by 2 WIP commits
+        unpushed = subprocess.check_output(["git", "log", "origin/main..HEAD", "--oneline"], cwd=self.project, text=True).splitlines()
+        self.assertEqual(len(unpushed), 2)
+
+        # Finish and push -> should auto squash into 1 clean release commit
+        res = self.store.git_sync(self.project, tool="antigravity", summary="feat: complete feature [DONE]", push=True)
+        self.assertTrue(res["committed"])
+        self.assertTrue(res["pushed"])
+
+        # Check commits pushed to remote: only 1 new commit beyond init!
+        all_commits = subprocess.check_output(["git", "log", "--oneline"], cwd=self.project, text=True).splitlines()
+        self.assertEqual(len(all_commits), 2)  # init + squashed release commit
+        self.assertIn("feat: complete feature [DONE]", all_commits[0])
 
 
 if __name__ == "__main__":

@@ -19,18 +19,37 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
 ## At The End Of Project Work
 
 1. Derive changed files from actual Git state, not conversation memory.
-2. Two-stage handoff & release workflow:
-   - **When code editing is completed (Pending User Verification)**:
-     Release the lease without touching Git, allowing the user to test and verify in the working tree:
+2. Two-stage handoff & safety gate workflow:
+   - **Phase 1: Starting Work (Register Lease)**:
+     `baton start --project <root> --tool <tool> --summary <task> --session <session-id> --file <path> ...`
+   - **Phase 2: Code Edits Completed (Local Snapshot & Rollback Safety — NO PUSH)**:
+     Create a local lightweight checkpoint commit to guarantee instant, zero-loss rollback:
+     `baton checkpoint --project <root> --tool <tool> --summary "<requirement summary>"`
+     And release the lease:
      `baton finish --project <root> --tool <tool> --session <session-id> --summary <result>`
-   - **When verified by the user or explicitly requested to commit**:
-     Perform the standardized 5-section commit and push to GitHub:
-     `baton finish --project <root> --tool <tool> --session <session-id> --summary <result> --push`
-     *(This automatically regenerates root `PROGRESS.md` with `[DONE]`/`[TODO]` milestones, creates a standardized commit, and pushes to the current branch.)*
+     - **Deterministic Rollback**: If the user wants to revert any turn, run `baton rollback [steps]` or `git reset --hard HEAD~1`.
+     - **STRICT GATE**: Present the results to the user and **WAIT FOR USER VALIDATION in UI/environment**. Do NOT push to remote!
+   - **Phase 3: User Verified & Explicit Push Instruction (Delivery & Squash Push)**:
+     ONLY after the user explicitly verifies and instructs to commit/push:
+     ```bash
+     USER_APPROVED=1 baton finish --project <root> --tool <tool> --session <session-id> \
+       --summary "<type>(<scope>): <concise summary> [DONE]" \
+       --root-cause @/path/to/root_cause.json \
+       --release-note "<user facing release note>" \
+       --file-note "<path>=<code-level explanation>" \
+       --push
+     ```
+     *(This automatically squashes any local unpushed WIP checkpoints into a single clean 5-section release commit, regenerates root `PROGRESS.md`, and pushes to the remote branch.)*
+
+   ### 🚫 Physical Human-in-the-Loop Pre-Push Approval Gate
+   All projects managed by Baton have physical Git hooks (`hooks/pre-push` & `hooks/commit-msg`):
+   - **Enforcement**: Any `git push` attempt containing code commits without `USER_APPROVED=1` is **hard-blocked** by Git at the transport layer.
+   - **Commit-Msg Enforcement**: Every commit must follow the 5-section architecture review and release notes structure.
+   - **Rule**: AI agents are strictly forbidden from bypassing this check. Premature commits or pushes before user verification will be rejected.
 
    The commit body follows a five-section format. Sections 3-5 are generated from the
    diff; sections 1-2 carry *why* and *what it means for users* — neither can be derived
-   from a diff, so you must supply them. Omit them and you get a three-section commit.
+   from a diff, so you must supply them.
 
    ```
    --root-cause '<json>'        # 1. root-cause analysis; {title, symptom, cause, fixes[]};

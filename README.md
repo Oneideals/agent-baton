@@ -75,6 +75,8 @@ baton recall npm
 baton init <project>                     # 显式注册 Git 项目，不改工作树
 baton status <project>                   # 查活跃租约、未决问题、git 事实
 baton start --project P --tool T --session S --summary '...' --file F [--file F2 ...]
+baton checkpoint --project P --tool T --summary '...' [--session S]  # 本地快照（防后悔，秒回退，不推送）
+baton rollback [steps] [--commit <sha>]                              # 回退到指定或上一轮快照
 baton heartbeat --project P --tool T --session S
 baton finish --project P --tool T --session S --summary '...' [--issue 'id:open:text'] [--push]
 baton abort --project P --tool T --session S --summary '<中断原因>'
