@@ -19,9 +19,14 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
 ## At The End Of Project Work
 
 1. Derive changed files from actual Git state, not conversation memory.
-2. Finish the lease and automatically commit & push to GitHub:
-   `baton finish --project <root> --tool <tool> --session <session-id> --summary <result> --push`
-   *(This automatically regenerates root `PROGRESS.md` with `[DONE]`/`[TODO]` milestones, creates a standardized commit, and pushes to the current branch.)*
+2. Two-stage handoff & release workflow:
+   - **When code editing is completed (Pending User Verification)**:
+     Release the lease without touching Git, allowing the user to test and verify in the working tree:
+     `baton finish --project <root> --tool <tool> --session <session-id> --summary <result>`
+   - **When verified by the user or explicitly requested to commit**:
+     Perform the standardized 5-section commit and push to GitHub:
+     `baton finish --project <root> --tool <tool> --session <session-id> --summary <result> --push`
+     *(This automatically regenerates root `PROGRESS.md` with `[DONE]`/`[TODO]` milestones, creates a standardized commit, and pushes to the current branch.)*
 
    The commit body follows a five-section format. Sections 3-5 are generated from the
    diff; sections 1-2 carry *why* and *what it means for users* — neither can be derived

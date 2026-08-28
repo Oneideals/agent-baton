@@ -36,7 +36,7 @@ if [ -n "$ROOT" ]; then
     printf '\n[活跃记忆:全局 + 本项目]\n'
     "$BATON" recall --project "$ROOT" --limit 8 2>/dev/null
   )"
-  RULE="本会话若修改文件:动手前 \`baton start --project <root> --tool $TOOL --session <id> --summary <任务> --file <path>\` 登记租约,收尾 \`baton finish --project <root> --tool $TOOL --session <id> --summary <结果>\`(--session 必填);若已有活跃租约覆盖同一批文件则停下协调或另开 worktree;产出可复用结论用 \`baton remember --tool $TOOL --key <key> --category <decision|lesson|plan|preference|progress|project> --text <事实>\`。"
+  RULE="本会话若修改文件:动手前 \`baton start --project <root> --tool $TOOL --session <id> --summary <任务> --file <path>\` 登记租约;代码写完后先仅释放租约并留待用户验证(严禁擅自 --push): \`baton finish --project <root> --tool $TOOL --session <id> --summary <结果>\`;用户确认验收后或明确要求提交时方可带 \`--push\` 五段式发版;若已有活跃租约覆盖同一批文件则停下协调或另开 worktree;产出可复用结论用 \`baton remember --tool $TOOL --key <key> --category <decision|lesson|plan|preference|progress|project> --text <事实>\`。"
 else
   BODY="$(
     printf '当前不在 Git 项目内 (cwd: %s)\n\n[活跃全局记忆]\n' "$CWD"
