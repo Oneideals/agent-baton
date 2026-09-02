@@ -25,10 +25,15 @@ def main() -> None:
         except Exception:
             pass
 
-    # Only inject on invocation 1 to avoid token spam, unless specifically requested
+    # On subsequent turns, inject a lightweight reminder to prevent attention drift across multi-turn sessions
     invocation_num = payload.get("invocationNum", 1)
     if invocation_num > 1:
-        print(json.dumps({"injectSteps": []}))
+        reminder = (
+            "## 🎽 Agent Baton 交付纪律 (持续常驻)\n\n"
+            "📌 本轮若涉及任何代码/文件修改，必须执行 `baton checkpoint` 打本地快照，"
+            "并在回复末尾**强制附带【版本快照与回滚卡片】**（含快照 SHA、修改摘要与快捷回退指令）！严禁擅自 `--push`。"
+        )
+        print(json.dumps({"injectSteps": [{"ephemeralMessage": reminder}]}, ensure_ascii=False))
         return
 
     workspaces = payload.get("workspacePaths", [])
