@@ -213,6 +213,23 @@ class Store:
             return self._append_unlocked(path, event)
 
     def append_event(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        if data.get("kind") == "workbench":
+            last = self.read_jsonl(self.workbench_path)
+            if last:
+                prev = last[-1]
+                if (
+                    prev.get("kind") == "workbench"
+                    and prev.get("tool") == data.get("tool")
+                    and prev.get("files") == data.get("files")
+                    and prev.get("summary") == data.get("summary")
+                ):
+                    try:
+                        prev_dt = dt.datetime.fromisoformat(prev["ts"].replace("Z", "+00:00"))
+                        now_dt = dt.datetime.now(dt.timezone.utc)
+                        if abs((now_dt - prev_dt).total_seconds()) < 5:
+                            return prev
+                    except Exception:
+                        pass
         return self._append(self.workbench_path, self._event(data))
 
     def append_project_event(self, project: pathlib.Path, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -387,6 +404,74 @@ class Store:
         except (OSError, json.JSONDecodeError):
             return []
         return [pathlib.Path(x) for x in data if pathlib.Path(x).is_dir()]
+
+    def unregister_project(self, project: pathlib.Path) -> bool:
+        project_str = str(project)
+        resolved_str = None
+        try:
+            resolved_str = str(self.project_root(project))
+        except Exception:
+            try:
+                resolved_str = str(pathlib.Path(project).expanduser().resolve())
+            except Exception:
+                pass
+
+        with locked(self.lock_path):
+            try:
+                data = json.loads(self.projects_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return False
+
+            keys_to_remove = []
+            for key in data:
+                if key == project_str or (resolved_str and key == resolved_str):
+                    keys_to_remove.append(key)
+                else:
+                    try:
+                        if pathlib.Path(key).expanduser().resolve() == pathlib.Path(project).expanduser().resolve():
+                            keys_to_remove.append(key)
+                    except Exception:
+                        pass
+
+            if not keys_to_remove:
+                return False
+
+            for k in set(keys_to_remove):
+                if k in data:
+                    del data[k]
+            atomic_write(self.projects_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            return True
+
+    def prune_projects(self) -> Dict[str, List[str]]:
+        with locked(self.lock_path):
+            try:
+                data = json.loads(self.projects_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return {"pruned_dead": [], "pruned_duplicates": []}
+
+            pruned_dead = []
+            pruned_duplicates = []
+            new_data: Dict[str, Any] = {}
+            seen_canonical: Dict[str, str] = {}
+
+            for raw_key, info in list(data.items()):
+                p = pathlib.Path(raw_key).expanduser()
+                if not p.exists() or not p.is_dir():
+                    pruned_dead.append(raw_key)
+                    continue
+
+                canonical = str(p.resolve())
+                if canonical in seen_canonical:
+                    pruned_duplicates.append(raw_key)
+                    continue
+
+                seen_canonical[canonical] = canonical
+                new_data[canonical] = {"path": canonical, "registered_at": info.get("registered_at", now_utc())}
+                if raw_key != canonical:
+                    pruned_duplicates.append(raw_key)
+
+            atomic_write(self.projects_path, json.dumps(new_data, ensure_ascii=False, indent=2) + "\n")
+            return {"pruned_dead": pruned_dead, "pruned_duplicates": pruned_duplicates}
 
     def git_facts(self, project: pathlib.Path) -> Dict[str, Any]:
         project = pathlib.Path(project)
@@ -623,12 +708,32 @@ class Store:
         tool: str = "agent",
         session_id: Optional[str] = None,
         timeout: int = 15,
+        force: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         git_env = dict(
             os.environ,
             GIT_TERMINAL_PROMPT="0",
         )
+        if not force:
+            status_check = subprocess.run(
+                ["git", "-C", str(project), "status", "--porcelain"],
+                capture_output=True, text=True, env=git_env, timeout=timeout
+            )
+            if status_check.returncode == 0 and status_check.stdout.strip():
+                lines = [l.strip() for l in status_check.stdout.splitlines() if l.strip()]
+                non_meta = []
+                for line in lines:
+                    parts = line.split(maxsplit=1)
+                    if len(parts) == 2:
+                        p = parts[1]
+                        if not (p in BATON_META_PATHS or p.startswith(".agent-baton")):
+                            non_meta.append(p)
+                    else:
+                        non_meta.append(line)
+                if non_meta:
+                    raise ValueError(f"cannot rollback: working tree has uncommitted changes in {non_meta}. Stash or checkpoint them first, or pass force=True.")
+
         target = sha.strip() if sha else f"HEAD~{steps}"
 
         check = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", target], capture_output=True, text=True, env=git_env, timeout=timeout)
@@ -1080,6 +1185,26 @@ class Store:
         problems = self._doctor_path(self.workbench_path)
         for path in sorted((self.root / "archive").glob("workbench-*.jsonl")):
             problems.extend(self._doctor_path(path))
+
+        # Check projects.json for dead paths and duplicate canonical paths
+        try:
+            data = json.loads(self.projects_path.read_text(encoding="utf-8"))
+            seen_canonical: Dict[str, str] = {}
+            for raw_key in data:
+                p = pathlib.Path(raw_key).expanduser()
+                if not p.exists():
+                    problems.append(f"registered project not found on disk: {raw_key}")
+                elif not p.is_dir():
+                    problems.append(f"registered project path is not a directory: {raw_key}")
+                else:
+                    canonical = str(p.resolve())
+                    if canonical in seen_canonical:
+                        problems.append(f"duplicate registered project (canonical {canonical}): {raw_key} conflicts with {seen_canonical[canonical]}")
+                    else:
+                        seen_canonical[canonical] = raw_key
+        except Exception as exc:
+            problems.append(f"malformed projects.json: {exc}")
+
         for project in self.registered_projects():
             p = project / ".agent-baton" / "events.jsonl"
             problems.extend(self._doctor_path(p))
@@ -1489,8 +1614,16 @@ class Store:
             if push:
                 upstream_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
                                               capture_output=True, text=True, env=git_env, timeout=timeout)
+                upstream_sha = None
                 if upstream_res.returncode == 0:
                     upstream_sha = upstream_res.stdout.strip()
+                else:
+                    origin_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", f"origin/{branch}"],
+                                                capture_output=True, text=True, env=git_env, timeout=timeout)
+                    if origin_res.returncode == 0:
+                        upstream_sha = origin_res.stdout.strip()
+
+                if upstream_sha:
                     unpushed_log = subprocess.run(["git", "-C", str(project), "log", f"{upstream_sha}..HEAD", "--oneline"],
                                                   capture_output=True, text=True, env=git_env, timeout=timeout)
                     unpushed_lines = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
@@ -1643,6 +1776,9 @@ class Store:
 
             # If nothing was committed, check if local has unpushed commits
             if not result["committed"]:
+                if scope == "projection":
+                    # Projection scope only pushes what it committed; never push user's unpushed commits
+                    return result
                 ahead_check = subprocess.run(
                     ["git", "-C", str(project), "log", "@{u}..HEAD", "--oneline"],
                     capture_output=True,

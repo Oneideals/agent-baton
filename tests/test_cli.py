@@ -113,7 +113,35 @@ class CliTests(unittest.TestCase):
         progress_text = (self.repo / "PROGRESS.md").read_text(encoding="utf-8")
         self.assertIn("trae", progress_text)
 
+    def test_cli_unregister_and_prune(self):
+        self.run_cli("init", str(self.repo))
+        r = self.run_cli("status", str(self.repo))
+        self.assertEqual(r.returncode, 0)
+
+        # Prune with nothing to prune
+        r = self.run_cli("prune", "--json")
+        self.assertEqual(r.returncode, 0)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["pruned_dead"], [])
+
+        # Unregister
+        r = self.run_cli("unregister", str(self.repo))
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("unregistered", r.stdout)
+
+        # Unregister again -> fails
+        r = self.run_cli("unregister", str(self.repo))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_cli_install_hooks_git(self):
+        self.run_cli("init", str(self.repo))
+        r = self.run_cli("install-hooks", "--project", str(self.repo), "--git")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.repo / ".git" / "hooks" / "pre-push").exists())
+        self.assertTrue((self.repo / ".git" / "hooks" / "commit-msg").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

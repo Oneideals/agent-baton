@@ -182,6 +182,17 @@ def main(argv: List[str] = None) -> int:
     x = sub.add_parser("init", help="explicitly register a Git project; does not modify the worktree")
     x.add_argument("path", nargs="?", default=".")
 
+    x = sub.add_parser("unregister", help="remove a registered Git project from baton")
+    x.add_argument("path", nargs="?", default=".")
+
+    x = sub.add_parser("prune", help="prune non-existent and duplicate project registrations")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("install-hooks", help="install git hooks (pre-push, commit-msg) or register antigravity hook")
+    x.add_argument("--project", default=".")
+    x.add_argument("--antigravity", action="store_true", help="register baton hook into ~/.gemini/config/hooks.json")
+    x.add_argument("--git", action="store_true", help="install pre-push and commit-msg into target git repo")
+
     x = sub.add_parser("status")
     x.add_argument("path", nargs="?", default=".")
     x.add_argument("--json", action="store_true")
@@ -244,6 +255,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--commit", dest="sha", help="specific commit SHA to roll back to")
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
+    x.add_argument("-f", "--force", action="store_true", help="force rollback even if working tree has uncommitted changes")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("checkpoints", help="list all unpushed local WIP checkpoints pending release")
@@ -295,6 +307,82 @@ def main(argv: List[str] = None) -> int:
         if args.command == "init":
             root = st.register_project(pathlib.Path(args.path))
             print(f"registered: {root}")
+        elif args.command == "unregister":
+            ok = st.unregister_project(pathlib.Path(args.path))
+            if ok:
+                print(f"unregistered: {args.path}")
+            else:
+                print(f"project not found in registry: {args.path}", file=sys.stderr)
+                return 1
+        elif args.command == "prune":
+            res = st.prune_projects()
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                dead_count = len(res["pruned_dead"])
+                dup_count = len(res["pruned_duplicates"])
+                if dead_count == 0 and dup_count == 0:
+                    print("✨ 注册表健康，未发现失效或重复项目。")
+                else:
+                    print(f"🧹 清理完成：移除了 {dead_count} 个失效项目，合并了 {dup_count} 个重复/软链项目。")
+                    for d in res["pruned_dead"]:
+                        print(f"  - [失效已删除] {d}")
+                    for dup in res["pruned_duplicates"]:
+                        print(f"  - [重复已合并] {dup}")
+        elif args.command == "install-hooks":
+            target_git = args.git
+            target_agy = args.antigravity
+            if not target_git and not target_agy:
+                target_git = True
+                target_agy = True
+
+            baton_root = pathlib.Path(__file__).resolve().parents[1]
+
+            if target_git:
+                try:
+                    proj = st.project_root(pathlib.Path(args.project))
+                    hooks_dir = proj / ".git" / "hooks"
+                    hooks_dir.mkdir(parents=True, exist_ok=True)
+                    src_hooks = baton_root / "hooks"
+                    for hname in ("pre-push", "commit-msg"):
+                        src = src_hooks / hname
+                        dst = hooks_dir / hname
+                        if src.exists():
+                            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+                            dst.chmod(0o755)
+                            print(f"git hook installed: {dst}")
+                except Exception as exc:
+                    print(f"failed to install git hooks: {exc}", file=sys.stderr)
+
+            if target_agy:
+                try:
+                    config_dir = pathlib.Path.home() / ".gemini" / "config"
+                    config_dir.mkdir(parents=True, exist_ok=True)
+                    hooks_json = config_dir / "hooks.json"
+                    data = {}
+                    if hooks_json.exists():
+                        try:
+                            data = json.loads(hooks_json.read_text(encoding="utf-8"))
+                        except Exception:
+                            data = {}
+
+                    hook_script = baton_root / "hooks" / "antigravity-baton-hook.py"
+                    python_bin = "/opt/homebrew/bin/python3" if pathlib.Path("/opt/homebrew/bin/python3").exists() else (sys.executable or "python3")
+                    cmd_str = f"{python_bin} {hook_script}"
+
+                    data["baton"] = {
+                        "PreInvocation": [
+                            {
+                                "type": "command",
+                                "command": cmd_str,
+                                "timeout": 15,
+                            }
+                        ]
+                    }
+                    atomic_write(hooks_json, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                    print(f"antigravity hook registered: {hooks_json}")
+                except Exception as exc:
+                    print(f"failed to register antigravity hook: {exc}", file=sys.stderr)
         elif args.command == "status":
             status = st.project_status(pathlib.Path(args.path))
             print(json.dumps(status, ensure_ascii=False, indent=2) if args.json else "", end="") if args.json else print_status(status)
@@ -353,7 +441,7 @@ def main(argv: List[str] = None) -> int:
                 else:
                     print(f"checkpoint: {res.get('message', 'clean')}")
         elif args.command == "rollback":
-            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session)
+            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session, force=args.force)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:

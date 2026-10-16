@@ -39,9 +39,9 @@ def start_worker(root, project, index, queue):
 class CoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-v2-test-")
-        self.home = pathlib.Path(self.tmp.name)
+        self.home = pathlib.Path(self.tmp.name).resolve()
         self.store = hc.Store(self.home / ".agent-baton")
-        self.project = self.home / "repo"
+        self.project = (self.home / "repo").resolve()
         self.project.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.project, check=True)
@@ -49,6 +49,7 @@ class CoreTests(unittest.TestCase):
         (self.project / "a.txt").write_text("one\n")
         subprocess.run(["git", "add", "a.txt"], cwd=self.project, check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=self.project, check=True)
+        subprocess.run(["git", "branch", "-M", "main"], cwd=self.project, check=True)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -453,8 +454,78 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(res2["checkpoints"][1]["is_head"])
         self.assertIn("add a.py", res2["checkpoints"][1]["summary"])
 
+    def test_unregister_project(self):
+        self.store.register_project(self.project)
+        self.assertIn(self.project, self.store.registered_projects())
+        ok = self.store.unregister_project(self.project)
+        self.assertTrue(ok)
+        self.assertNotIn(self.project, self.store.registered_projects())
+        self.assertFalse(self.store.unregister_project(self.project))
+
+    def test_prune_projects(self):
+        self.store.register_project(self.project)
+        dead_path = self.home / "nonexistent"
+        symlink_path = self.home / "repo-symlink"
+        symlink_path.symlink_to(self.project)
+
+        projects_file = self.home / ".agent-baton" / "projects.json"
+        data = json.loads(projects_file.read_text())
+        data[str(dead_path)] = {"path": str(dead_path), "registered_at": "2026-01-01T00:00:00Z"}
+        data[str(symlink_path)] = {"path": str(symlink_path), "registered_at": "2026-01-01T00:00:00Z"}
+        projects_file.write_text(json.dumps(data))
+
+        res = self.store.prune_projects()
+        self.assertIn(str(dead_path), res["pruned_dead"])
+        self.assertIn(str(symlink_path), res["pruned_duplicates"])
+
+        # Subsequent prune finds nothing
+        res2 = self.store.prune_projects()
+        self.assertEqual(res2["pruned_dead"], [])
+        self.assertEqual(res2["pruned_duplicates"], [])
+
+    def test_doctor_detects_dead_and_duplicate_projects(self):
+        self.store.register_project(self.project)
+        dead_path = self.home / "nonexistent"
+        symlink_path = self.home / "repo-symlink"
+        symlink_path.symlink_to(self.project)
+
+        projects_file = self.home / ".agent-baton" / "projects.json"
+        data = json.loads(projects_file.read_text())
+        data[str(dead_path)] = {"path": str(dead_path), "registered_at": "2026-01-01T00:00:00Z"}
+        data[str(symlink_path)] = {"path": str(symlink_path), "registered_at": "2026-01-01T00:00:00Z"}
+        projects_file.write_text(json.dumps(data))
+
+        problems = self.store.doctor()
+        self.assertTrue(any("not found on disk" in p and str(dead_path) in p for p in problems))
+        self.assertTrue(any("duplicate registered project" in p and str(symlink_path) in p for p in problems))
+
+    def test_rollback_aborts_on_uncommitted_changes_unless_forced(self):
+        self.store.register_project(self.project)
+        (self.project / "step1.txt").write_text("1")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 1")
+
+        # Dirty worktree without checkpoint
+        (self.project / "uncommitted.txt").write_text("dangerous")
+
+        with self.assertRaises(ValueError) as ctx:
+            self.store.rollback(self.project, steps=1)
+        self.assertIn("working tree has uncommitted changes", str(ctx.exception))
+
+        # Forced rollback succeeds
+        rb_res = self.store.rollback(self.project, steps=1, force=True)
+        self.assertTrue(rb_res["rolled_back"])
+
+    def test_workbench_debounces_rapid_duplicate_events(self):
+        e1 = self.store.append_event({"kind": "workbench", "tool": "test", "summary": "action", "files": ["f.txt"]})
+        e2 = self.store.append_event({"kind": "workbench", "tool": "test", "summary": "action", "files": ["f.txt"]})
+        self.assertEqual(e1["id"], e2["id"])
+        # Different summary is not debounced
+        e3 = self.store.append_event({"kind": "workbench", "tool": "test", "summary": "different", "files": ["f.txt"]})
+        self.assertNotEqual(e1["id"], e3["id"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

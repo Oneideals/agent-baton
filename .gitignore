@@ -8,6 +8,7 @@ LAST-RENAME-BACKUP
 backups/
 views/
 memory/
+archive/
 
 # Python 缓存
 __pycache__/
