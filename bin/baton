@@ -211,6 +211,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--session", required=True)
     x.add_argument("--issue", action="append", default=[], type=issue_arg)
     x.add_argument("--push", action="store_true", help="automatically stage, commit, and push to GitHub")
+    x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     add_commit_body_args(x)
 
     x = sub.add_parser("heartbeat")
@@ -238,6 +239,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--summary", default="sync project progress")
     x.add_argument("--all", action="store_true", help="sync all registered projects (projection scope only)")
     x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
+    x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
 
@@ -255,7 +257,32 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--commit", dest="sha", help="specific commit SHA to roll back to")
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
+    x.add_argument("--file", action="append", default=[], help="selectively roll back specific file(s) only")
     x.add_argument("-f", "--force", action="store_true", help="force rollback even if working tree has uncommitted changes")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("lease-break", help="forcefully break/clear active leases for a project")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", default="agent")
+    x.add_argument("--session")
+    x.add_argument("-f", "--force", action="store_true", help="force break all active leases even if multiple exist")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("handoff", help="create a structured handoff envelope for another agent/tool")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--summary", required=True)
+    x.add_argument("--to", dest="to_tool", help="target agent/tool (default: any)")
+    x.add_argument("--context", help="handoff context/details (supports text or @file)")
+    x.add_argument("--session")
+    x.add_argument("--file", action="append", default=[])
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("pickup", help="inspect or accept pending handoff envelopes")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--accept", action="store_true", help="accept and claim the pending handoff")
+    x.add_argument("--session")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("checkpoints", help="list all unpushed local WIP checkpoints pending release")
@@ -284,6 +311,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--project")
     x.add_argument("--category", choices=sorted(MEMORY_CATEGORIES))
     x.add_argument("--limit", type=int, default=20)
+    x.add_argument("--top-k", type=int, default=None, help="limit recall to top-k most relevant memories")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("review", help="render a daily BATON review and memory index into Obsidian")
@@ -392,7 +420,7 @@ def main(argv: List[str] = None) -> int:
         elif args.command == "finish":
             event = st.finish(pathlib.Path(args.project), args.tool, args.summary, args.session, args.issue, push=args.push,
                               root_causes=args.root_cause, release_notes=args.release_note,
-                              file_notes=dict(args.file_note))
+                              file_notes=dict(args.file_note), no_squash=args.no_squash)
             print(event["id"])
             if args.push and event.get("git_sync"):
                 gs = event["git_sync"]
@@ -421,7 +449,7 @@ def main(argv: List[str] = None) -> int:
             else:
                 res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push,
                                   root_causes=args.root_cause, release_notes=args.release_note,
-                                  file_notes=dict(args.file_note))
+                                  file_notes=dict(args.file_note), no_squash=args.no_squash)
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
@@ -441,11 +469,53 @@ def main(argv: List[str] = None) -> int:
                 else:
                     print(f"checkpoint: {res.get('message', 'clean')}")
         elif args.command == "rollback":
-            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session, force=args.force)
+            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session, force=args.force, files=args.file)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 print(f"rollback: {res.get('summary')}")
+        elif args.command == "lease-break":
+            res = st.break_lease(pathlib.Path(args.project), tool=args.tool, session_id=args.session, force=args.force)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                if res.get("broken"):
+                    print(f"🧹 Cleared {len(res['cleared_sessions'])} active lease(s): {', '.join(res['cleared_sessions'])}")
+                else:
+                    print("✨ No active leases found.")
+        elif args.command == "handoff":
+            ctx = args.context or ""
+            if ctx.startswith("@"):
+                cpath = pathlib.Path(ctx[1:]).expanduser()
+                if cpath.exists():
+                    ctx = cpath.read_text(encoding="utf-8")
+            envelope = st.handoff(pathlib.Path(args.project), args.tool, args.summary, to_tool=args.to_tool,
+                                  context=ctx, session_id=args.session, files=args.file)
+            if args.json:
+                print(json.dumps(envelope, ensure_ascii=False, indent=2))
+            else:
+                print(f"🤝 [HANDOFF] ID: {envelope['handoff_id']} (to: {envelope['to_tool']})")
+                print(f"   Summary: {envelope['summary']}")
+                if envelope.get("context"):
+                    print(f"   Context: {envelope['context']}")
+        elif args.command == "pickup":
+            envelopes = st.pickup(pathlib.Path(args.project), args.tool, accept=args.accept, session_id=args.session)
+            if args.json:
+                print(json.dumps(envelopes, ensure_ascii=False, indent=2))
+            else:
+                if not envelopes:
+                    print(f"✨ 没有针对 tool `{args.tool}` 的待接力任务 (No pending handoffs).")
+                else:
+                    for env in envelopes:
+                        status_tag = f"[{env.get('status', 'pending').upper()}]"
+                        print(f"📦 {status_tag} {env.get('handoff_id')} from {env.get('tool')} -> {env.get('to_tool')}")
+                        print(f"   Summary: {env.get('summary')}")
+                        if env.get("context"):
+                            print(f"   Context: {env.get('context')}")
+                        if env.get("files"):
+                            print(f"   Files: {', '.join(env.get('files'))}")
+                    if not args.accept:
+                        print("\n💡 提示：运行 `baton pickup --tool <tool> --accept` 接力认领该任务")
         elif args.command == "checkpoints":
             res = st.list_checkpoints(pathlib.Path(args.project))
             if args.json:
@@ -482,7 +552,7 @@ def main(argv: List[str] = None) -> int:
             print(event["id"])
         elif args.command == "recall":
             project = pathlib.Path(args.project) if args.project else None
-            memories = st.recall(args.query, project=project, category=args.category, limit=args.limit)
+            memories = st.recall(args.query, project=project, category=args.category, limit=args.limit, top_k=args.top_k)
             if args.json:
                 print(json.dumps(memories, ensure_ascii=False, indent=2))
             else:

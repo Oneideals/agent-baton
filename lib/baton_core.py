@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
-EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback"}
+EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup"}
 ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
@@ -587,13 +587,123 @@ class Store:
                 raise ActiveLeaseError("active session_id already exists")
             if any(self.paths_overlap(files, x.get("files", [])) for x in active):
                 raise ActiveLeaseError("active baton lease overlaps requested files")
-            event = self._event({"kind": "start", "tool": tool, "summary": summary, "files": files, "session_id": session_id, "base_head": self.git_facts(project).get("head"), "project": str(project)})
+            event = self._event({"kind": "start", "tool": tool, "summary": summary, "files": files, "session_id": session_id, "base_head": self.git_facts(project).get("head"), "project": str(project), "pid": os.getpid()})
             result = self._append_unlocked(path, event)
         try:
             self.write_project_view(project)
         except Exception as exc:
             result = dict(result, projection_error=str(exc))
         return result
+
+    def break_lease(
+        self,
+        project: pathlib.Path,
+        tool: str = "agent",
+        session_id: Optional[str] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        project = self.project_root(project)
+        path = project / ".agent-baton" / "events.jsonl"
+        with locked(self.lock_path):
+            active = self._active_from_events(self.read_jsonl(path))
+            if not active:
+                return {"project": str(project), "broken": False, "cleared_sessions": []}
+            if session_id:
+                target = [x for x in active if x.get("session_id") == session_id]
+                if not target:
+                    raise ValueError(f"session_id not found in active leases: {session_id}")
+            else:
+                if len(active) > 1 and not force:
+                    raise ValueError(f"multiple active leases ({len(active)}), specify --session or pass --force")
+                target = active
+
+            cleared = []
+            for lease in target:
+                sid = lease.get("session_id")
+                t = lease.get("tool", tool)
+                self._append_unlocked(path, self._event({
+                    "kind": "abort",
+                    "tool": t,
+                    "session_id": sid,
+                    "summary": f"Lease broken/cleared by {tool}",
+                }))
+                cleared.append(sid)
+
+        try:
+            self.write_project_view(project)
+        except Exception:
+            pass
+        return {"project": str(project), "broken": True, "cleared_sessions": cleared}
+
+    def handoff(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        summary: str,
+        to_tool: Optional[str] = None,
+        context: Optional[str] = None,
+        session_id: Optional[str] = None,
+        files: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        project = self.project_root(project)
+        norm_files = self.normalize_files(project, files) if files else []
+        envelope = {
+            "kind": "handoff",
+            "handoff_id": str(uuid.uuid4())[:8],
+            "tool": tool,
+            "to_tool": to_tool or "any",
+            "summary": summary,
+            "context": context or "",
+            "files": norm_files,
+            "session_id": session_id or "",
+            "status": "pending",
+        }
+        self.append_project_event(project, envelope)
+        return envelope
+
+    def pickup(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        accept: bool = False,
+        session_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        project = self.project_root(project)
+        events = self.read_jsonl(project / ".agent-baton" / "events.jsonl")
+        handoffs: Dict[str, Dict[str, Any]] = {}
+        for e in events:
+            if e.get("kind") == "handoff":
+                hid = e.get("handoff_id")
+                if hid:
+                    handoffs[hid] = dict(e)
+            elif e.get("kind") == "pickup":
+                hid = e.get("handoff_id")
+                if hid and hid in handoffs:
+                    handoffs[hid]["status"] = "accepted"
+                    handoffs[hid]["accepted_by"] = e.get("tool")
+                    handoffs[hid]["accepted_at"] = e.get("ts")
+
+        pending = [
+            h for h in handoffs.values()
+            if h.get("status") == "pending"
+            and (h.get("to_tool") in ("any", None, tool) or h.get("tool") != tool)
+        ]
+
+        if accept and pending:
+            accepted_envelope = pending[0]
+            hid = accepted_envelope["handoff_id"]
+            self.append_project_event(project, {
+                "kind": "pickup",
+                "tool": tool,
+                "handoff_id": hid,
+                "session_id": session_id or "",
+                "summary": f"Accepted handoff {hid}: {accepted_envelope.get('summary')}",
+            })
+            accepted_envelope["status"] = "accepted"
+            accepted_envelope["accepted_by"] = tool
+            return [accepted_envelope]
+
+        return pending
 
     def finish(
         self,
@@ -606,6 +716,7 @@ class Store:
         root_causes: Optional[List[Dict[str, Any]]] = None,
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
+        no_squash: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         event = self._transition(project, tool, session_id, {"kind": "finish", "summary": summary, "git": self.git_facts(project), "issues": issues or []})
@@ -614,6 +725,7 @@ class Store:
                 sync_result = self.git_sync(
                     project, tool=tool, summary=summary, issues=issues, push=True,
                     root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
+                    no_squash=no_squash,
                 )
                 event["git_sync"] = sync_result
             except Exception as exc:
@@ -709,12 +821,40 @@ class Store:
         session_id: Optional[str] = None,
         timeout: int = 15,
         force: bool = False,
+        files: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         git_env = dict(
             os.environ,
             GIT_TERMINAL_PROMPT="0",
         )
+        target = sha.strip() if sha else f"HEAD~{steps}"
+
+        check = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", target], capture_output=True, text=True, env=git_env, timeout=timeout)
+        if check.returncode != 0:
+            raise ValueError(f"cannot rollback: invalid git target {target!r}")
+        target_sha = check.stdout.strip()[:7]
+
+        if files:
+            normalized_files = self.normalize_files(project, files)
+            for f in normalized_files:
+                res = subprocess.run(["git", "-C", str(project), "checkout", target, "--", f], capture_output=True, text=True, env=git_env, timeout=timeout)
+                if res.returncode != 0:
+                    raise ValueError(f"rollback failed for {f}: {res.stderr.strip()}")
+            event = self.append_project_event(project, {
+                "kind": "rollback",
+                "tool": tool,
+                "session_id": session_id,
+                "summary": f"Rolled back {len(normalized_files)} file(s) to {target} ({target_sha})",
+                "target": target,
+                "target_sha": target_sha,
+                "files": normalized_files,
+            })
+            event["rolled_back"] = True
+            event["target_sha"] = target_sha
+            event["files"] = normalized_files
+            return event
+
         if not force:
             status_check = subprocess.run(
                 ["git", "-C", str(project), "status", "--porcelain"],
@@ -733,13 +873,6 @@ class Store:
                         non_meta.append(line)
                 if non_meta:
                     raise ValueError(f"cannot rollback: working tree has uncommitted changes in {non_meta}. Stash or checkpoint them first, or pass force=True.")
-
-        target = sha.strip() if sha else f"HEAD~{steps}"
-
-        check = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", target], capture_output=True, text=True, env=git_env, timeout=timeout)
-        if check.returncode != 0:
-            raise ValueError(f"cannot rollback: invalid git target {target!r}")
-        target_sha = check.stdout.strip()[:7]
 
         res = subprocess.run(["git", "-C", str(project), "reset", "--hard", target], capture_output=True, text=True, env=git_env, timeout=timeout)
         if res.returncode != 0:
@@ -889,24 +1022,39 @@ class Store:
         project: Optional[pathlib.Path] = None,
         category: Optional[str] = None,
         limit: int = 20,
+        top_k: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        if limit <= 0:
+        effective_limit = top_k if top_k is not None else limit
+        if effective_limit <= 0:
             raise ValueError("limit must be a positive integer")
         tokens = [token.casefold() for token in query.split() if token.strip()]
-        matches = []
+        scored_matches = []
         for event in self.active_memories(project=project, category=category):
-            haystack = " ".join([
-                str(event.get("memory_key", "")),
-                str(event.get("category", "")),
-                str(event.get("summary", "")),
-                str(event.get("project", "global")),
-                " ".join(event.get("files", [])),
-            ]).casefold()
-            if all(token in haystack for token in tokens):
-                matches.append(event)
-            if len(matches) >= limit:
-                break
-        return matches
+            key = str(event.get("memory_key", "")).casefold()
+            cat = str(event.get("category", "")).casefold()
+            summary = str(event.get("summary", "")).casefold()
+            proj = str(event.get("project", "global")).casefold()
+            files_str = " ".join(event.get("files", [])).casefold()
+            haystack = f"{key} {cat} {summary} {proj} {files_str}"
+            if not tokens or all(token in haystack for token in tokens):
+                score = 0
+                if tokens:
+                    for t in tokens:
+                        if t in key:
+                            score += 10
+                        if t in summary:
+                            score += 5
+                        if t in cat:
+                            score += 3
+                        if t in files_str:
+                            score += 2
+                        if t in proj:
+                            score += 1
+                scored_matches.append((score, event))
+
+        # 按相关度分数降序、时间戳降序排序
+        scored_matches.sort(key=lambda item: (item[0], item[1].get("ts", "")), reverse=True)
+        return [item[1] for item in scored_matches[:effective_limit]]
 
     @staticmethod
     def _review_date(value: Optional[str], timezone: str) -> tuple[dt.date, ZoneInfo]:
@@ -1559,6 +1707,7 @@ class Store:
         root_causes: Optional[List[Dict[str, Any]]] = None,
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
+        no_squash: bool = False,
     ) -> Dict[str, Any]:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
@@ -1611,7 +1760,7 @@ class Store:
         elif auto_stage:
             # 当执行全量发版推送 (scope="all" 且 push=True) 时，自动将本地累积的未推送 WIP 快照提交
             # 压缩 (Soft Reset) 回上游基线，确保最终只生成一个高标准的五段式发版 Commit
-            if push:
+            if push and not no_squash:
                 upstream_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
                                               capture_output=True, text=True, env=git_env, timeout=timeout)
                 upstream_sha = None
@@ -1659,6 +1808,7 @@ class Store:
         root_causes: Optional[List[Dict[str, Any]]] = None,
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
+        no_squash: bool = False,
     ) -> Dict[str, Any]:
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)

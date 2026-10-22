@@ -523,6 +523,101 @@ class CoreTests(unittest.TestCase):
         e3 = self.store.append_event({"kind": "workbench", "tool": "test", "summary": "different", "files": ["f.txt"]})
         self.assertNotEqual(e1["id"], e3["id"])
 
+    def test_rollback_file_selective(self):
+        self.store.register_project(self.project)
+        (self.project / "file1.txt").write_text("v1")
+        (self.project / "file2.txt").write_text("v1")
+        self.store.checkpoint(self.project, tool="antigravity", summary="checkpoint 1")
+
+        # Update both files
+        (self.project / "file1.txt").write_text("v2")
+        (self.project / "file2.txt").write_text("v2")
+        self.store.checkpoint(self.project, tool="antigravity", summary="checkpoint 2")
+
+        # Selectively roll back file1 only to HEAD~1
+        res = self.store.rollback(self.project, steps=1, files=["file1.txt"])
+        self.assertTrue(res["rolled_back"])
+        self.assertIn("file1.txt", res["files"])
+        self.assertEqual((self.project / "file1.txt").read_text(), "v1")
+        self.assertEqual((self.project / "file2.txt").read_text(), "v2")
+
+    def test_break_lease(self):
+        self.store.register_project(self.project)
+        self.store.start(self.project, "toolA", "task A", ["a.txt"], session_id="sess-A")
+        active = self.store.active_leases(self.project)
+        self.assertEqual(len(active), 1)
+
+        # Break specific lease
+        res = self.store.break_lease(self.project, tool="admin", session_id="sess-A")
+        self.assertTrue(res["broken"])
+        self.assertIn("sess-A", res["cleared_sessions"])
+        self.assertEqual(len(self.store.active_leases(self.project)), 0)
+
+    def test_handoff_and_pickup(self):
+        self.store.register_project(self.project)
+        # Tool A creates handoff
+        envelope = self.store.handoff(
+            self.project, tool="claude", summary="auth refactor",
+            to_tool="codex", context="blocked on jwt signature check", files=["a.txt"]
+        )
+        self.assertEqual(envelope["status"], "pending")
+        self.assertEqual(envelope["to_tool"], "codex")
+
+        # Tool B (unmatched tool) sees no match if filtering, but pickup inspects pending
+        res_codex = self.store.pickup(self.project, tool="codex")
+        self.assertEqual(len(res_codex), 1)
+        self.assertEqual(res_codex[0]["summary"], "auth refactor")
+
+        # Codex accepts handoff
+        accepted = self.store.pickup(self.project, tool="codex", accept=True)
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["status"], "accepted")
+        self.assertEqual(accepted[0]["accepted_by"], "codex")
+
+        # Subsequent pickup has no pending
+        self.assertEqual(len(self.store.pickup(self.project, tool="codex")), 0)
+
+    def test_recall_top_k_and_ranking(self):
+        self.store.remember("tool", "jwt-auth-config", "decision", "use RS256 for all jwt tokens")
+        self.store.remember("tool", "auth-session-timeout", "plan", "jwt session expires in 2 hours")
+        self.store.remember("tool", "database-migration", "lesson", "always run migration in transaction")
+
+        # Recall with top_k
+        top1 = self.store.recall("jwt", limit=10, top_k=1)
+        self.assertEqual(len(top1), 1)
+
+        # Recall ranking: 'jwt-auth-config' has jwt in key (score 10) vs just in summary
+        all_jwt = self.store.recall("jwt", limit=10)
+        self.assertGreaterEqual(len(all_jwt), 2)
+        # First one should be highest score
+        self.assertIn("jwt", all_jwt[0]["memory_key"])
+
+    def test_no_squash_preserves_commit_history(self):
+        self.store.register_project(self.project)
+        # Create an upstream bare remote so push works
+        remote_path = self.home / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(remote_path)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote_path)], cwd=self.project, check=True)
+        # Initial push to set upstream
+        subprocess.run(["git", "push", "-u", "origin", "HEAD:main"], cwd=self.project, check=True)
+
+        # Make two WIP checkpoints
+        (self.project / "a.txt").write_text("edit 1")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 1")
+        (self.project / "a.txt").write_text("edit 2")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 2")
+
+        # Finish with push and no_squash=True
+        self.store.start(self.project, "antigravity", "finish task", ["a.txt"], session_id="sess-fin")
+        res = self.store.finish(self.project, "antigravity", "final release", "sess-fin", push=True, no_squash=True)
+        self.assertTrue(res["git_sync"]["committed"])
+        self.assertTrue(res["git_sync"]["pushed"])
+
+        # Check git log on project: WIP checkpoints should NOT have been squashed!
+        log = subprocess.run(["git", "-C", str(self.project), "log", "--oneline"], capture_output=True, text=True).stdout
+        self.assertIn("step 1", log)
+        self.assertIn("step 2", log)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -140,6 +140,54 @@ class CliTests(unittest.TestCase):
         self.assertTrue((self.repo / ".git" / "hooks" / "pre-push").exists())
         self.assertTrue((self.repo / ".git" / "hooks" / "commit-msg").exists())
 
+    def test_cli_lease_break(self):
+        self.run_cli("init", str(self.repo))
+        self.run_cli("start", "--project", str(self.repo), "--tool", "cli_tool", "--summary", "work", "--file", "app.py", "--session", "s-break")
+        r = self.run_cli("lease-break", "--project", str(self.repo), "--session", "s-break", "--json")
+        self.assertEqual(r.returncode, 0)
+        data = json.loads(r.stdout)
+        self.assertTrue(data["broken"])
+        self.assertIn("s-break", data["cleared_sessions"])
+
+    def test_cli_handoff_and_pickup(self):
+        self.run_cli("init", str(self.repo))
+        # Create handoff
+        r = self.run_cli("handoff", "--project", str(self.repo), "--tool", "claude", "--summary", "need tests", "--to", "codex", "--context", "run pytest", "--json")
+        self.assertEqual(r.returncode, 0)
+        envelope = json.loads(r.stdout)
+        self.assertEqual(envelope["summary"], "need tests")
+
+        # Pickup
+        r2 = self.run_cli("pickup", "--project", str(self.repo), "--tool", "codex", "--accept", "--json")
+        self.assertEqual(r2.returncode, 0)
+        accepted = json.loads(r2.stdout)
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["status"], "accepted")
+
+    def test_cli_rollback_file(self):
+        self.run_cli("init", str(self.repo))
+        (self.repo / "f1.txt").write_text("orig1")
+        (self.repo / "f2.txt").write_text("orig2")
+        self.run_cli("checkpoint", "--project", str(self.repo), "--tool", "cli_tool", "--summary", "cp1")
+
+        (self.repo / "f1.txt").write_text("mod1")
+        (self.repo / "f2.txt").write_text("mod2")
+        self.run_cli("checkpoint", "--project", str(self.repo), "--tool", "cli_tool", "--summary", "cp2")
+
+        # Roll back f1 only
+        r = self.run_cli("rollback", "--project", str(self.repo), "--file", "f1.txt", "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual((self.repo / "f1.txt").read_text(), "orig1")
+        self.assertEqual((self.repo / "f2.txt").read_text(), "mod2")
+
+    def test_cli_recall_top_k(self):
+        self.run_cli("remember", "--tool", "cli_tool", "--key", "redis-cache", "--category", "decision", "--text", "use redis for cache")
+        self.run_cli("remember", "--tool", "cli_tool", "--key", "memcached-old", "--category", "lesson", "--text", "redis is better than memcached")
+        r = self.run_cli("recall", "redis", "--top-k", "1", "--json")
+        self.assertEqual(r.returncode, 0)
+        data = json.loads(r.stdout)
+        self.assertEqual(len(data), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

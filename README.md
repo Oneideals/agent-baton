@@ -80,12 +80,25 @@ baton status <project>                   # 查活跃租约、未决问题、git 
 baton start --project P --tool T --session S --summary '...' --file F [--file F2 ...]
 baton checkpoint --project P --tool T --summary '...' [--session S]  # 本地快照（防后悔，秒回退，不推送）
 baton checkpoints [project]                                          # 列出所有待发版的未推送本地快照与回退指令
-baton rollback [steps] [--commit <sha>] [-f/--force]                 # 回退到指定或上一轮快照
+baton rollback [steps] [--commit <sha>] [--file F] [-f/--force]      # 回退快照（支持 --file 精准局部回滚特定文件）
 baton heartbeat --project P --tool T --session S
-baton finish --project P --tool T --session S --summary '...' [--issue 'id:open:text'] [--push]
+baton finish --project P --tool T --session S --summary '...' [--push] [--no-squash] # 收尾发版（--no-squash 保留全部提交历史）
 baton abort --project P --tool T --session S --summary '<中断原因>'
+baton lease-break [--session S] [-f/--force]                         # 强制解除死锁或清理已异常终止的租约
 baton resolve <issue-id> --project P --tool T --text '<如何解决的>'
-baton sync-git [project] [--all] [--no-push]   # 提交 PROGRESS.md 与改动并推送
+baton sync-git [project] [--all] [--no-push] [--no-squash]           # 提交 PROGRESS.md 与改动并推送
+
+### 跨 Agent 任务接力 (Handoff & Pickup)
+
+```bash
+# Agent A (如 Claude) 遇到瓶颈或阶段性收工，打包结构化信封交接给目标 Agent (如 Codex/Antigravity)
+baton handoff --tool claude --to codex --summary 'JWT 验签重构' \
+  --context '已完成密钥解析,在 tests/test_jwt.py 第 40 行报签名格式不匹配' --file src/jwt.py
+
+# Agent B (如 Codex) 启动后查看并认领待接力任务
+baton pickup --tool codex                  # 查看待接力信封
+baton pickup --tool codex --accept         # 认领接力并载入上下文
+```
 ```
 
 ### 非项目文件
@@ -99,7 +112,7 @@ baton workbench --tool T --file /abs/path --summary '...' [--private]
 ```bash
 baton remember --tool T --key <稳定key> --category <decision|lesson|plan|preference|progress|project> \
   --text '<事实>' [--project P] [--status superseded] [--verified] [--private]
-baton recall [query] [--project P] [--category C] [--limit 20]
+baton recall [query] [--project P] [--category C] [--limit 20] [--top-k N]  # 检索记忆（支持按相关度权重排序及 top-k 截断）
 ```
 
 同 key 再次 `remember` 会覆盖旧值。判定为错误的记忆用 `--status superseded` 作废，而不是删除——作废保留了「曾经这样认为」的记录。

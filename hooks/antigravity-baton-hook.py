@@ -94,7 +94,7 @@ def main() -> None:
             "2. 每轮代码修改完成时: 执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'` 打本地快照，并释放租约 `baton finish --project <root> ...`（严禁擅自 --push）\n"
             "3. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA、修改摘要与快捷回退指令（如 `baton rollback` 或指定 SHA），方便用户随时撤销！\n"
             "4. 用户若指示回退: 执行 `baton rollback [steps]` 或 `baton rollback --commit <sha>` 精准恢复\n"
-            "5. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式发版推送（自动压缩本地 WIP 快照）: `USER_APPROVED=1 baton finish --project <root> --tool antigravity --session <session-id> --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --push`\n"
+            "5. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式发版推送: `USER_APPROVED=1 baton finish --project <root> --tool antigravity --session <session-id> --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --push [--no-squash]`（默认自动压缩本地 WIP，如需保留独立历史加 `--no-squash`）\n"
             "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
             "7. 严禁使用单行 `git commit -m` 绕过 5 段式发版标准。"
         )
