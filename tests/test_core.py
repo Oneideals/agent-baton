@@ -39,6 +39,16 @@ def start_worker(root, project, index, queue):
 class CoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-v2-test-")
+        for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ[k] = os.devnull
+            self.addCleanup(os.environ.pop, k, None)
+        # GIT_CONFIG_GLOBAL 屏蔽不掉 XDG 默认忽略文件(~/.config/git/ignore):
+        # core.excludesFile 一旦存在就会覆盖它,不存在就回落生效。测试要的是
+        # 「没有全局忽略」的确定环境,所以连 XDG 目录一起指向空目录。
+        xdg = pathlib.Path(self.tmp.name) / "xdg-empty"
+        xdg.mkdir(exist_ok=True)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
         self.home = pathlib.Path(self.tmp.name).resolve()
         self.store = hc.Store(self.home / ".agent-baton")
         self.project = (self.home / "repo").resolve()
@@ -194,6 +204,13 @@ class CoreTests(unittest.TestCase):
         for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
             os.environ[k] = os.devnull
             self.addCleanup(os.environ.pop, k, None)
+        # GIT_CONFIG_GLOBAL 屏蔽不掉 XDG 默认忽略文件(~/.config/git/ignore):
+        # core.excludesFile 一旦存在就会覆盖它,不存在就回落生效。测试要的是
+        # 「没有全局忽略」的确定环境,所以连 XDG 目录一起指向空目录。
+        xdg = pathlib.Path(self.tmp.name) / "xdg-empty"
+        xdg.mkdir(exist_ok=True)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
 
     def test_git_facts_ignores_batons_own_projection_files(self):
         """排除:把自己写的投影算进项目变更的实现。

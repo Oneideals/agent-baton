@@ -7,10 +7,12 @@ archives old workbench events.
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 
-ROOT = pathlib.Path.home() / ".agent-baton"
+# 尊重 AGENT_BATON_HOME(与 CLI 同一契约),launchd plist 里设了这个变量。
+ROOT = pathlib.Path(os.environ.get("AGENT_BATON_HOME", "~/.agent-baton")).expanduser()
 sys.path.insert(0, str(ROOT / "lib"))
 from baton_core import Store
 
@@ -20,6 +22,12 @@ def main() -> int:
     problems = store.doctor()
     overview = store.write_overview()
     archived = store.archive(retain=500)
+    hb = store.prune_all_project_heartbeats(keep_days=7)
+    for row in hb:
+        if row.get("archived"):
+            print(f"heartbeat-archived: {row['project']} ({row['archived']})")
+        if row.get("error"):
+            print(f"heartbeat-archive warning [{row['project']}]: {row['error']}")
     print(f"baton overview: {overview}")
     print(f"registered projects: {len(store.registered_projects())}")
     print(f"archived workbench events: {archived}")

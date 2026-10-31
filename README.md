@@ -82,11 +82,15 @@ baton checkpoint --project P --tool T --summary '...' [--session S]  # 本地快
 baton checkpoints [project]                                          # 列出所有待发版的未推送本地快照与回退指令
 baton rollback [steps] [--commit <sha>] [--file F] [-f/--force]      # 回退快照（支持 --file 精准局部回滚特定文件）
 baton heartbeat --project P --tool T --session S
-baton finish --project P --tool T --session S --summary '...' [--push] [--no-squash] # 收尾发版（--no-squash 保留全部提交历史）
+baton finish --project P --tool T --session S --summary '...'         # 收尾并释放租约（不碰 git;发版见 sync-git）
+baton sync-git [project]                  # 显式发版:全量提交并推送（人主动发起;此时租约已释放）
 baton abort --project P --tool T --session S --summary '<中断原因>'
-baton lease-break [--session S] [-f/--force]                         # 强制解除死锁或清理已异常终止的租约
+baton lease-break [--session S] [-f/--force] [--stale]              # --stale 只清登记进程已消失的死租约
+baton status <project>                    # 输出中 [stale: process gone] 标记进程已消失的租约
 baton resolve <issue-id> --project P --tool T --text '<如何解决的>'
-baton sync-git [project] [--all] [--no-push] [--no-squash]           # 提交 PROGRESS.md 与改动并推送
+baton sync-git [project]                     # 显式单项目:全量提交并推送(人主动发起)
+baton sync-git --all [--no-push]             # 批量:只提交 baton 投影,绝不代人提交源码
+```
 
 ### 跨 Agent 任务接力 (Handoff & Pickup)
 
@@ -96,9 +100,9 @@ baton handoff --tool claude --to codex --summary 'JWT 验签重构' \
   --context '已完成密钥解析,在 tests/test_jwt.py 第 40 行报签名格式不匹配' --file src/jwt.py
 
 # Agent B (如 Codex) 启动后查看并认领待接力任务
+# 定向信封(to: codex)只有目标工具可见;any 信封人人可见;发起方不能认领自己的信封
 baton pickup --tool codex                  # 查看待接力信封
 baton pickup --tool codex --accept         # 认领接力并载入上下文
-```
 ```
 
 ### 非项目文件
@@ -112,17 +116,21 @@ baton workbench --tool T --file /abs/path --summary '...' [--private]
 ```bash
 baton remember --tool T --key <稳定key> --category <decision|lesson|plan|preference|progress|project> \
   --text '<事实>' [--project P] [--status superseded] [--verified] [--private]
-baton recall [query] [--project P] [--category C] [--limit 20] [--top-k N]  # 检索记忆（支持按相关度权重排序及 top-k 截断）
+baton recall [query] [--project P] [--category C] [--limit 20] [--top-k N]  # 检索记忆(相关度排序;top-k;中文按 bigram 部分匹配)
+baton recall --include-private                   # owner 通道:私有记忆默认任何 recall 都不返回
 ```
 
 同 key 再次 `remember` 会覆盖旧值。判定为错误的记忆用 `--status superseded` 作废，而不是删除——作废保留了「曾经这样认为」的记录。
 
+`--private` 的记忆不进入任何视图、任何 `recall` 结果（防泄漏是默认）；主人需要时用 `baton recall --include-private` 显式读取。
+
 ### 运维
 
 ```bash
+baton log [project] [--kind K] [--limit 20]   # 只读事件流(默认全局 workbench;最新在前)
 baton overview      # 生成跨项目总览
 baton doctor        # 健康检查
-baton archive --retain 500
+baton archive --retain 500 [--project-keep-days 7]   # --project-keep-days 把超 N 天的 heartbeat 移入各项目归档
 baton review [--date yesterday] [--vault <path>]   # 渲染每日复盘到 Obsidian
 ```
 
@@ -138,9 +146,11 @@ baton review [--date yesterday] [--vault <path>]   # 渲染每日复盘到 Obsid
 
 **长作业必须周期性发心跳**，否则租约静默失效，你以为受保护实际没有。
 
+过期不再完全静默：`status` 会列出**近 7 天内过期且未收尾的租约**（`recently-expired-leases`，PROGRESS.md 里也有对应小节），崩溃残留可直接 `baton lease-break --stale` 清掉。
+
 ### 租约按文件重叠判定
 
-`start` 会拒绝与现有活跃租约有文件交集的请求：
+`start` 会拒绝与现有活跃租约有文件交集的请求。**不带 `--file` 的租约视为覆盖整个项目**——任何新的 `start` 都会被它挡住，反之亦然：
 
 ```
 ERROR: active baton lease overlaps requested files
@@ -150,7 +160,7 @@ ERROR: active baton lease overlaps requested files
 
 ### 敏感内容会被拦
 
-`summary` 与记忆文本里禁止出现密钥、token、cookie、完整命令输出与隐藏推理。`sync-git` 在提交前会过滤命中密钥模式的暂存文件。敏感元数据用 `--private` 标记，它不会出现在生成的视图里。
+`summary` 与记忆文本里禁止出现密钥、token、cookie、完整命令输出与隐藏推理。`sync-git` 在提交前会过滤命中密钥模式的暂存文件。敏感元数据用 `--private` 标记，它不会出现在生成的视图里。门禁钩子的唯一测试旁路是 `BATON_TEST=1` 环境变量。
 
 ### PROGRESS.md 是只读投影
 

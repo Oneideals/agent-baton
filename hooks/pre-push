@@ -2,17 +2,16 @@
 # Git Pre-Push Hook: Human-in-the-loop Approval Gate
 # Prevents unauthorized or premature pushes by AI agents without explicit user approval.
 
-# 1. Bypass for test runners, pytest, and temporary test directories
-if [ -n "$GIT_NO_VERIFY" ] || [ -n "$BATON_TEST" ] || [ -n "$NO_VERIFY" ]; then
+# 1. Explicit opt-out envs only.
+# 旧版还按 CWD 路径 (/tmp*|*test*|...) 旁路 —— 但 git hook 的 CWD 恒为仓库根,
+# 仓库一旦放在这类路径下,门禁对它就永久失效。测试临时仓库根本不装这个
+# hook,这层旁路只是漏洞,没有收益。删掉,仅保留显式环境变量。
+# 唯一显式旁路是 BATON_TEST(测试套件用)。GIT_NO_VERIFY/NO_VERIFY 不是
+# git 认识的环境变量,只是自欺 —— git push --no-verify 本身就是官方逃生门,
+# 不需要在 hook 里再留一个环境变量后门。
+if [ -n "$BATON_TEST" ]; then
   exit 0
 fi
-
-CWD="$(pwd 2>/dev/null || true)"
-case "$CWD" in
-  /tmp*|/private/tmp*|/var/folders*|/private/var/folders*|*pytest*|*test*tmp*)
-    exit 0
-    ;;
-esac
 
 # 2. Read ref updates from stdin: <local ref> <local sha1> <remote ref> <remote sha1>
 while read -r local_ref local_sha remote_ref remote_sha; do
@@ -21,11 +20,17 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
 
-  # Check if the commits being pushed are just baton projection syncs
+  # Check if the commits being pushed are just baton projection syncs.
+  # --grep 默认是 BRE:'(' 在 BRE 里就是字面量,所以模式必须写未转义的
+  # '^chore(baton):' —— 误写成 \(baton\) 会被当作分组,匹配 'chorebaton:'
+  # 从而永不命中,投影提交反被当成代码提交。
   if [ -n "$remote_sha" ] && [ "$remote_sha" != "0000000000000000000000000000000000000000" ]; then
     NON_PROJECTION_COMMITS=$(git log "${remote_sha}..${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null || true)
   else
-    NON_PROJECTION_COMMITS=$(git log -n 5 "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null || true)
+    # New branch (remote_sha is all zeros): compare against ALL remotes.
+    # 旧版只看最近 5 条 —— 首发分支带 50 条真实提交时,只要最新 5 条恰好
+    # 是 WIP 就会被放行。--not --remotes 覆盖完整差集。
+    NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not --remotes 2>/dev/null || true)
   fi
 
   # If there are real code commits being pushed, require USER_APPROVED=1 or ALLOW_PUSH=1
@@ -49,3 +54,4 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 done
 
 exit 0
+

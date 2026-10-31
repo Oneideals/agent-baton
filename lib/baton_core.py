@@ -2,6 +2,7 @@
 """Safe, Python 3.9-compatible core for cross-tool baton v2."""
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import datetime as dt
 import fcntl
@@ -24,6 +25,8 @@ ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
 LEASE_HOURS = 4
+# 过期租约的回看窗口:超过 N 天仍未收尾的不再展示,避免翻旧账。
+EXPIRED_LOOKBACK_DAYS = 7
 # baton 自己写出的只读投影。它们不是项目的工作成果,不该被计入工作区变更 ——
 # 否则投影会报告自己造成的变动,且 state 永远翻不回 clean。
 # git 对未跟踪目录是整体折叠上报的(?? .agent-baton/),不会逐个列出里面的文件,
@@ -52,6 +55,7 @@ SENSITIVE_FILE_PATTERNS = [
     re.compile(r"(^|/)\.cursor(/.*)?$"),
     re.compile(r"(^|/)\.trae(/.*)?$"),
     re.compile(r"(^|/)\.agent-baton/events\.jsonl$"),
+    re.compile(r"(^|/)\.agent-baton/archive\.jsonl$"),
     re.compile(r"(?i)(^|/)\.ds_store$"),
     re.compile(r"(?i)(^|/)thumbs\.db$"),
     re.compile(r"(^|/)__pycache__(/.*)?$"),
@@ -78,6 +82,19 @@ DIFF_SECRET_PATTERNS = [
     (re.compile(r"-----BEGIN (?:RSA|EC|OPENSSH|DSA|PGP)? ?PRIVATE KEY-----"), "Private Key Header"),
     (re.compile(r"(?i)(?:api_key|access_token|secret_key|private_token)\s*[:=]\s*['\"][A-Za-z0-9_\-\.]{16,}['\"]"), "Generic API Token Assignment"),
 ]
+
+
+def _volume_suspicious(path: pathlib.Path) -> bool:
+    """/Volumes/<name> 下的注册项目,若卷目录本身不存在,更可能是卷未挂载而非被删除。
+
+    prune 无条件删「不存在的路径」,外置盘/网络盘弹出时一次 `baton prune`
+    会把这些项目的注册全部抹掉,重挂后无人认领 —— 比留着等挂载危险得多。
+    """
+    parts = path.parts
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
+        if not pathlib.Path(*parts[:3]).exists():
+            return True
+    return False
 
 
 def parse_ts(value: str) -> Optional[dt.datetime]:
@@ -208,8 +225,19 @@ class Store:
             os.fsync(fh.fileno())
         return event
 
+    def _lock_for(self, path: pathlib.Path) -> pathlib.Path:
+        """项目事件用项目级锁,workbench 与注册表用全局锁。
+
+        旧实现所有写操作共用一把全局锁:项目 A 的追加让项目 B 排队,跨项目
+        毫无共享状态却互相阻塞。两条文件线各自独立且从不嵌套持有,拆开后
+        没有死锁风险。
+        """
+        if path == self.workbench_path:
+            return self.lock_path
+        return path.parent / ".lock"
+
     def _append(self, path: pathlib.Path, event: Dict[str, Any]) -> Dict[str, Any]:
-        with locked(self.lock_path):
+        with locked(self._lock_for(path)):
             return self._append_unlocked(path, event)
 
     def append_event(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -321,6 +349,16 @@ class Store:
         else:
             lines.append("_No active leases._")
 
+        expired_leases = status.get("expired_leases", [])
+        if expired_leases:
+            lines.extend([
+                "",
+                "## ⚠️ Recently Expired Leases (超 4 小时无心跳自动过期,未收尾)",
+                "",
+            ])
+            for lease in expired_leases:
+                lines.append(f"- **{lease.get('tool', '?')}** (`{lease.get('session_id', '?')}`): {lease.get('summary', '')} *(last seen {lease.get('ts', '?')})*")
+
         lines.extend([
             "",
             "## 📝 Working Tree Changes",
@@ -340,7 +378,8 @@ class Store:
             "",
             "1. Before making changes, register your task: `baton start --project . --tool <tool-name> --summary \"<task-description>\"`",
             "2. Review the `[TODO]` items above and implement the required features/fixes.",
-            "3. Upon completion, close the lease and sync to GitHub: `baton finish --project . --tool <tool-name> --session <id> --summary \"<what-was-done>\" --push`",
+            "3. Each work turn: `baton checkpoint` for a local snapshot (never push on your own), then release the lease with `baton finish`.",
+            "4. Release to remote ONLY after the user explicitly validates: `USER_APPROVED=1 baton sync-git . --tool <tool-name> --summary \"<...> [DONE]\"`",
             "",
         ])
 
@@ -361,6 +400,10 @@ class Store:
         lines.extend([f"- {x.get('tool','?')} / `{x.get('session_id','?')}` — {x.get('summary','')}" for x in status["active_leases"]] or ["_none_"])
         lines.extend(["", "## Open issues", ""])
         lines.extend([f"- `{x['id']}` — {x['text']}" for x in status["open_issues"]] or ["_none_"])
+        expired = status.get("expired_leases", [])
+        if expired:
+            lines.extend(["", "## Recently expired leases (no finish recorded)", ""])
+            lines.extend([f"- {x.get('tool','?')} / `{x.get('session_id','?')}` — {x.get('summary','')} *(last seen {x.get('ts','?')})*" for x in expired])
 
         try:
             progress_content = self.render_progress_md(project, status)
@@ -457,6 +500,11 @@ class Store:
             for raw_key, info in list(data.items()):
                 p = pathlib.Path(raw_key).expanduser()
                 if not p.exists() or not p.is_dir():
+                    # 未挂载的卷不是「失效」:保留注册并保留在 new_data 里,
+                    # 等挂载回来自然可用(只 continue 会把注册整个丢掉)。
+                    if _volume_suspicious(p):
+                        new_data[raw_key] = info
+                        continue
                     pruned_dead.append(raw_key)
                     continue
 
@@ -509,8 +557,15 @@ class Store:
             return {"state": "unknown", "error": str(exc)}
 
     def normalize_files(self, project: pathlib.Path, files: List[str]) -> List[str]:
+        # 返回仓库相对路径的**原始大小写**。重叠比较时再各自 casefold。
+        # 早前这里是存 casefold 后的形态，结果被 git 操作直接复用 —— macOS 上
+        # `git checkout <ref> -- <pathspec>` 对索引的匹配是大小写敏感的
+        # (core.ignorecase 只管文件系统查找，不管 pathspec)，README.md、Dockerfile
+        # 这类含大写字母的文件 `rollback --file` 一律 "pathspec did not match"。
+        # 2026-10-31 实测复现：README.md 存成 readme.md 后 checkout 失败。
         project = self.project_root(project)
-        normalized = []
+        normalized: List[str] = []
+        seen = set()
         for value in files:
             raw = pathlib.Path(value).expanduser()
             path = raw.resolve() if raw.is_absolute() else (project / raw).resolve()
@@ -518,44 +573,114 @@ class Store:
                 rel = path.relative_to(project)
             except ValueError:
                 raise ValueError(f"file outside project: {value}")
-            normalized.append(str(rel).casefold())
-        return sorted(set(normalized))
+            text = str(rel)
+            fold = text.casefold()
+            if fold not in seen:
+                seen.add(fold)
+                normalized.append(text)
+        return sorted(normalized)
 
     @staticmethod
     def paths_overlap(left: List[str], right: List[str]) -> bool:
+        # 空文件集 = 整项目租约（视图里渲染成 files: all）。两侧只要有一侧为空
+        # 就是重叠 —— 否则两个都不带 --file 的 start 互相看不见，保护形同虚设。
+        if not left or not right:
+            return True
         for a in left:
-            pa = pathlib.PurePosixPath(a)
+            pa = pathlib.PurePosixPath(a.casefold())
             for b in right:
-                pb = pathlib.PurePosixPath(b)
+                pb = pathlib.PurePosixPath(b.casefold())
                 if pa == pb or pa in pb.parents or pb in pa.parents:
                     return True
         return False
 
-    def _active_from_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        active = {}
-        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=LEASE_HOURS)
+    def _lease_states(self, events: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """按 session 归并租约状态:{sid: {"lease": 最近一次续期的事件, "open": bool}}。
+
+        心跳只续期,不改写任务语义 —— 空摘要(heartbeat 的默认值)必须保留
+        start 时的 summary,否则租约视图拿到的语义全是 "active"。
+        """
+        sessions: Dict[str, Dict[str, Any]] = {}
         for e in events:
             if e.get("private") or "_malformed" in e:
                 continue
             sid = e.get("session_id")
             if not sid:
                 continue
-            if e.get("kind") == "start" and sid not in active:
-                active[sid] = e
-            elif e.get("kind") == "heartbeat" and sid in active and e.get("tool") == active[sid].get("tool"):
-                active[sid] = dict(active[sid], ts=e.get("ts"), summary=e.get("summary", active[sid].get("summary")))
-            elif e.get("kind") in ("finish", "abort") and sid in active and e.get("tool") == active[sid].get("tool"):
-                active.pop(sid, None)
-        return [e for e in active.values() if parse_ts(e.get("ts", "")) and parse_ts(e["ts"]) >= cutoff]
+            kind = e.get("kind")
+            state = sessions.get(sid)
+            if kind == "start":
+                # start 无条件重开:同一 session_id 在 finish/abort 之后再次
+                # start 是跨轮次的常见工作流(旧实现同样允许)。若只在 state
+                # 为空时登记,复用的 start 事件会落盘但租约永远打不开,
+                # 后续 heartbeat/finish 全部 no active lease。
+                sessions[sid] = {"lease": e, "open": True}
+            elif kind == "heartbeat" and state is not None and state["open"] and e.get("tool") == state["lease"].get("tool"):
+                summary = e.get("summary") or state["lease"].get("summary")
+                state["lease"] = dict(state["lease"], ts=e.get("ts"), summary=summary)
+            elif kind in ("finish", "abort") and state is not None and e.get("tool") == state["lease"].get("tool"):
+                state["open"] = False
+        return sessions
+
+    def _active_from_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=LEASE_HOURS)
+        out = []
+        for state in self._lease_states(events).values():
+            if not state["open"]:
+                continue
+            lease = state["lease"]
+            ts = parse_ts(lease.get("ts", ""))
+            if ts and ts >= cutoff:
+                out.append(lease)
+        return out
+
+    def _expired_leases(self, events: List[Dict[str, Any]], lookback_days: int = EXPIRED_LOOKBACK_DAYS) -> List[Dict[str, Any]]:
+        """超 4 小时无心跳而自动过期、且始终没有 finish/abort 收尾的租约。
+
+        README 警告过这种失效是「静默」的:status 报 0 个活跃,直到 finish
+        才报 no active lease。把它们显式列出来(限回看窗口,更早的不翻旧账)。
+        """
+        now = dt.datetime.now(dt.timezone.utc)
+        cutoff = now - dt.timedelta(hours=LEASE_HOURS)
+        floor = now - dt.timedelta(days=lookback_days)
+        out = []
+        for state in self._lease_states(events).values():
+            if not state["open"]:
+                continue
+            lease = state["lease"]
+            ts = parse_ts(lease.get("ts", ""))
+            if ts and cutoff > ts >= floor:
+                out.append(lease)
+        out.sort(key=lambda e: e.get("ts", ""), reverse=True)
+        return out
+
+    @staticmethod
+    def _pid_alive(pid: Any) -> Optional[bool]:
+        # 同机假设:~/.agent-baton 是单机存储。pid 复用会误报「存活」,
+        # 但 lease-break --stale 是建议性清理,误报只是少清一条。
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return None
 
     def active_leases(self, project: pathlib.Path) -> List[Dict[str, Any]]:
         events = self.read_jsonl(pathlib.Path(project) / ".agent-baton" / "events.jsonl")
-        return self._active_from_events(events)
+        leases = self._active_from_events(events)
+        for lease in leases:
+            lease["pid_alive"] = self._pid_alive(lease.get("pid"))
+        return leases
 
     def _transition(self, project: pathlib.Path, tool: str, session_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         project = self.project_root(project)
         path = project / ".agent-baton" / "events.jsonl"
-        with locked(self.lock_path):
+        with locked(self._lock_for(path)):
             active = self._active_from_events(self.read_jsonl(path))
             lease = next((x for x in active if x.get("session_id") == session_id), None)
             if not lease:
@@ -570,7 +695,7 @@ class Store:
             result = dict(result, projection_error=str(exc))
         return result
 
-    def heartbeat(self, project: pathlib.Path, tool: str, session_id: str, summary: str = "active") -> Dict[str, Any]:
+    def heartbeat(self, project: pathlib.Path, tool: str, session_id: str, summary: str = "") -> Dict[str, Any]:
         return self._transition(project, tool, session_id, {"kind": "heartbeat", "summary": summary})
 
     def abort(self, project: pathlib.Path, tool: str, session_id: str, summary: str) -> Dict[str, Any]:
@@ -581,7 +706,7 @@ class Store:
         files = self.normalize_files(project, files)
         session_id = session_id or str(uuid.uuid4())
         path = project / ".agent-baton" / "events.jsonl"
-        with locked(self.lock_path):
+        with locked(self._lock_for(path)):
             active = self._active_from_events(self.read_jsonl(path))
             if any(x.get("session_id") == session_id for x in active):
                 raise ActiveLeaseError("active session_id already exists")
@@ -601,11 +726,19 @@ class Store:
         tool: str = "agent",
         session_id: Optional[str] = None,
         force: bool = False,
+        stale_only: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         path = project / ".agent-baton" / "events.jsonl"
-        with locked(self.lock_path):
+        with locked(self._lock_for(path)):
             active = self._active_from_events(self.read_jsonl(path))
+            if stale_only:
+                # 「异常终止的租约」= 登记进程已不存在的租约。旧实现只有全清/指定
+                # 两条路,agent 崩溃留下的死锁会一直挡着同文件的 start,
+                # 直到有人手动 force —— 现在一条命令精准清掉。
+                active = [x for x in active if self._pid_alive(x.get("pid")) is False]
+                if not active:
+                    return {"project": str(project), "broken": False, "cleared_sessions": [], "stale_only": True}
             if not active:
                 return {"project": str(project), "broken": False, "cleared_sessions": []}
             if session_id:
@@ -651,15 +784,17 @@ class Store:
             "kind": "handoff",
             "handoff_id": str(uuid.uuid4())[:8],
             "tool": tool,
-            "to_tool": to_tool or "any",
+            "to_tool": (to_tool or "any").casefold(),
             "summary": summary,
             "context": context or "",
             "files": norm_files,
             "session_id": session_id or "",
             "status": "pending",
         }
-        self.append_project_event(project, envelope)
-        return envelope
+        event = self.append_project_event(project, envelope)
+        # 返回落盘后的事件:调用方要拿 id/ts 去核对与后续引用,
+        # 只回内存字典的话 CLI 里 id 是 None,无法审计。
+        return dict(envelope, id=event.get("id"), ts=event.get("ts"))
 
     def pickup(
         self,
@@ -669,41 +804,65 @@ class Store:
         session_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         project = self.project_root(project)
-        events = self.read_jsonl(project / ".agent-baton" / "events.jsonl")
-        handoffs: Dict[str, Dict[str, Any]] = {}
-        for e in events:
-            if e.get("kind") == "handoff":
-                hid = e.get("handoff_id")
-                if hid:
-                    handoffs[hid] = dict(e)
-            elif e.get("kind") == "pickup":
-                hid = e.get("handoff_id")
-                if hid and hid in handoffs:
-                    handoffs[hid]["status"] = "accepted"
-                    handoffs[hid]["accepted_by"] = e.get("tool")
-                    handoffs[hid]["accepted_at"] = e.get("ts")
+        path = project / ".agent-baton" / "events.jsonl"
 
-        pending = [
-            h for h in handoffs.values()
-            if h.get("status") == "pending"
-            and (h.get("to_tool") in ("any", None, tool) or h.get("tool") != tool)
-        ]
+        def collect_pending() -> List[Dict[str, Any]]:
+            handoffs: Dict[str, Dict[str, Any]] = {}
+            for e in self.read_jsonl(path):
+                if e.get("kind") == "handoff":
+                    hid = e.get("handoff_id")
+                    if hid:
+                        handoffs[hid] = dict(e)
+                elif e.get("kind") == "pickup":
+                    hid = e.get("handoff_id")
+                    if hid and hid in handoffs:
+                        handoffs[hid]["status"] = "accepted"
+                        handoffs[hid]["accepted_by"] = e.get("tool")
+                        handoffs[hid]["accepted_at"] = e.get("ts")
+            # 定向信封只有目标 tool 可见(发起方自己也能看到,便于确认已送达);
+            # "any" 全员可见。旧过滤里 "or h.get('tool') != tool" 让任何第三方
+            # 都能认领发给别人的任务,定向语义整个失效。
+            # 认领顺序按时间升序 —— 字典序会把最旧的信封漏在后面。
+            visible = [
+                h for h in handoffs.values()
+                if h.get("status") == "pending"
+                and (h.get("to_tool") in ("any", None)
+                     or str(h.get("to_tool", "")).casefold() == tool.casefold()
+                     or str(h.get("tool", "")).casefold() == tool.casefold())
+            ]
+            # 只用 ts 排序:Python sort 是稳定的,同秒信封保持追加顺序(FIFO)。
+            # 加 uuid 作次级键会把认领顺序变成随机。
+            visible.sort(key=lambda h: h.get("ts", ""))
+            return visible
 
-        if accept and pending:
+        if not accept:
+            return collect_pending()
+
+        # 读取-判定-追加必须在同一把锁内:两个 agent 并发 "pickup --accept"
+        # 时,锁外的快照会让两边选中同一个信封、各写一条 pickup,双双以为
+        # 独占接手。追加用 _append_unlocked(锁已持有),投影在锁外刷新。
+        with locked(self._lock_for(path)):
+            # 发起方可以看到自己发出的信封(确认送达),但不能认领自己发的任务。
+            pending = [h for h in collect_pending() if str(h.get("tool", "")).casefold() != tool.casefold()]
+            if not pending:
+                return []
             accepted_envelope = pending[0]
             hid = accepted_envelope["handoff_id"]
-            self.append_project_event(project, {
+            self._append_unlocked(path, self._event({
                 "kind": "pickup",
                 "tool": tool,
                 "handoff_id": hid,
                 "session_id": session_id or "",
                 "summary": f"Accepted handoff {hid}: {accepted_envelope.get('summary')}",
-            })
+                "project": str(project),
+            }))
             accepted_envelope["status"] = "accepted"
             accepted_envelope["accepted_by"] = tool
-            return [accepted_envelope]
-
-        return pending
+        try:
+            self.write_project_view(project)
+        except Exception:
+            pass
+        return [accepted_envelope]
 
     def finish(
         self,
@@ -735,6 +894,16 @@ class Store:
     def resolve(self, project: pathlib.Path, tool: str, issue_id: str, text: str, session_id: Optional[str] = None) -> Dict[str, Any]:
         return self.append_project_event(project, {"kind": "resolve", "tool": tool, "session_id": session_id, "summary": text, "issues": [{"id": issue_id, "status": "resolved", "text": text}]})
 
+    def _restore_pre_staged(self, project: pathlib.Path, env: Dict[str, str], pre_staged: List[str], timeout: int = 15) -> None:
+        """密钥扫描中止后,把用户中止前的暂存集恢复回去。
+
+        用 add -A + pathspec:连「暂存的是删除」这种情形一起还原。
+        """
+        if not pre_staged:
+            return
+        subprocess.run(["git", "-C", str(project), "add", "-A", "--", *pre_staged],
+                       capture_output=True, env=env, timeout=timeout)
+
     def checkpoint(
         self,
         project: pathlib.Path,
@@ -750,18 +919,36 @@ class Store:
             GIT_TERMINAL_PROMPT="0",
             GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
         )
+        # add 之前用户自己的暂存集。密钥中止的 reset 会把整棵暂存树清空,
+        # 这里先记下来,中止后原样恢复 —— 快照失败不能顺带毁掉人的暂存状态。
+        pre_staged_res = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--name-only"],
+                                        capture_output=True, text=True, env=git_env, timeout=timeout)
+        pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
         if files:
+            failed = []
             for f in files:
-                subprocess.run(["git", "-C", str(project), "add", "--", f], capture_output=True, env=git_env, timeout=timeout)
+                res = subprocess.run(["git", "-C", str(project), "add", "--", f], capture_output=True, text=True, env=git_env, timeout=timeout)
+                if res.returncode != 0:
+                    failed.append(f + ": " + (res.stderr or "").strip())
+            # add 失败必须立刻报错:路径拼错 / 被 .gitignore 忽略时静默跳过,
+            # 快照就悄悄少了一批文件,回退时才发现「回丢」了内容。
+            if failed:
+                # 循环里前面的文件可能已经 add 成功 —— 失败路径同样要把用户的
+                # 暂存区还原到进来之前的样子。
+                self._restore_pre_staged(project, git_env, pre_staged, timeout=timeout)
+                raise ValueError("cannot stage checkpoint files: " + "; ".join(failed))
         else:
-            subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, env=git_env, timeout=timeout)
+            add_res = subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, text=True, env=git_env, timeout=timeout)
+            if add_res.returncode != 0:
+                raise ValueError("cannot stage files for checkpoint: " + (add_res.stderr or "").strip())
 
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
         secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout)
         if secret_violation:
             subprocess.run(["git", "-C", str(project), "reset", "HEAD"], capture_output=True, env=git_env, timeout=timeout)
             rule_name, redacted, filepath = secret_violation
-            raise ValueError(f"SECURITY ALERT: Checkpoint aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`.")
+            self._restore_pre_staged(project, git_env, pre_staged, timeout=timeout)
+            raise ValueError(f"SECURITY ALERT: Checkpoint aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. Staging area was reset; your previously staged files have been re-staged. Un-stage the secret and retry.")
 
         staged_check = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"], capture_output=True, env=git_env, timeout=timeout)
         if staged_check.returncode == 0:
@@ -824,6 +1011,11 @@ class Store:
         files: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
+        # steps=0 → "HEAD~0" 是合法的 git 目标,会把「回退」执行成 reset 到
+        # HEAD —— 白白丢弃全部未提交改动。负数同理无意义。提前拦住。
+        if not sha:
+            if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
+                raise ValueError("rollback steps must be a positive integer (or pass --commit)")
         git_env = dict(
             os.environ,
             GIT_TERMINAL_PROMPT="0",
@@ -905,11 +1097,17 @@ class Store:
             ["git", "-C", str(project), "log", f"{upstream_ref}..HEAD", "--pretty=format:%h%x09%an%x09%cr%x09%s"],
             capture_output=True, text=True, env=git_env, timeout=timeout
         )
-        if log_res.returncode != 0:
-            log_res = subprocess.run(
-                ["git", "-C", str(project), "log", "-n", "10", "--pretty=format:%h%x09%an%x09%cr%x09%s"],
-                capture_output=True, text=True, env=git_env, timeout=timeout
-            )
+        if log_res.returncode != 0 and not has_upstream:
+            # 连 origin/<branch> 都没有:无法判定「未推送」范围。旧实现退回列
+            # 最近 10 条提交,把整个历史都叫「待发版快照」,语义是错的。
+            return {
+                "project": str(project),
+                "branch": branch,
+                "upstream": "none",
+                "count": 0,
+                "checkpoints": [],
+                "note": "no upstream configured; run git push -u once (or create origin/<branch>) to enable checkpoint listing",
+            }
 
         checkpoints = []
         if log_res.returncode == 0 and log_res.stdout.strip():
@@ -994,6 +1192,7 @@ class Store:
         project: Optional[pathlib.Path] = None,
         category: Optional[str] = None,
         all_scopes: bool = False,
+        include_private: bool = False,
     ) -> List[Dict[str, Any]]:
         if category is not None and category not in MEMORY_CATEGORIES:
             raise ValueError(f"invalid memory category: {category}")
@@ -1011,10 +1210,41 @@ class Store:
         memories = [
             event for event in latest.values()
             if event.get("memory_status") == "active"
-            and not event.get("private")
+            and (include_private or not event.get("private"))
             and (category is None or event.get("category") == category)
         ]
         return sorted(memories, key=lambda e: (e.get("ts", ""), e.get("memory_key", "")), reverse=True)
+
+    @staticmethod
+    def _split_query_segments(query: str) -> List[str]:
+        """查询切分:空白 + 中英文标点。空查询返回空列表 = 召回全部。"""
+        segments = []
+        for raw in query.split():
+            for part in re.split(r"[，。、；：！？…,.;:!?\[\]()（）\"'“”‘’]+", raw):
+                part = part.strip()
+                if part:
+                    segments.append(part.casefold())
+        return segments
+
+    @staticmethod
+    def _segment_match(segment: str, haystack: str) -> tuple[bool, float]:
+        """返回 (是否命中, 覆盖度 0~1)。
+
+        整段/ASCII:全有或全无(frac=1.0)。含中文的段整段不连续时退回
+        bigram 覆盖 —— 中文没有空格分词,「修复登录竞态」在「登录竞态条件」
+        里整段匹配不上,但一半以上 bigram 命中就该算相关,覆盖度进打分。
+        """
+        if segment in haystack:
+            return True, 1.0
+        if re.search(r"[\u4e00-\u9fff]", segment):
+            grams = [segment[i:i + 2] for i in range(len(segment) - 1)]
+            if grams:
+                hits = sum(1 for g in grams if g in haystack)
+                # 覆盖过半,或命中两个以上 bigram —— 长查询与目标只共享两个
+                # 实词 bigram(如「登录」+「竞态」)也算相关;单个 bigram 是噪音。
+                if len(grams) * hits and (hits / len(grams) >= 0.5 or hits >= 2):
+                    return True, hits / len(grams)
+        return False, 0.0
 
     def recall(
         self,
@@ -1023,33 +1253,37 @@ class Store:
         category: Optional[str] = None,
         limit: int = 20,
         top_k: Optional[int] = None,
+        include_private: bool = False,
     ) -> List[Dict[str, Any]]:
         effective_limit = top_k if top_k is not None else limit
         if effective_limit <= 0:
             raise ValueError("limit must be a positive integer")
-        tokens = [token.casefold() for token in query.split() if token.strip()]
+        segments = self._split_query_segments(query)
         scored_matches = []
-        for event in self.active_memories(project=project, category=category):
+        for event in self.active_memories(project=project, category=category, include_private=include_private):
             key = str(event.get("memory_key", "")).casefold()
             cat = str(event.get("category", "")).casefold()
             summary = str(event.get("summary", "")).casefold()
             proj = str(event.get("project", "global")).casefold()
             files_str = " ".join(event.get("files", [])).casefold()
-            haystack = f"{key} {cat} {summary} {proj} {files_str}"
-            if not tokens or all(token in haystack for token in tokens):
-                score = 0
-                if tokens:
-                    for t in tokens:
-                        if t in key:
-                            score += 10
-                        if t in summary:
-                            score += 5
-                        if t in cat:
-                            score += 3
-                        if t in files_str:
-                            score += 2
-                        if t in proj:
-                            score += 1
+            # 权重与旧实现一致:key 10 / summary 5 / category 3 / files 2 / project 1。
+            # 差别只在段的判定:ASCII 整段子串,中文段可用 bigram 覆盖度折算。
+            fields = ((key, 10), (summary, 5), (cat, 3), (files_str, 2), (proj, 1))
+            score = 0
+            matched = True
+            for seg in segments:
+                seg_hit = False
+                seg_score = 0.0
+                for field, weight in fields:
+                    hit, frac = self._segment_match(seg, field)
+                    if hit:
+                        seg_hit = True
+                        seg_score += weight * frac
+                if not seg_hit:
+                    matched = False
+                    break
+                score += seg_score
+            if matched:
                 scored_matches.append((score, event))
 
         # 按相关度分数降序、时间戳降序排序
@@ -1058,7 +1292,12 @@ class Store:
 
     @staticmethod
     def _review_date(value: Optional[str], timezone: str) -> tuple[dt.date, ZoneInfo]:
-        zone = ZoneInfo(timezone)
+        try:
+            zone = ZoneInfo(timezone)
+        except Exception as exc:
+            # ZoneInfoNotFoundError 不是 ValueError,CLI 顶层接不住,launchd 里
+            # 只会看到一屏 traceback 而不是「时区写错了」。转成可预期的报错。
+            raise ValueError(f"unknown timezone: {timezone!r} ({exc})")
         today = dt.datetime.now(zone).date()
         if value in (None, "yesterday"):
             return today - dt.timedelta(days=1), zone
@@ -1114,6 +1353,10 @@ class Store:
             "workbench": "非项目变更",
             "import": "迁移记录",
             "memory": "长期记忆",
+            "checkpoint": "本地快照",
+            "rollback": "回滚",
+            "handoff": "接力信封",
+            "pickup": "接力认领",
         }
         for scope, events in sorted(grouped.items()):
             lines.extend([f"## {scope}", ""])
@@ -1276,14 +1519,14 @@ class Store:
         try:
             project = self.project_root(requested)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            return {"project": str(requested), "git": {"state": "unknown", "error": str(exc)}, "active_leases": [], "open_issues": [], "events": 0}
+            return {"project": str(requested), "git": {"state": "unknown", "error": str(exc)}, "active_leases": [], "expired_leases": [], "open_issues": [], "events": 0}
         events = [e for e in self.read_jsonl(project / ".agent-baton" / "events.jsonl") if not e.get("private") and "_malformed" not in e]
         issues = {}
         for e in events:
             for issue in e.get("issues", []):
                 if issue.get("id"):
                     issues[issue["id"]] = issue
-        return {"project": str(project), "git": self.git_facts(project), "active_leases": self.active_leases(project), "open_issues": [x for x in issues.values() if x.get("status") == "open"], "events": len(events)}
+        return {"project": str(project), "git": self.git_facts(project), "active_leases": self.active_leases(project), "expired_leases": self._expired_leases(events), "open_issues": [x for x in issues.values() if x.get("status") == "open"], "events": len(events)}
 
     def render_overview(self) -> str:
         lines = ["# Agent Baton Overview", "", f"> Generated: {now_utc()}", "", "## Registered projects", ""]
@@ -1293,7 +1536,7 @@ class Store:
             lines.append(f"- `{project}` — git: **{g}**, events: {s['events']}, open issues: {len(s['open_issues'])}")
         lines.extend(["", "## Workbench events", "", "| Time | Tool | Files | Summary |", "|---|---|---|---|"])
         for e in self.read_jsonl(self.workbench_path)[-20:]:
-            if e.get("private"):
+            if e.get("private") or "_malformed" in e:
                 continue
             files = ", ".join(e.get("files", []))
             summary = str(e.get("summary", "")).replace("|", "\\|").replace("\n", " ")
@@ -1313,10 +1556,57 @@ class Store:
                 raise ValueError(f"refusing to archive malformed JSONL: {self.workbench_path}")
             old = rows[:-retain] if len(rows) > retain else []
             if old:
-                archive = self.root / "archive" / f"workbench-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}.jsonl"
+                # 同一秒内跑两次 archive 会落到同一个文件名,后一次直接覆盖
+                # 前一次归档 —— 已「归档」的事件就此蒸发。加微秒与避让后缀。
+                stamp = dt.datetime.now().strftime("%Y%m%d%H%M%S%f")
+                archive = self.root / "archive" / f"workbench-{stamp}.jsonl"
+                n = 1
+                while archive.exists():
+                    archive = self.root / "archive" / f"workbench-{stamp}-{n}.jsonl"
+                    n += 1
                 atomic_write(archive, "\n".join(json.dumps(x, ensure_ascii=False) for x in old) + "\n")
                 atomic_write(self.workbench_path, "\n".join(json.dumps(x, ensure_ascii=False) for x in rows[-retain:]) + "\n")
             return len(old)
+
+    def prune_project_heartbeats(self, project: pathlib.Path, keep_days: int = 7) -> int:
+        """把超过 keep_days 的 heartbeat 移入项目归档,返回归档条数。
+
+        heartbeat 是纯活性噪音:租约判定只看 4 小时内,每日复盘显式跳过,
+        视图不渲染 —— 但留在 events.jsonl 里让每次 status/recall 全量解析
+        的成本无限增长。其余 kind 事件量小且承载状态(问题/记忆/接力),不动。
+        归档文件只写不读,doctor 校验其完整性。
+        """
+        project = self.project_root(project)
+        path = project / ".agent-baton" / "events.jsonl"
+        archive_path = project / ".agent-baton" / "archive.jsonl"
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=keep_days)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        with locked(self._lock_for(path)):
+            rows = self.read_jsonl(path)
+            if any("_malformed" in x for x in rows):
+                raise ValueError(f"refusing to prune malformed JSONL: {path}")
+            stale = [x for x in rows if x.get("kind") == "heartbeat" and (x.get("ts", "") or "9999") < cutoff]
+            if not stale:
+                return 0
+            stale_ids = {x.get("id") for x in stale}
+            kept = [x for x in rows if x.get("id") not in stale_ids]
+            existing = self.read_jsonl(archive_path) if archive_path.exists() else []
+            merged = existing + stale
+            atomic_write(archive_path, "\n".join(json.dumps(x, ensure_ascii=False) for x in merged) + "\n")
+            atomic_write(path, "\n".join(json.dumps(x, ensure_ascii=False) for x in kept) + "\n")
+            os.chmod(path, 0o600)
+            os.chmod(archive_path, 0o600)
+            return len(stale)
+
+    def prune_all_project_heartbeats(self, keep_days: int = 7) -> List[Dict[str, Any]]:
+        results = []
+        for proj in self.registered_projects():
+            try:
+                n = self.prune_project_heartbeats(proj, keep_days=keep_days)
+                if n:
+                    results.append({"project": str(proj), "archived": n})
+            except Exception as exc:
+                results.append({"project": str(proj), "error": str(exc)})
+        return results
 
     def _doctor_path(self, path: pathlib.Path) -> List[str]:
         problems = []
@@ -1341,6 +1631,10 @@ class Store:
             for raw_key in data:
                 p = pathlib.Path(raw_key).expanduser()
                 if not p.exists():
+                    if _volume_suspicious(p):
+                        # 只提示不报错:doctor 非零退出会被 launchd 脚本当故障,
+                        # 而盘没插不是故障。注册保留,挂载回来即恢复。
+                        continue
                     problems.append(f"registered project not found on disk: {raw_key}")
                 elif not p.is_dir():
                     problems.append(f"registered project path is not a directory: {raw_key}")
@@ -1356,6 +1650,9 @@ class Store:
         for project in self.registered_projects():
             p = project / ".agent-baton" / "events.jsonl"
             problems.extend(self._doctor_path(p))
+            pa = project / ".agent-baton" / "archive.jsonl"
+            if pa.exists():
+                problems.extend(self._doctor_path(pa))
             s = self.project_status(project)
             if s["git"]["state"] == "unknown":
                 problems.append(f"git state unknown: {project}")
@@ -1445,121 +1742,11 @@ class Store:
                         if name == "Generic API Token Assignment" and any(d in lower_added for d in dummy_markers):
                             continue
                         snippet = m.group(0)
-                        redacted = snippet[:4] + "..." + snippet[-4:] if len(snippet) > 8 else "[REDACTED]"
+                        # 旧实现掐头去尾各留 4 字符 —— 40 位的真 token 等于把
+                        # 8 个原文字符写进了事件与日志。只留前 2 位 + 长度。
+                        redacted = snippet[:2] + "***" + f"(len={len(snippet)})" if len(snippet) > 8 else "[REDACTED]"
                         return (name, redacted, current_file)
         return None
-
-    def infer_semantic_change_summary(
-        self,
-        project: pathlib.Path,
-        change_info: Dict[str, Any],
-        status: Dict[str, Any],
-        env: Dict[str, str],
-        timeout: int = 15,
-    ) -> str:
-        # 1. Check active lease for explicit semantic context
-        active_leases = status.get("active_leases", [])
-        if active_leases:
-            lease_summary = active_leases[0].get("summary", "").strip()
-            if lease_summary and lease_summary.lower() not in ("task", "work", "daily sync", "sync", "sync project progress"):
-                return lease_summary
-
-        all_files = change_info.get("all_files", [])
-        non_meta_files = [f for f in all_files if f[1] not in ("PROGRESS.md", ".agent-baton/current.md")]
-        if not non_meta_files:
-            return "同步项目进度与看板"
-
-        paths = [f[1] for f in non_meta_files]
-        lower_paths = [p.lower() for p in paths]
-
-        intents: List[str] = []
-
-        # Infrastructure & Container
-        if any("docker" in p for p in lower_paths) or any(p in ("dockerfile", "docker-compose.yml", "docker-compose.yaml") for p in lower_paths):
-            intents.append("容器化与 Docker 部署配置")
-
-        # CI/CD & Build Scripts
-        if any(p.startswith(".github/") or "workflow" in p for p in lower_paths):
-            intents.append("CI/CD 自动化流水线配置")
-        elif any(p.startswith("scripts/") or p in ("makefile", "taskfile") for p in lower_paths):
-            intents.append("构建与自动化运维脚本")
-
-        # Documentation
-        if any(p.startswith("docs/") for p in lower_paths) or (any(p.endswith(".md") for p in lower_paths) and not intents):
-            intents.append("更新项目说明与技术文档")
-
-        # Multi-language / i18n
-        if any("i18n" in p or "locale" in p or p.endswith(("zh.json", "en.json")) for p in lower_paths):
-            intents.append("更新中英文多语言词条")
-
-        # Chrome Extension
-        if any("extension" in p or p.endswith("manifest.json") for p in lower_paths):
-            if any("background" in p for p in lower_paths) and any("content" in p for p in lower_paths):
-                intents.append("重构插件后台通信与内容抓取")
-            elif any("content" in p for p in lower_paths):
-                intents.append("优化插件页面内容抓取与交互逻辑")
-            elif any("popup" in p for p in lower_paths):
-                intents.append("优化插件弹窗操作界面")
-            else:
-                intents.append("调整 Chrome 插件功能实现")
-
-        # Backend API / Routing / Controllers
-        if any("api/" in p or "handler" in p or "router" in p or "controller" in p for p in lower_paths):
-            intents.append("扩展后端 API 接口与路由处理")
-
-        # Backend Core / Domain / Scheduler / Engine
-        if any("scheduler" in p or "engine" in p or "domain" in p or p.endswith("types.go") for p in lower_paths):
-            intents.append("调整调度引擎核心与领域模型")
-
-        # Database / Store / Repository
-        if any("store" in p or "model" in p or "repository" in p or "db" in p or p.endswith(".sql") for p in lower_paths):
-            if "调整调度引擎核心与领域模型" not in intents:
-                intents.append("数据模型与持久化存储")
-
-        # WebUI Views & Components
-        if any("views/" in p or p.endswith((".html", ".vue", ".tsx", ".jsx")) for p in lower_paths) and "更新中英文多语言词条" not in intents:
-            if any("monitor" in p for p in lower_paths):
-                intents.append("优化监控管理与抽屉表单视图")
-            elif any("drawer" in p for p in lower_paths) or any("form" in p for p in lower_paths):
-                intents.append("优化管理表单与抽屉组件")
-            else:
-                intents.append("重构前端界面视图与布局")
-
-        # WebUI Styles & CSS
-        if any(p.endswith((".css", ".scss", ".less")) or "style" in p for p in lower_paths) and not any("视图" in i or "界面" in i for i in intents):
-            intents.append("优化全局界面样式与排版")
-
-        # Unit Tests
-        if any("test" in p or "spec" in p for p in lower_paths) and len(intents) < 2:
-            intents.append("补充单元测试与用例验证")
-
-        # Git / Config rules
-        if any(p in (".gitignore", ".dockerignore") for p in lower_paths) and not intents:
-            intents.append("更新工程配置与忽略规则")
-
-        if intents:
-            unique_intents = list(dict.fromkeys(intents))
-            if len(unique_intents) == 1:
-                return unique_intents[0]
-            return f"{unique_intents[0]}，{unique_intents[1]}"
-
-        # Fallback: Parse diff hunk headers for function/symbol names
-        diff_out = subprocess.run(["git", "-C", str(project), "diff", "--cached", "-U0"], capture_output=True, text=True, env=env, timeout=timeout)
-        funcs: List[str] = []
-        for line in diff_out.stdout.splitlines():
-            if line.startswith("@@"):
-                parts = line.split("@@", 2)
-                if len(parts) >= 3 and parts[2].strip():
-                    func_sig = parts[2].strip()
-                    cleaned = re.sub(r"^(func|def|function|class|public|private|async)\s+", "", func_sig)
-                    cleaned = cleaned.split("(")[0].strip()
-                    if cleaned and len(cleaned) < 30 and cleaned not in funcs:
-                        funcs.append(cleaned)
-        if funcs:
-            return f"更新 {', '.join(funcs[:2])} 逻辑"
-
-        top_scopes = change_info.get("top_scopes", ["core"])
-        return f"调整 {', '.join(top_scopes[:2])} 模块功能"
 
     @staticmethod
     def _translate_stat_summary(stat_str: str) -> str:
@@ -1702,7 +1889,9 @@ class Store:
         issues: Optional[List[Dict[str, str]]] = None,
         push: bool = True,
         auto_stage: bool = True,
-        timeout: int = 15,
+        # push 走网络,15s 在弱网/大仓库下必超时:commit 已经落地,push 被掐死,
+        # 事件里只留下一条 push_error,看起来像「远端拒绝」。给 60s。
+        timeout: int = 60,
         scope: str = "all",
         root_causes: Optional[List[Dict[str, Any]]] = None,
         release_notes: Optional[List[str]] = None,
@@ -1744,6 +1933,7 @@ class Store:
         # 而人真正的暂存区一个字节都不动 —— 用 git add + commit 则会把人已经
         # 暂存好的源码一并带走,等于换个形式重演"半成品被自动提交"。
         temp_index = None
+        pre_staged: List[str] = []
         if scope == "projection":
             # 临时索引必须落在真正的 git 目录里。在 linked worktree 中 .git 是
             # 一个文件而非目录,拼 project/".git"/... 会得到非法路径,commit 直接失败。
@@ -1773,12 +1963,24 @@ class Store:
                         upstream_sha = origin_res.stdout.strip()
 
                 if upstream_sha:
-                    unpushed_log = subprocess.run(["git", "-C", str(project), "log", f"{upstream_sha}..HEAD", "--oneline"],
+                    # 压缩判定只看**标题前缀**,不看整行有没有这些词。旧正则
+                    # \b(wip|checkpoint|chore\(baton\))\b 两个方向都出错:
+                    #   漏 —— "chore(baton):" 的 ')' 与 ':' 都是非词字符,\b 永不成立,
+                    #         投影快照混在未推送集合里时整体压缩失效;
+                    #   误 —— 真提交 "fix(core): checkpoint loader broke tests" 只因
+                    #         标题含 checkpoint 就被误判为 WIP,连同用户要保留的历史
+                    #         一起被 soft reset 压掉。
+                    unpushed_log = subprocess.run(["git", "-C", str(project), "log", f"{upstream_sha}..HEAD", "--pretty=format:%s"],
                                                   capture_output=True, text=True, env=git_env, timeout=timeout)
-                    unpushed_lines = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
-                    if unpushed_lines and all(re.search(r"\b(wip|checkpoint|chore\(baton\))\b", l, re.I) for l in unpushed_lines):
+                    subjects = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
+                    wip_subject = re.compile(r"^(?:wip|checkpoint)(?:\([^)]*\))?!?:|^chore\(baton\):", re.I)
+                    if subjects and all(wip_subject.search(s) for s in subjects):
                         subprocess.run(["git", "-C", str(project), "reset", "--soft", upstream_sha],
                                        capture_output=True, env=git_env, timeout=timeout)
+            # 用户的原始暂存集,密钥中止后据此恢复(见 _restore_pre_staged)。
+            pre_staged_res = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--name-only"],
+                                            capture_output=True, text=True, env=git_env, timeout=timeout)
+            pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
             subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, env=git_env, timeout=timeout)
 
         try:
@@ -1786,6 +1988,7 @@ class Store:
                 project, git_env, result, scope=scope, tool=tool, summary=summary,
                 issues=issues, push=push, timeout=timeout, status=status, branch=branch,
                 root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
+                pre_staged=pre_staged,
             )
         finally:
             if temp_index is not None and temp_index.exists():
@@ -1808,7 +2011,7 @@ class Store:
         root_causes: Optional[List[Dict[str, Any]]] = None,
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
-        no_squash: bool = False,
+        pre_staged: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
@@ -1819,8 +2022,10 @@ class Store:
         secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout)
         if secret_violation:
             subprocess.run(["git", "-C", str(project), "reset", "HEAD"], capture_output=True, env=git_env, timeout=timeout)
+            self._restore_pre_staged(project, git_env, pre_staged or [], timeout=timeout)
             rule_name, redacted, filepath = secret_violation
-            result["push_error"] = f"SECURITY ALERT: Commit aborted. Detected potential secret ({rule_name}: `{redacted}`) in `{filepath}`."
+            result["push_error"] = (f"SECURITY ALERT: Commit aborted. Detected potential secret ({rule_name}: `{redacted}`) in `{filepath}`. "
+                                    "Staging area was reset; your previously staged files have been re-staged. Un-stage the secret and retry.")
             return result
 
         staged_check = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"], capture_output=True, env=git_env, timeout=timeout)
@@ -1924,10 +2129,43 @@ class Store:
                 result["push_error"] = "cannot push: detached HEAD or unknown branch"
                 return result
 
+            if scope == "projection":
+                # git push 推的是整条分支,不只刚生成的投影提交。上游落后时,
+                # 定时器会把用户自己的未推送源码一起推上远端 —— 前面所有
+                # 「不代人提交源码」的克制在最后一步破防。投影推送只有在
+                # upstream..HEAD 的整段 delta(标题+文件)都是 baton 投影时才放行,
+                # 否则抑制并把用户提交留在本地。
+                upstream = None
+                up_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
+                                        capture_output=True, text=True, env=git_env, timeout=timeout)
+                if up_res.returncode == 0:
+                    upstream = up_res.stdout.strip()
+                if upstream:
+                    delta = subprocess.run(["git", "-C", str(project), "diff", "--name-only", f"{upstream}..HEAD"],
+                                           capture_output=True, text=True, env=git_env, timeout=timeout)
+                    files_ok = delta.returncode == 0 and all(
+                        _is_baton_meta(f.strip()) for f in delta.stdout.splitlines() if f.strip())
+                    subj_res = subprocess.run(["git", "-C", str(project), "log", f"{upstream}..HEAD", "--pretty=format:%s"],
+                                              capture_output=True, text=True, env=git_env, timeout=timeout)
+                    subjects = [s.strip() for s in subj_res.stdout.splitlines() if s.strip()]
+                    if not subjects:
+                        # upstream..HEAD 为空:本地没有未推送内容,无事可推,
+                        # 不该报「被抑制」。
+                        return result
+                    subj_ok = subj_res.returncode == 0 and all(
+                        re.match(r"^chore\(baton\):", s) for s in subjects)
+                    if not (files_ok and subj_ok):
+                        result["push_skipped"] = ("projection push suppressed: upstream..HEAD contains non-projection commits"
+                                                  " (user work stays local)")
+                        return result
+                elif result["committed"]:
+                    result["push_skipped"] = "projection push suppressed: no upstream yet; initial branch push belongs to the user"
+                    return result
+
             # If nothing was committed, check if local has unpushed commits
             if not result["committed"]:
                 if scope == "projection":
-                    # Projection scope only pushes what it committed; never push user's unpushed commits
+                    # 投影本轮没有提交(且上面已校验):无事可推。
                     return result
                 ahead_check = subprocess.run(
                     ["git", "-C", str(project), "log", "@{u}..HEAD", "--oneline"],
@@ -1973,12 +2211,18 @@ class Store:
 
         return result
 
-    def sync_all_projects_git(self, push: bool = True) -> List[Dict[str, Any]]:
-        results = []
-        for proj in self.registered_projects():
+    def sync_all_projects_git(self, push: bool = True, max_workers: int = 4) -> List[Dict[str, Any]]:
+        projects = self.registered_projects()
+
+        def sync_one(proj: pathlib.Path) -> Dict[str, Any]:
             try:
-                res = self.git_sync(proj, tool="baton-sync", summary="daily sync", push=push, scope="projection")
-                results.append(res)
+                return self.git_sync(proj, tool="baton-sync", summary="daily sync", push=push, scope="projection")
             except Exception as exc:
-                results.append({"project": str(proj), "error": str(exc), "committed": False, "pushed": False})
-        return results
+                return {"project": str(proj), "error": str(exc), "committed": False, "pushed": False}
+
+        # 各项目互不相干(各自的 worktree/索引/项目级锁),串行只会让最慢的盘
+        # 拖住全部。线程池 + map 保持与注册顺序一致的输出;单项目走同步路径。
+        if len(projects) <= 1:
+            return [sync_one(p) for p in projects]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(projects))) as pool:
+            return list(pool.map(sync_one, projects))

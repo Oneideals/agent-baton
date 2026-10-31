@@ -3,17 +3,15 @@
 # This hook ensures every commit follows the 5-section architecture review and release notes structure.
 
 # Bypass for test runners, pytest, and temporary test directories
-if [ -n "$GIT_NO_VERIFY" ] || [ -n "$BATON_TEST" ] || [ -n "$NO_VERIFY" ]; then
+# 唯一显式旁路是 BATON_TEST(测试套件用)。GIT_NO_VERIFY/NO_VERIFY 不是
+# git 认识的环境变量,只是自欺 —— git push --no-verify 本身就是官方逃生门,
+# 不需要在 hook 里再留一个环境变量后门。
+if [ -n "$BATON_TEST" ]; then
   exit 0
 fi
 
-CWD="$(pwd 2>/dev/null || true)"
-case "$CWD" in
-  /tmp*|/private/tmp*|/var/folders*|/private/var/folders*|*pytest*|*test*tmp*)
-    exit 0
-    ;;
-esac
-
+# 只认显式环境变量旁路。按 CWD 路径旁路会让门禁对恰好位于这些路径的
+# 真实仓库永久失效,而测试临时仓库根本不装这个 hook,旁路纯属漏洞。
 COMMIT_MSG_FILE="$1"
 COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
 
@@ -25,9 +23,9 @@ fi
 # Check for the required sections:
 MISSING_SECTIONS=""
 
-if ! echo "$COMMIT_MSG" | grep -q "## 🎯 核心问题诊断与技术复盘"; then
+if ! echo "$COMMIT_MSG" | grep -qE '## 🎯 (核心问题诊断与技术复盘|本次解决的核心问题与根因复盘)'; then
   if ! echo "$COMMIT_MSG" | grep -q "🔴 问题现象"; then
-    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 2 段：【## 🎯 核心问题诊断与技术复盘】（包含 🔴 问题现象 / 🔍 根本原因 / 💡 解决方案）"
+    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 2 段：【## 🎯 本次解决的核心问题与根因复盘】（旧标题「核心问题诊断与技术复盘」同样接受；需含 🔴 问题现象 / 🔍 根本原因 / 💡 解决方案）"
   fi
 fi
 

@@ -7,6 +7,8 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 from typing import Any, Dict, List
 
@@ -76,6 +78,15 @@ def release_note_arg(value: str) -> str:
     return _reject_mojibake(value, "--release-note")
 
 
+def summary_arg(value: str) -> str:
+    """summary 进提交标题与事件流 —— 和提交正文一样是永久历史,入口拦 U+FFFD。"""
+    return _reject_mojibake(value, "--summary")
+
+
+def text_arg(value: str) -> str:
+    return _reject_mojibake(value, "--text")
+
+
 def add_commit_body_args(x) -> None:
     """五段式 ① ② ④ 的语义入参。
 
@@ -94,6 +105,7 @@ def issue_arg(value: str) -> Dict[str, str]:
     parts = value.split(":", 2)
     if len(parts) != 3 or parts[1] not in ("open", "resolved", "superseded"):
         raise argparse.ArgumentTypeError("issue format: ID:open|resolved|superseded:TEXT")
+    _reject_mojibake(parts[2], "--issue")
     return {"id": parts[0], "status": parts[1], "text": parts[2]}
 
 
@@ -107,7 +119,13 @@ def print_status(status: Dict) -> None:
         print(f"  {change['status']} {change['path']}")
     print(f"active-leases: {len(status['active_leases'])}")
     for lease in status["active_leases"]:
-        print(f"  {lease.get('tool')} {lease.get('session_id')} {lease.get('summary')} files={','.join(lease.get('files',[]))}")
+        alive = lease.get("pid_alive")
+        tag = "" if alive is None else (" [stale: process gone]" if alive is False else "")
+        print(f"  {lease.get('tool')} {lease.get('session_id')} {lease.get('summary')} files={','.join(lease.get('files',[]))}{tag}")
+    expired = status.get("expired_leases", [])
+    print(f"recently-expired-leases: {len(expired)}")
+    for lease in expired:
+        print(f"  [EXPIRED] {lease.get('tool')} {lease.get('session_id')} {lease.get('summary')} last-seen={lease.get('ts')}")
     print(f"open-issues: {len(status['open_issues'])}")
     for issue in status["open_issues"]:
         print(f"  {issue.get('id')}: {issue.get('text')}")
@@ -176,7 +194,7 @@ def migrate_markdown(root: pathlib.Path, st: Store) -> int:
 
 def main(argv: List[str] = None) -> int:
     p = argparse.ArgumentParser(prog="baton")
-    p.add_argument("--version", action="version", version="baton 2.3")
+    p.add_argument("--version", action="version", version="baton 2.4")
     sub = p.add_subparsers(dest="command", required=True)
 
     x = sub.add_parser("init", help="explicitly register a Git project; does not modify the worktree")
@@ -192,6 +210,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--project", default=".")
     x.add_argument("--antigravity", action="store_true", help="register baton hook into ~/.gemini/config/hooks.json")
     x.add_argument("--git", action="store_true", help="install pre-push and commit-msg into target git repo")
+    x.add_argument("--hooks-dir", help="显式指定钩子安装目录(用于接管全局 core.hooksPath 指向的共享目录;原文件自动备份为 *.pre-baton.bak)")
 
     x = sub.add_parser("status")
     x.add_argument("path", nargs="?", default=".")
@@ -200,14 +219,14 @@ def main(argv: List[str] = None) -> int:
     x = sub.add_parser("start")
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
-    x.add_argument("--summary", required=True)
+    x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--session")
 
     x = sub.add_parser("finish")
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
-    x.add_argument("--summary", required=True)
+    x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--session", required=True)
     x.add_argument("--issue", action="append", default=[], type=issue_arg)
     x.add_argument("--push", action="store_true", help="automatically stage, commit, and push to GitHub")
@@ -218,25 +237,27 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
     x.add_argument("--session", required=True)
-    x.add_argument("--summary", default="active")
+    # 默认空串:心跳只续期。旧默认 "active" 会把 start 时登记的任务摘要
+    # 覆盖成 "active",PROGRESS/租约视图与 infer 全部失去语义。
+    x.add_argument("--summary", default="", type=summary_arg)
 
     x = sub.add_parser("abort")
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
     x.add_argument("--session", required=True)
-    x.add_argument("--summary", required=True)
+    x.add_argument("--summary", required=True, type=summary_arg)
 
     x = sub.add_parser("resolve")
     x.add_argument("issue_id")
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
-    x.add_argument("--text", required=True)
+    x.add_argument("--text", required=True, type=text_arg)
     x.add_argument("--session")
 
     x = sub.add_parser("sync-git", help="commit and push; --all only syncs baton projections, never your source")
     x.add_argument("path", nargs="?", default=".")
     x.add_argument("--tool", default="agent")
-    x.add_argument("--summary", default="sync project progress")
+    x.add_argument("--summary", default="sync project progress", type=summary_arg)
     x.add_argument("--all", action="store_true", help="sync all registered projects (projection scope only)")
     x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
     x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
@@ -246,7 +267,7 @@ def main(argv: List[str] = None) -> int:
     x = sub.add_parser("checkpoint", help="create a local WIP snapshot commit for safe rollback without pushing")
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
-    x.add_argument("--summary", required=True)
+    x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--session")
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--json", action="store_true")
@@ -266,12 +287,13 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
     x.add_argument("-f", "--force", action="store_true", help="force break all active leases even if multiple exist")
+    x.add_argument("--stale", action="store_true", help="only break leases whose registering process is gone (crash leftovers)")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("handoff", help="create a structured handoff envelope for another agent/tool")
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
-    x.add_argument("--summary", required=True)
+    x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--to", dest="to_tool", help="target agent/tool (default: any)")
     x.add_argument("--context", help="handoff context/details (supports text or @file)")
     x.add_argument("--session")
@@ -291,7 +313,7 @@ def main(argv: List[str] = None) -> int:
 
     x = sub.add_parser("workbench")
     x.add_argument("--tool", required=True)
-    x.add_argument("--summary", required=True)
+    x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--private", action="store_true")
 
@@ -299,7 +321,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--tool", required=True)
     x.add_argument("--key", required=True)
     x.add_argument("--category", required=True, choices=sorted(MEMORY_CATEGORIES))
-    x.add_argument("--text", required=True)
+    x.add_argument("--text", required=True, type=text_arg)
     x.add_argument("--project")
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--status", choices=sorted(MEMORY_STATES), default="active")
@@ -312,6 +334,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--category", choices=sorted(MEMORY_CATEGORIES))
     x.add_argument("--limit", type=int, default=20)
     x.add_argument("--top-k", type=int, default=None, help="limit recall to top-k most relevant memories")
+    x.add_argument("--include-private", action="store_true", help="include private memories (owner channel; hidden by default)")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("review", help="render a daily BATON review and memory index into Obsidian")
@@ -322,10 +345,17 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--timezone", default="Asia/Shanghai")
     x.add_argument("--json", action="store_true")
 
+    x = sub.add_parser("log", help="show recent baton events (project events, or global workbench without --project)")
+    x.add_argument("project", nargs="?", default="")
+    x.add_argument("--kind", help="filter by event kind (start/finish/checkpoint/handoff/...)")
+    x.add_argument("--limit", type=int, default=20)
+    x.add_argument("--json", action="store_true")
+
     sub.add_parser("overview")
     sub.add_parser("doctor")
     x = sub.add_parser("archive")
     x.add_argument("--retain", type=int, default=500)
+    x.add_argument("--project-keep-days", type=int, default=7, help="archive heartbeats older than N days in every registered project (0 = off)")
     x = sub.add_parser("migrate")
     x.add_argument("path", nargs="?", default=".")
 
@@ -369,16 +399,61 @@ def main(argv: List[str] = None) -> int:
             if target_git:
                 try:
                     proj = st.project_root(pathlib.Path(args.project))
-                    hooks_dir = proj / ".git" / "hooks"
+                    # 钩子装到哪,取决于 git 真正会去哪看。三种现实:
+                    #   1) 仓库级 core.hooksPath → 装在它指的目录(仓库自有,安全)。
+                    #   2) 没有本地配置 → 装在 git-common-dir/hooks:普通仓库就是
+                    #      .git/hooks;linked worktree 的 .git 是文件,且钩子实际
+                    #      从主仓 hooks 读取 —— 拼 proj/".git"/hooks 两头都错。
+                    #   3) 全局(core.hooksPath 在 ~/.gitconfig)→ 那个目录是全机
+                    #      共享的,repo 级安装绝不能无声覆盖它(2026-10-31 实测:
+                    #      一次 install-hooks 把用户 ~/.githooks 全部劫持,连带
+                    #      其他仓库与测试的提交被误拦)。仍装到 common-dir,同时
+                    #      明确警告它当前不会生效,并给出显式接管全局的入口。
+                    origin = subprocess.run(["git", "-C", str(proj), "config", "--show-origin", "--get", "core.hooksPath"],
+                                            capture_output=True, text=True)
+                    # --show-origin 用 TAB 分隔 "<file:路径>\t<值>";本地仓库配置的文件名
+                    # 恒为 config(含 linked worktree 的 .../worktrees/x/config),全局是
+                    # .gitconfig、系统 gitconfig,据此区分,不能按 ".git/config" 子串猜。
+                    hp_val = hp_origin = ""
+                    if origin.returncode == 0 and origin.stdout.strip():
+                        hp_origin, _, hp_val = origin.stdout.strip().partition("\t")
+                    hp_val = hp_val.strip()
+                    origin_file = pathlib.PurePosixPath(hp_origin.split(":", 1)[1]).name if ":" in hp_origin else ""
+                    is_local_hp = bool(hp_val) and origin_file == "config"
+                    warned_global = bool(hp_val) and not is_local_hp
+                    hooks_dir = None
+                    if args.hooks_dir:
+                        hd = pathlib.Path(args.hooks_dir).expanduser()
+                        hooks_dir = hd / "hooks" if (hd / "hooks").is_dir() else hd
+                    elif is_local_hp:
+                        p_hp = pathlib.Path(hp_val).expanduser()
+                        hooks_dir = p_hp if p_hp.is_absolute() else (proj / p_hp)
+                    if hooks_dir is None:
+                        gr = subprocess.run(["git", "-C", str(proj), "rev-parse", "--git-common-dir"],
+                                            capture_output=True, text=True)
+                        if gr.returncode != 0:
+                            raise ValueError(f"cannot resolve git dir: {gr.stderr.strip()}")
+                        gd = pathlib.Path(gr.stdout.strip()).expanduser()
+                        hooks_dir = (gd / "hooks") if gd.is_absolute() else (proj / gd / "hooks")
                     hooks_dir.mkdir(parents=True, exist_ok=True)
                     src_hooks = baton_root / "hooks"
                     for hname in ("pre-push", "commit-msg"):
                         src = src_hooks / hname
                         dst = hooks_dir / hname
-                        if src.exists():
-                            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-                            dst.chmod(0o755)
-                            print(f"git hook installed: {dst}")
+                        if not src.exists():
+                            continue
+                        # 已有同名钩子且内容不同 → 先备份再覆盖。直接写死会把
+                        # 用户自己的 husky/lefthook 钩子无声吃掉。
+                        if dst.exists() and dst.read_text(encoding="utf-8", errors="replace") != src.read_text(encoding="utf-8"):
+                            bak = dst.with_name(hname + ".pre-baton.bak")
+                            shutil.copyfile(dst, bak)
+                            print(f"git hook backed up: {bak}")
+                        dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+                        dst.chmod(0o755)
+                        print(f"git hook installed: {dst}")
+                    if warned_global:
+                        print(f"WARNING: git 当前从 {hp_val} 读取钩子 (core.hooksPath),刚安装到 {hooks_dir} 的钩子不会生效。", file=sys.stderr)
+                        print("         若要显式接管该全局目录: baton install-hooks --git --hooks-dir <path> (会先备份原文件)", file=sys.stderr)
                 except Exception as exc:
                     print(f"failed to install git hooks: {exc}", file=sys.stderr)
 
@@ -430,6 +505,9 @@ def main(argv: List[str] = None) -> int:
                     print(f"git: pushed to {gs.get('branch')}")
                 if gs.get("push_error"):
                     print(f"git-warning: {gs.get('push_error')}", file=sys.stderr)
+                    # 租约已关闭、事件已落盘,但发版没完成。旧实现照样返回 0,
+                    # 上层 agent 以为已经推送成功。3 = 收尾成功但发版失败。
+                    return 3
         elif args.command == "heartbeat":
             print(st.heartbeat(pathlib.Path(args.project), args.tool, args.session, args.summary)["id"])
         elif args.command == "abort":
@@ -442,10 +520,16 @@ def main(argv: List[str] = None) -> int:
                 if args.json:
                     print(json.dumps(results, ensure_ascii=False, indent=2))
                 else:
+                    failed = False
                     for r in results:
                         c = f"commit={r.get('commit')}" if r.get("committed") else "clean"
-                        p = "pushed" if r.get("pushed") else ("push-error" if r.get("push_error") else "not-pushed")
+                        err = r.get("push_error") or r.get("error")
+                        p = "pushed" if r.get("pushed") else (f"push-error: {err}" if err else "not-pushed")
                         print(f"- {r['project']}: {c}, {p}")
+                        if err:
+                            failed = True
+                    if failed:
+                        return 3
             else:
                 res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push,
                                   root_causes=args.root_cause, release_notes=args.release_note,
@@ -456,6 +540,8 @@ def main(argv: List[str] = None) -> int:
                     c = f"commit={res.get('commit')}" if res.get("committed") else "clean"
                     p = "pushed" if res.get("pushed") else ("push-error: " + str(res.get("push_error")) if res.get("push_error") else "not-pushed")
                     print(f"git-sync: {res['project']} ({c}, {p})")
+                    if res.get("push_error"):
+                        return 3
         elif args.command == "checkpoint":
             res = st.checkpoint(pathlib.Path(args.project), args.tool, args.summary, session_id=args.session, files=args.file)
             if args.json:
@@ -475,7 +561,7 @@ def main(argv: List[str] = None) -> int:
             else:
                 print(f"rollback: {res.get('summary')}")
         elif args.command == "lease-break":
-            res = st.break_lease(pathlib.Path(args.project), tool=args.tool, session_id=args.session, force=args.force)
+            res = st.break_lease(pathlib.Path(args.project), tool=args.tool, session_id=args.session, force=args.force, stale_only=args.stale)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
@@ -524,7 +610,10 @@ def main(argv: List[str] = None) -> int:
                 count = res.get("count", 0)
                 branch = res.get("branch", "main")
                 upstream = res.get("upstream", "origin/main")
-                if count == 0:
+                note = res.get("note")
+                if note:
+                    print(f"ℹ️ {note}")
+                elif count == 0:
                     print(f"✨ 当前没有待发版的未推送快照 (Local branch `{branch}` is clean and up to date with `{upstream}`).")
                 else:
                     print(f"📌 当前待发版的本地快照 (Ahead of {upstream}): 共 {count} 个\n")
@@ -539,7 +628,8 @@ def main(argv: List[str] = None) -> int:
                         print(f"   - 回退到指定快照: `baton rollback --commit <sha>` (例如: `baton rollback --commit {second_sha}`)")
                         print("   - 撤销最近 N 轮: `baton rollback <N>` (例如: `baton rollback 2`)")
                     print("🚀 正式发版推送指令：")
-                    print(f"   - 验收后推送: `USER_APPROVED=1 baton finish --push` (将自动压缩合并上述 {count} 个快照)")
+                    # 发版用 sync-git:checkpoint 阶段租约通常已释放,再跑 finish 必报 no active lease。
+                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git . --summary '<type>(<scope>): <总结> [DONE]'` (将自动压缩合并上述 {count} 个快照)")
         elif args.command == "workbench":
             print(st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})["id"])
         elif args.command == "remember":
@@ -552,7 +642,7 @@ def main(argv: List[str] = None) -> int:
             print(event["id"])
         elif args.command == "recall":
             project = pathlib.Path(args.project) if args.project else None
-            memories = st.recall(args.query, project=project, category=args.category, limit=args.limit, top_k=args.top_k)
+            memories = st.recall(args.query, project=project, category=args.category, limit=args.limit, top_k=args.top_k, include_private=args.include_private)
             if args.json:
                 print(json.dumps(memories, ensure_ascii=False, indent=2))
             else:
@@ -566,6 +656,27 @@ def main(argv: List[str] = None) -> int:
                 all_page = pathlib.Path(result["pages"][0]).read_text()
                 print(all_page)
                 print(result["landing"])
+        elif args.command == "log":
+            if args.project:
+                proj = st.project_root(pathlib.Path(args.project))
+                events = st.read_jsonl(proj / ".agent-baton" / "events.jsonl")
+            else:
+                events = st.read_jsonl(st.workbench_path)
+            events = [e for e in events if "_malformed" not in e and (not args.kind or e.get("kind") == args.kind)]
+            events = events[-args.limit:][::-1] if args.limit > 0 else events[::-1]
+            if args.json:
+                print(json.dumps(events, ensure_ascii=False, indent=2))
+            elif not events:
+                print("no events")
+            else:
+                for e in events:
+                    summary = str(e.get("summary", "")).replace("\n", " ")[:100]
+                    sid = e.get("session_id") or ""
+                    files = ",".join(e.get("files", []))
+                    line = f"{e.get('ts','?')} [{e.get('kind','?')}] {e.get('tool','?')}" + (f" ({sid})" if sid else "") + f" {summary}"
+                    if files:
+                        line += f" | files: {files}"
+                    print(line)
         elif args.command == "overview":
             print(st.write_overview())
         elif args.command == "doctor":
@@ -576,6 +687,12 @@ def main(argv: List[str] = None) -> int:
             print("OK")
         elif args.command == "archive":
             print(st.archive(args.retain))
+            if args.project_keep_days > 0:
+                for row in st.prune_all_project_heartbeats(keep_days=args.project_keep_days):
+                    if row.get("archived"):
+                        print(f"heartbeat-archived: {row['project']} ({row['archived']})")
+                    elif row.get("error"):
+                        print(f"heartbeat-archive-error: {row['project']}: {row['error']}", file=sys.stderr)
         elif args.command == "migrate":
             root = st.register_project(pathlib.Path(args.path))
             print(migrate_markdown(root, st))

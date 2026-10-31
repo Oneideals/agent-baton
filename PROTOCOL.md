@@ -38,14 +38,17 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
      - **Deterministic Rollback**: If the user wants to revert any turn, run `baton rollback [steps]` or `git reset --hard HEAD~1`. Use `baton rollback --file <path>` for selective single-file rollback without touching other modifications.
      - **STRICT GATE**: Present the results to the user and **WAIT FOR USER VALIDATION in UI/environment**. Do NOT push to remote!
    - **Phase 3: User Verified & Explicit Push Instruction (Delivery & Push)**:
-     ONLY after the user explicitly verifies and instructs to commit/push:
+     ONLY after the user explicitly verifies and instructs to commit/push.
+     The lease was already released by `finish` in Phase 2, so deliver with
+     `sync-git` — **not** with `finish --push`: a second `finish` on a closed
+     session always fails with `no active lease for session`.
      ```bash
-     USER_APPROVED=1 baton finish --project <root> --tool <tool> --session <session-id> \
+     USER_APPROVED=1 baton sync-git <root> --tool <tool> \
        --summary "<type>(<scope>): <concise summary> [DONE]" \
        --root-cause @/path/to/root_cause.json \
        --release-note "<user facing release note>" \
        --file-note "<path>=<code-level explanation>" \
-       --push [--no-squash]
+       [--no-squash]
      ```
      *(By default, this automatically squashes any local unpushed WIP checkpoints into a single clean 5-section release commit. When `--no-squash` is specified, all intermediate commit history is preserved and pushed directly.)*
 
@@ -116,7 +119,9 @@ it triggers the same Hermes job only when the checkpoint is behind.
 ## Commands
 
 - `baton init <project>`: explicitly register a project without modifying its worktree.
-- `baton status <project>`: current verified Git state, leases, and open issues.
+- `baton status <project>`: current verified Git state, leases (with `[stale: process gone]` markers), recently expired leases, and open issues.
+- `baton log [project] [--kind K]`: read-only recent event stream (newest first).
+- `baton lease-break --stale`: clear only leases whose registering process is gone — the sanctioned way to clean crash leftovers.
 - `baton remember ...`: append or supersede a keyed long-term memory.
 - `baton recall [query] [--project <root>]`: retrieve scoped active memories.
 - `baton review [--date yesterday]`: project public BATON events into Obsidian.

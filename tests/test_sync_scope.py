@@ -4,6 +4,7 @@
 后果 2:提交信息必须跟着提交内容走,不能一律 wip/[TODO]。
 后果 3:定时器不得动人的暂存区(否则 add 与 commit 之间会被截胡)。
 """
+import os
 import pathlib
 import subprocess
 import sys
@@ -22,6 +23,16 @@ def git(project, *args, **kw):
 class SyncScopeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-scope-test-")
+        for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ[k] = os.devnull
+            self.addCleanup(os.environ.pop, k, None)
+        # GIT_CONFIG_GLOBAL 屏蔽不掉 XDG 默认忽略文件(~/.config/git/ignore):
+        # core.excludesFile 一旦存在就会覆盖它,不存在就回落生效。测试要的是
+        # 「没有全局忽略」的确定环境,所以连 XDG 目录一起指向空目录。
+        xdg = pathlib.Path(self.tmp.name) / "xdg-empty"
+        xdg.mkdir(exist_ok=True)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
         self.home = pathlib.Path(self.tmp.name)
         self.store = hc.Store(self.home / ".agent-baton")
         self.project = self.home / "repo"
@@ -126,6 +137,16 @@ class SyncScopeWorktreeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-wt-test-")
         self.home = pathlib.Path(self.tmp.name)
+        for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ[k] = os.devnull
+            self.addCleanup(os.environ.pop, k, None)
+        # GIT_CONFIG_GLOBAL 屏蔽不掉 XDG 默认忽略文件(~/.config/git/ignore):
+        # core.excludesFile 一旦存在就会覆盖它,不存在就回落生效。测试要的是
+        # 「没有全局忽略」的确定环境,所以连 XDG 目录一起指向空目录。
+        xdg = pathlib.Path(self.tmp.name) / "xdg-empty"
+        xdg.mkdir(exist_ok=True)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
         self.store = hc.Store(self.home / ".agent-baton")
         self.main = self.home / "repo"
         self.main.mkdir()
