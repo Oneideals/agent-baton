@@ -20,7 +20,7 @@ if echo "$COMMIT_MSG" | grep -qiE '^(Merge|fixup!|squash!|wip(\([^\)]+\))?:|chec
   exit 0
 fi
 
-# Check for the required sections:
+# Check for the required five body sections:
 MISSING_SECTIONS=""
 
 if echo "$COMMIT_MSG" | grep -qiE '^(Agent Tool|Session ID):'; then
@@ -33,27 +33,31 @@ if echo "$COMMIT_MSG" | grep -qiE '^Co-Authored-By: .*(claude|codex|antigravity|
   exit 1
 fi
 
-if ! echo "$COMMIT_MSG" | grep -qE '## 🎯 (核心问题诊断与技术复盘|本次解决的核心问题与根因复盘)'; then
-  if ! echo "$COMMIT_MSG" | grep -q "🔴 问题现象"; then
-    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 2 段：【## 🎯 本次解决的核心问题与根因复盘】（旧标题「核心问题诊断与技术复盘」同样接受；需含 🔴 问题现象 / 🔍 根本原因 / 💡 解决方案）"
+check_section() {
+  heading="$1"
+  label="$2"
+  if ! echo "$COMMIT_MSG" | grep -qF "$heading"; then
+    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少${label}：【${heading}】"
   fi
-fi
+}
 
-if ! echo "$COMMIT_MSG" | grep -q "## 📢 官网/用户端发布日志"; then
-  if ! echo "$COMMIT_MSG" | grep -qE '(Release Notes|发布日志)'; then
-    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 3 段：【## 📢 官网/用户端发布日志 (Release Notes)】"
+check_marker() {
+  marker="$1"
+  label="$2"
+  if ! echo "$COMMIT_MSG" | grep -qF "$marker"; then
+    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 2 段必需标记：【${marker}】（${label}）"
   fi
-fi
+}
 
-if ! echo "$COMMIT_MSG" | grep -q "## 📦 变更模块与统计"; then
-  MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 4 段：【## 📦 变更模块与统计】"
-fi
+check_section "## 1. 变更摘要" "第 1 段"
+check_section "## 2. 根因与决策" "第 2 段"
+check_section "## 3. 官网/用户端发布日志" "第 3 段"
+check_section "## 4. 实现与验证" "第 4 段"
+check_section "## 5. 风险、回滚与待办" "第 5 段"
 
-if ! echo "$COMMIT_MSG" | grep -q "### 📝 核心改动明细"; then
-  if ! echo "$COMMIT_MSG" | grep -q "核心改动明细"; then
-    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 5 段：【### 📝 核心改动明细（代码级）：】"
-  fi
-fi
+check_marker "🔴 问题现象" "问题现象"
+check_marker "🔍 根本原因" "根本原因"
+check_marker "💡 解决方案" "解决方案"
 
 if [ -n "$MISSING_SECTIONS" ]; then
   echo "\n❌ [COMMIT REJECTED] 本项目强制执行【5段式发版级提交规范】！"

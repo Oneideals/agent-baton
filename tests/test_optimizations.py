@@ -139,6 +139,26 @@ class SecretAbortRestoreTests(OptimizeBase):
 
 
 class HookGateTests(OptimizeBase):
+    NEW_FIVE_SECTION_MSG = (
+        "feat(commit): 重排五段式正文\n\n"
+        "## 1. 变更摘要\n本次重排正式发版正文。\n\n"
+        "## 2. 根因与决策\n"
+        "- 🔴 问题现象：旧正文口径不一致。\n"
+        "- 🔍 根本原因：标题和正文段混算。\n"
+        "- 💡 解决方案：统一为五段正文。\n\n"
+        "## 3. 官网/用户端发布日志\n- 提交更容易阅读。\n\n"
+        "## 4. 实现与验证\n- 更新钩子与生成器。\n\n"
+        "## 5. 风险、回滚与待办\n- 风险：旧脚本需更新。\n- 回滚：git revert <sha>。\n- 待办：无待办。\n"
+    )
+
+    def _run_commit_msg_hook(self, message):
+        msg = self.home / "commit-msg-test.txt"
+        msg.write_text(message, encoding="utf-8")
+        env = dict(os.environ, GIT_DIR=str(self.project / ".git"))
+        env.pop("BATON_TEST", None)
+        hook = str(pathlib.Path(__file__).resolve().parents[1] / "hooks" / "commit-msg")
+        return subprocess.run(["sh", hook, str(msg)], capture_output=True, text=True, env=env, cwd=self.project)
+
     def _setup_remote(self):
         remote = self.home / "gate.git"
         subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
@@ -183,16 +203,36 @@ class HookGateTests(OptimizeBase):
                             capture_output=True, text=True, env=env, cwd=self.project)
         self.assertEqual(r2.returncode, 0)
 
+    def test_commit_msg_accepts_new_five_sections(self):
+        r = self._run_commit_msg_hook(self.NEW_FIVE_SECTION_MSG)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_commit_msg_rejects_each_missing_new_section(self):
+        headings = [
+            "## 1. 变更摘要",
+            "## 2. 根因与决策",
+            "## 3. 官网/用户端发布日志",
+            "## 4. 实现与验证",
+            "## 5. 风险、回滚与待办",
+        ]
+        for heading in headings:
+            with self.subTest(heading=heading):
+                message = self.NEW_FIVE_SECTION_MSG.replace(heading + "\n", "", 1)
+                r = self._run_commit_msg_hook(message)
+                self.assertNotEqual(r.returncode, 0)
+
+    def test_commit_msg_requires_root_cause_triplet(self):
+        for marker in ("🔴 问题现象", "🔍 根本原因", "💡 解决方案"):
+            with self.subTest(marker=marker):
+                message = "\n".join(
+                    line for line in self.NEW_FIVE_SECTION_MSG.splitlines() if marker not in line
+                ) + "\n"
+                r = self._run_commit_msg_hook(message)
+                self.assertNotEqual(r.returncode, 0)
+
     def test_commit_msg_rejects_agent_tool_and_agent_coauthor(self):
         msg = self.home / "agent-msg.txt"
-        valid_body = (
-            "feat: x\n\n"
-            "## 🎯 本次解决的核心问题与根因复盘\n"
-            "- 🔴 问题现象: test\n- 🔍 根本原因: test\n- 💡 解决方案: test\n\n"
-            "## 📢 官网/用户端发布日志\n- test\n\n"
-            "## 📦 变更模块与统计\n- 1 file\n\n"
-            "### 📝 核心改动明细\n- test\n"
-        )
+        valid_body = self.NEW_FIVE_SECTION_MSG
         msg.write_text(valid_body + "Agent Tool: codex\n")
         env = dict(os.environ, GIT_DIR=str(self.project / ".git"))
         env.pop("BATON_TEST", None)
@@ -211,15 +251,7 @@ class HookGateTests(OptimizeBase):
 
     def test_commit_msg_allows_human_coauthor(self):
         msg = self.home / "human-msg.txt"
-        msg.write_text(
-            "feat: x\n\n"
-            "## 🎯 本次解决的核心问题与根因复盘\n"
-            "- 🔴 问题现象: test\n- 🔍 根本原因: test\n- 💡 解决方案: test\n\n"
-            "## 📢 官网/用户端发布日志\n- test\n\n"
-            "## 📦 变更模块与统计\n- 1 file\n\n"
-            "### 📝 核心改动明细\n- test\n\n"
-            "Co-Authored-By: Jane Doe <jane@example.com>\n"
-        )
+        msg.write_text(self.NEW_FIVE_SECTION_MSG + "\nCo-Authored-By: Jane Doe <jane@example.com>\n")
         env = dict(os.environ, GIT_DIR=str(self.project / ".git"))
         env.pop("BATON_TEST", None)
         hook = str(pathlib.Path(__file__).resolve().parents[1] / "hooks" / "commit-msg")
