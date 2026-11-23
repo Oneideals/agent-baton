@@ -19,6 +19,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
 import baton_core as hc
 
 BATON = pathlib.Path(__file__).resolve().parents[1] / "bin" / "baton"
+PROTOCOL = pathlib.Path(__file__).resolve().parents[1] / "PROTOCOL.md"
 
 
 def _baton_cli():
@@ -138,6 +139,18 @@ class CommitBodyTests(unittest.TestCase):
         self.assertIn("待办：无待办。", section_5)
         self.assertIn("旧脚本需要更新提交模板", section_5)
         self.assertIn("git revert <release-sha>", section_5)
+
+    def test_protocol_documents_new_five_sections(self):
+        protocol = PROTOCOL.read_text(encoding="utf-8")
+        for heading in [
+            "## 1. 变更摘要",
+            "## 2. 根因与决策",
+            "## 3. 官网/用户端发布日志",
+            "## 4. 实现与验证",
+            "## 5. 风险、回滚与待办",
+        ]:
+            self.assertIn(heading, protocol)
+        self.assertNotIn("Sections 3-5 are generated from the", protocol)
 
     # ---- 后果 2:传了就按文档结构渲染 ----
 

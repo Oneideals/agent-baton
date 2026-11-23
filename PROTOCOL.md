@@ -48,6 +48,9 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
        --root-cause @/path/to/root_cause.json \
        --release-note "<user facing release note>" \
        --file-note "<path>=<code-level explanation>" \
+       --verification "<verification evidence>" \
+       --risk "<risk>" \
+       --rollback "<rollback command>" \
        [--squash]
      ```
      *(By default, all intermediate commit history is preserved. When `--squash` is specified, local unpushed WIP checkpoints are compressed into a single clean 5-section release commit. `--no-squash` remains as a compatibility alias for the default behavior.)*
@@ -55,12 +58,23 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
    ### 🚫 Physical Human-in-the-Loop Pre-Push Approval Gate
    All projects managed by Baton have physical Git hooks (`hooks/pre-push` & `hooks/commit-msg`):
    - **Enforcement**: Any `git push` attempt containing code commits without `USER_APPROVED=1` is **hard-blocked** by Git at the transport layer.
-   - **Commit-Msg Enforcement**: Every commit must follow the 5-section architecture review and release notes structure.
+   - **Commit-Msg Enforcement**: Every formal release commit must follow the five-section body structure below. WIP, checkpoint, `chore(baton)`, Merge, fixup, and squash commits are exempt.
    - **Rule**: AI agents are strictly forbidden from bypassing this check. Premature commits or pushes before user verification will be rejected.
 
-   The commit body follows a five-section format. Sections 3-5 are generated from the
-   diff; sections 1-2 carry *why* and *what it means for users* — neither can be derived
-   from a diff, so you must supply them.
+   The commit body always follows this five-section format. The commit subject is not
+   counted as a section. `commit-msg` rejects formal release commits missing any heading:
+
+   ```text
+   ## 1. 变更摘要
+   ## 2. 根因与决策
+   ## 3. 官网/用户端发布日志
+   ## 4. 实现与验证
+   ## 5. 风险、回滚与待办
+   ```
+
+   Section 3 is user-facing only and can be copied directly into a website changelog.
+   Section 4 contains internal files, implementation details, and verification evidence.
+   Section 5 always exists; with no open issues it contains `待办：无待办。`.
 
    Commit bodies must not contain agent identity: no `Agent Tool:`, no `Session ID:`,
    and no agent `Co-Authored-By:` trailer. The Git author remains the configured GitHub
@@ -68,12 +82,13 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
    projections and must never be staged or committed.
 
    ```
-   --root-cause '<json>'        # 1. root-cause analysis; {title, symptom, cause, fixes[]};
+   --root-cause '<json>'        # 2. root cause and decision; {title, symptom, cause, fixes[]};
                                 #    repeatable; use @path for long text
-   --release-note '<text>'      # 2. user-facing note, copy-pasteable to a changelog; repeatable
-   --file-note '<path>=<what>'  # 4. per-file code-level description; without it the section
-                                #    degrades to "更新 `path`"; repeatable
-   --issue '<id>:resolved:<t>'  # 5. completed tasks; omitted entirely when not passed
+   --release-note '<text>'      # 3. user-facing release note, copy-pasteable to a changelog; repeatable
+   --file-note '<path>=<what>'  # 4. per-file code-level detail; repeatable
+   --verification '<text>'      # 4. verification evidence; repeatable
+   --risk '<text>'              # 5. risk note; repeatable
+   --rollback '<text>'          # 5. rollback instruction
    ```
 
    Arguments are validated at parse time — malformed input fails before Git is touched.
