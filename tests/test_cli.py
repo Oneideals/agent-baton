@@ -13,6 +13,13 @@ class CliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-cli-test-")
         self.home = pathlib.Path(self.tmp.name)
+        for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ[key] = os.devnull
+            self.addCleanup(os.environ.pop, key, None)
+        xdg = self.home / "xdg-empty"
+        xdg.mkdir(exist_ok=True)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
         self.repo = self.home / "repo"
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)

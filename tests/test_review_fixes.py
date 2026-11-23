@@ -29,6 +29,13 @@ class CoreFixTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-fix-test-")
         self.home = pathlib.Path(self.tmp.name).resolve()
+        for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ[key] = os.devnull
+            self.addCleanup(os.environ.pop, key, None)
+        xdg = self.home / "xdg-empty"
+        xdg.mkdir(exist_ok=True)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
         self.store = hc.Store(self.home / ".agent-baton")
         self.project = (self.home / "repo").resolve()
         self.project.mkdir()
