@@ -877,6 +877,9 @@ class Store:
         file_notes: Optional[Dict[str, str]] = None,
         no_squash: bool = False,
         squash: bool = False,
+        verifications: Optional[List[str]] = None,
+        risks: Optional[List[str]] = None,
+        rollback: Optional[str] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         event = self._transition(project, tool, session_id, {"kind": "finish", "summary": summary, "git": self.git_facts(project), "issues": issues or []})
@@ -886,6 +889,7 @@ class Store:
                     project, tool=tool, summary=summary, issues=issues, push=True,
                     root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
                     no_squash=no_squash, squash=squash,
+                    verifications=verifications, risks=risks, rollback=rollback,
                 )
                 event["git_sync"] = sync_result
             except Exception as exc:
@@ -1775,13 +1779,19 @@ class Store:
 
     @staticmethod
     def _format_root_causes(items: Optional[List[Dict[str, Any]]]) -> List[str]:
-        """五段式 ①：🔴 现象 ➔ 🔍 根因 ➔ 💡 方案 三元组。
-
-        空输入返回空列表 —— 整段连标题一起不出现，而不是留一个空壳标题。
-        """
+        """五段式第 2 段：🔴 现象 ➔ 🔍 根因 ➔ 💡 方案 三元组。"""
         if not items:
-            return []
-        lines = ["", "## 🎯 本次解决的核心问题与根因复盘 (Resolved Issues & Root Cause Analysis)", ""]
+            return [
+                "",
+                "## 2. 根因与决策",
+                "",
+                "- 未提供根因信息。",
+                "- 🔴 问题现象：未提供。",
+                "- 🔍 根本原因：未提供。",
+                "- 💡 解决方案：未提供。",
+                "- 决策取舍：未提供。",
+            ]
+        lines = ["", "## 2. 根因与决策", ""]
         for n, item in enumerate(items, 1):
             lines.append(f"{n}. **【{item.get('title', '未命名问题')}】**")
             if item.get("symptom"):
@@ -1795,23 +1805,107 @@ class Store:
                 lines.append("   - **💡 解决方案**：")
                 for i, fix in enumerate(fixes, 1):
                     lines.append(f"     {i}. {fix}")
+            if item.get("tradeoff"):
+                lines.append(f"   - **决策取舍**：{item['tradeoff']}")
         lines.extend(["", "---"])
         return lines
 
     @staticmethod
     def _format_release_notes(notes: Optional[List[str]]) -> List[str]:
-        """五段式 ②：可直接复制到官网公告的用户向文案。"""
+        """五段式第 3 段：可直接复制到官网公告的用户向文案。"""
         clean = [n.strip() for n in (notes or []) if n and n.strip()]
         if not clean:
-            return []
+            return [
+                "",
+                "## 3. 官网/用户端发布日志",
+                "",
+                "> 以下内容可直接复制到官网更新日志。",
+                "",
+                "- 未提供用户向发布日志。",
+                "",
+                "---",
+            ]
         lines = [
             "",
-            "## 📢 官网/用户端发布日志 (Release Notes)",
-            "> *💡 本段内容可直接一键复制发布至官网更新公告或客户端通知中心：*",
+            "## 3. 官网/用户端发布日志",
+            "",
+            "> 以下内容可直接复制到官网更新日志。",
             "",
         ]
         lines.extend(f"- {n}" for n in clean)
         lines.extend(["", "---"])
+        return lines
+
+    @staticmethod
+    def _format_change_summary(summary: Optional[str], change_info: Dict[str, Any]) -> List[str]:
+        clean_summary = (summary or "").strip() or "更新项目状态"
+        scope_str = ", ".join(change_info.get("top_scopes", [])[:3]) or "core"
+        return [
+            "",
+            "## 1. 变更摘要",
+            "",
+            f"本次改动：{clean_summary}。",
+            f"- 影响范围：{scope_str}",
+            "- 提交类型：正式发版提交",
+            "- 发版方式：默认保留本地提交历史；显式 `--squash` 可压缩为单个发版提交",
+            "",
+            "---",
+        ]
+
+    @staticmethod
+    def _format_implementation_and_verification(
+        change_info: Dict[str, Any],
+        file_notes: Optional[Dict[str, str]],
+        verifications: Optional[List[str]],
+    ) -> List[str]:
+        file_count = len(change_info.get("non_meta_files", [])) or len(change_info.get("all_files", []))
+        lines = [
+            "",
+            "## 4. 实现与验证",
+            "",
+            f"变更规模：共 {file_count} 个文件。",
+        ]
+        if change_info.get("scope_counts"):
+            scope_breakdown = ", ".join(
+                f"{key} ({value} 个文件)"
+                for key, value in sorted(change_info["scope_counts"].items(), key=lambda item: item[1], reverse=True)
+            )
+            lines.append(f"- 涉及领域：{scope_breakdown}")
+        if change_info.get("stat_summary"):
+            lines.append(f"- 变动统计：{change_info['stat_summary']}")
+        lines.append("- 核心改动明细：")
+        details = Store._format_chinese_change_details(change_info.get("all_files", []), file_notes)
+        for item in details:
+            lines.append(f"  {item.strip()}")
+        clean_verifications = [v.strip() for v in (verifications or []) if v and v.strip()]
+        lines.append("- 验证证据：")
+        if clean_verifications:
+            lines.extend(f"  - {verification}" for verification in clean_verifications)
+        else:
+            lines.append("  - 未提供验证证据。")
+        lines.extend(["", "---"])
+        return lines
+
+    @staticmethod
+    def _format_risk_rollback_todos(
+        open_issues: List[Dict[str, Any]],
+        risks: Optional[List[str]],
+        rollback: Optional[str],
+    ) -> List[str]:
+        lines = ["", "## 5. 风险、回滚与待办", ""]
+        clean_risks = [risk.strip() for risk in (risks or []) if risk and risk.strip()]
+        lines.append("- 风险：")
+        if clean_risks:
+            lines.extend(f"  - {risk}" for risk in clean_risks)
+        else:
+            lines.append("  - 未提供风险说明。")
+        lines.append(f"- 回滚：{(rollback or '').strip() or 'git revert <release-sha>。'}")
+        lines.append("- 待办：")
+        if open_issues:
+            for issue in open_issues:
+                lines.append(f"  - [TODO] `{issue.get('id')}`: {issue.get('text')}")
+        else:
+            lines.append("  待办：无待办。")
         return lines
 
     @staticmethod
@@ -1911,6 +2005,9 @@ class Store:
         file_notes: Optional[Dict[str, str]] = None,
         no_squash: bool = False,
         squash: bool = False,
+        verifications: Optional[List[str]] = None,
+        risks: Optional[List[str]] = None,
+        rollback: Optional[str] = None,
     ) -> Dict[str, Any]:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
@@ -2002,6 +2099,7 @@ class Store:
                 issues=issues, push=push, timeout=timeout, status=status, branch=branch,
                 root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
                 pre_staged=pre_staged,
+                verifications=verifications, risks=risks, rollback=rollback,
             )
         finally:
             if temp_index is not None and temp_index.exists():
@@ -2025,6 +2123,9 @@ class Store:
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
         pre_staged: Optional[List[str]] = None,
+        verifications: Optional[List[str]] = None,
+        risks: Optional[List[str]] = None,
+        rollback: Optional[str] = None,
     ) -> Dict[str, Any]:
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
@@ -2081,46 +2182,48 @@ class Store:
                     else:
                         subject = f"feat({primary_scope}): {clean_summary}"
 
-            body_lines = [
-                subject,
-                "",
-                f"Timestamp: {now_utc()}",
-            ]
+            body_lines = [subject]
+            if is_auto_sync:
+                body_lines.extend([
+                    "",
+                    f"Timestamp: {now_utc()}",
+                    "",
+                    "## 1. 变更摘要",
+                    "",
+                    "- 本地 BATON 进度投影刷新，不进入 Git 提交。",
+                    "",
+                    "## 2. 根因与决策",
+                    "",
+                    "- 不适用：自动同步生成的是本地投影。",
+                    "",
+                    "## 3. 官网/用户端发布日志",
+                    "",
+                    "- 不适用：自动同步没有用户可见变更。",
+                    "",
+                    "## 4. 实现与验证",
+                    "",
+                    "- 不适用：自动同步没有提交源码。",
+                    "",
+                    "## 5. 风险、回滚与待办",
+                    "",
+                    "- 风险：无。",
+                    "- 回滚：无需回滚本地投影。",
+                    "- 待办：无待办。",
+                ])
+            else:
+                body_lines.extend(self._format_change_summary(clean_summary if not re.match(r"^[a-zA-Z]+(\([^\)]+\))?:", clean_summary) else clean_summary, change_info))
+                body_lines.extend(self._format_root_causes(root_causes))
+                body_lines.extend(self._format_release_notes(release_notes))
+                body_lines.extend(self._format_implementation_and_verification(change_info, file_notes, verifications))
+                todo_issues = list(open_issues)
+                for resolved in resolved_in_args:
+                    todo_issues.append({
+                        "id": resolved.get("id"),
+                        "text": f"已完成：{resolved.get('text')} {tag}",
+                    })
+                body_lines.extend(self._format_risk_rollback_todos(todo_issues, risks, rollback))
 
-            # 五段式的 ① ② 段。这两段承载的是「为什么」与「对用户意味着什么」，
-            # 从 git diff 里推导不出来 —— 只有干活的 agent 知道，所以它们是入参而非推断。
-            # 不传就整段不出现：老调用方的输出结构一个字节都不变。
-            body_lines.extend(self._format_root_causes(root_causes))
-            body_lines.extend(self._format_release_notes(release_notes))
-
-            body_lines.extend([
-                "",
-                f"## 📦 变更模块与统计（共 {file_count} 个文件）",
-            ])
-            if change_info["scope_counts"]:
-                scope_breakdown = ", ".join(f"{k} ({v} 个文件)" for k, v in sorted(change_info["scope_counts"].items(), key=lambda x: x[1], reverse=True))
-                body_lines.append(f"- 涉及领域: {scope_breakdown}")
-            if change_info["stat_summary"]:
-                body_lines.append(f"- 变动统计: {self._translate_stat_summary(change_info['stat_summary'])}")
-
-            body_lines.append("")
-            body_lines.append("### 📝 核心改动明细（代码级）：")
-            body_lines.extend(self._format_chinese_change_details(change_info["all_files"], file_notes))
-
-            if resolved_in_args:
-                body_lines.extend(["", "## 🎯 已完成任务 ([DONE])"])
-                for r in resolved_in_args:
-                    body_lines.append(f"- [DONE] `{r.get('id')}`: {r.get('text')}")
-
-            if open_issues:
-                body_lines.extend(["", "## 📋 待办事项与接力任务 ([TODO])"])
-                for o in open_issues:
-                    body_lines.append(f"- [TODO] `{o.get('id')}`: {o.get('text')}")
-            elif is_auto_sync:
-                body_lines.extend(["", "## 📋 待办事项与接力任务 ([TODO])"])
-                body_lines.append("- [TODO] 工作区未提交代码自动同步快照。")
-
-            commit_msg = "\n".join(body_lines) + "\n"
+            commit_msg = "\n".join(body_lines).strip("\n") + "\n"
 
             commit_res = subprocess.run(
                 ["git", "-C", str(project), "commit", "-m", commit_msg],
