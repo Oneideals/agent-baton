@@ -36,6 +36,14 @@ class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([str(CLI), *args], env=self.env, capture_output=True, text=True)
 
+    def test_sync_git_help_shows_new_five_section_inputs(self):
+        r = self.run_cli("sync-git", "--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for flag in ("--verification", "--risk", "--rollback"):
+            self.assertIn(flag, r.stdout)
+        self.assertIn("官网/用户端发布日志", r.stdout)
+        self.assertIn("风险、回滚与待办", r.stdout)
+
     def test_cli_init_and_status(self):
         r = self.run_cli("init", str(self.repo))
         self.assertEqual(r.returncode, 0, r.stderr)
