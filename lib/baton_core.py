@@ -982,8 +982,6 @@ class Store:
         body_lines = [
             commit_subject,
             "",
-            f"Agent Tool: {tool}",
-            f"Session ID: {session_id or 'none'}",
             f"Timestamp: {now_utc()}",
             "",
             "### 📌 Local Checkpoint Snapshot (Safe Rollback Point)",
@@ -2086,7 +2084,6 @@ class Store:
             body_lines = [
                 subject,
                 "",
-                f"Agent Tool: {tool}",
                 f"Timestamp: {now_utc()}",
             ]
 
