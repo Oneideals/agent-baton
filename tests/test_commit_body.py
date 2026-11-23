@@ -78,24 +78,73 @@ class CommitBodyTests(unittest.TestCase):
         "fixes": ["三个 npm 前缀统一改用官方 npm 标", "nvm default 改用官方 Node 标"],
     }
 
-    # ---- 后果 1:不传就整段不出现 ----
+    def test_new_five_sections_render_in_exact_order(self):
+        body = self.sync(
+            root_causes=[self.ROOT_CAUSE],
+            release_notes=["用户现在能更快看懂提交目的。"],
+            file_notes={"panel.py": "新增示例面板入口"},
+            verifications=["pytest -q"],
+            risks=["旧脚本需要更新提交模板"],
+            rollback="git revert <release-sha>",
+        )
+        headings = [
+            "## 1. 变更摘要",
+            "## 2. 根因与决策",
+            "## 3. 官网/用户端发布日志",
+            "## 4. 实现与验证",
+            "## 5. 风险、回滚与待办",
+        ]
+        positions = [body.index(heading) for heading in headings]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("🔴 问题现象", body)
+        self.assertIn("🔍 根本原因", body)
+        self.assertIn("💡 解决方案", body)
 
-    def test_sections_absent_when_not_supplied(self):
-        """排除:不管有没有内容都先把标题打出来 —— 那会留下一堆空壳段。"""
+    def test_new_five_sections_keep_explicit_placeholders(self):
         body = self.sync()
-        self.assertNotIn("根因复盘", body)
-        self.assertNotIn("Release Notes", body)
-        self.assertNotIn("📢", body)
-        # 原有两段必须照旧
-        self.assertIn("## 📦 变更模块与统计", body)
-        self.assertIn("### 📝 核心改动明细", body)
+        for heading in [
+            "## 1. 变更摘要",
+            "## 2. 根因与决策",
+            "## 3. 官网/用户端发布日志",
+            "## 4. 实现与验证",
+            "## 5. 风险、回滚与待办",
+        ]:
+            self.assertIn(heading, body)
+        self.assertIn("未提供根因信息", body)
+        self.assertIn("未提供用户向发布日志", body)
+
+    def test_release_notes_stay_pure_and_implementation_stays_separate(self):
+        body = self.sync(
+            root_causes=[self.ROOT_CAUSE],
+            release_notes=["用户现在能更快看懂提交目的。"],
+            file_notes={"panel.py": "新增示例面板入口"},
+            verifications=["pytest -q"],
+        )
+        section_3 = body.split("## 3. 官网/用户端发布日志", 1)[1].split("## 4. 实现与验证", 1)[0]
+        section_4 = body.split("## 4. 实现与验证", 1)[1].split("## 5. 风险、回滚与待办", 1)[0]
+        self.assertIn("用户现在能更快看懂提交目的。", section_3)
+        for internal_term in ("hooks/commit-msg", "tests/", "lib/baton_core.py", "pytest"):
+            self.assertNotIn(internal_term, section_3)
+        self.assertIn("panel.py", section_4)
+        self.assertIn("新增示例面板入口", section_4)
+        self.assertIn("pytest -q", section_4)
+
+    def test_section_five_has_fallback_and_explicit_risk_rollback(self):
+        body = self.sync(
+            risks=["旧脚本需要更新提交模板"],
+            rollback="git revert <release-sha>",
+        )
+        section_5 = body.split("## 5. 风险、回滚与待办", 1)[1]
+        self.assertIn("待办：无待办。", section_5)
+        self.assertIn("旧脚本需要更新提交模板", section_5)
+        self.assertIn("git revert <release-sha>", section_5)
 
     # ---- 后果 2:传了就按文档结构渲染 ----
 
     def test_root_cause_renders_the_full_triplet(self):
         """排除:只渲染标题、把三元组塌成一行、或漏掉多条方案里的某几条。"""
         body = self.sync(root_causes=[self.ROOT_CAUSE])
-        self.assertIn("## 🎯 本次解决的核心问题与根因复盘 (Resolved Issues & Root Cause Analysis)", body)
+        self.assertIn("## 2. 根因与决策", body)
         self.assertIn("1. **【npm 步骤挂着别家厂商的图标】**", body)
         self.assertIn("- **🔴 问题现象**：面板上四个 npm 全局包步骤", body)
         self.assertIn("- **🔍 根本原因**：TOOL_DEFS 里复用了", body)
@@ -119,26 +168,26 @@ class CommitBodyTests(unittest.TestCase):
     def test_release_notes_render_with_the_copy_paste_hint(self):
         body = self.sync(release_notes=["🎨 **面板图标换新**：全部工具改用官网原生矢量标。",
                                         "🐛 修复 Grok 图标显示为禁止符。"])
-        self.assertIn("## 📢 官网/用户端发布日志 (Release Notes)", body)
-        self.assertIn("> *💡 本段内容可直接一键复制发布至官网更新公告或客户端通知中心：*", body)
+        self.assertIn("## 3. 官网/用户端发布日志", body)
+        self.assertIn("> 以下内容可直接复制到官网更新日志。", body)
         self.assertIn("- 🎨 **面板图标换新**：全部工具改用官网原生矢量标。", body)
         self.assertIn("- 🐛 修复 Grok 图标显示为禁止符。", body)
 
     def test_section_order_matches_the_spec(self):
         """排除:两段渲染出来了但插在 📦 统计之后 —— 顺序错了就不是文档定的五段式。"""
         body = self.sync(root_causes=[self.ROOT_CAUSE], release_notes=["用户向文案"])
-        i_rc = body.index("根因复盘")
-        i_rn = body.index("Release Notes")
-        i_stat = body.index("变更模块与统计")
-        i_detail = body.index("核心改动明细")
-        self.assertLess(i_rc, i_rn, "① 必须在 ② 之前")
-        self.assertLess(i_rn, i_stat, "② 必须在 ③ 之前")
-        self.assertLess(i_stat, i_detail, "③ 必须在 ④ 之前")
+        i_rc = body.index("## 2. 根因与决策")
+        i_rn = body.index("## 3. 官网/用户端发布日志")
+        i_impl = body.index("## 4. 实现与验证")
+        i_risk = body.index("## 5. 风险、回滚与待办")
+        self.assertLess(i_rc, i_rn)
+        self.assertLess(i_rn, i_impl)
+        self.assertLess(i_impl, i_risk)
 
     def test_blank_release_notes_do_not_emit_an_empty_section(self):
         """排除:拿 notes is not None 当判据 —— 空串列表会渲染出一个空段。"""
         body = self.sync(release_notes=["", "   "])
-        self.assertNotIn("Release Notes", body)
+        self.assertIn("未提供用户向发布日志。", body)
 
     def test_checkpoint_body_has_no_agent_or_session_metadata(self):
         (self.project / "code.py").write_text("print('checkpoint')\n")
