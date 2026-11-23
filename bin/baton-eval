@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Scenario evaluator for baton workflows."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "lib"))
+BATON = ROOT / "bin" / "baton"
+COMMIT_MSG = ROOT / "hooks" / "commit-msg"
+
+
+def git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+
+
+def cli(repo: pathlib.Path, env, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(BATON), *args], cwd=repo, env=env, capture_output=True, text=True)
+
+
+def make_repo(base: pathlib.Path) -> pathlib.Path:
+    repo = base / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "eval@example.com")
+    git(repo, "config", "user.name", "Eval")
+    return repo
+
+
+def scenario_conflict(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-conflict-") as tmp:
+        base = pathlib.Path(tmp)
+        repo = make_repo(base)
+        if cli(repo, env, "init", str(repo)).returncode:
+            return False
+        if cli(repo, env, "start", "--project", str(repo), "--tool", "claude",
+               "--summary", "edit", "--file", "a.txt", "--session", "s1").returncode:
+            return False
+        second = cli(repo, env, "start", "--project", str(repo), "--tool", "codex",
+                     "--summary", "edit", "--file", "a.txt", "--session", "s2")
+        return second.returncode == 2 and "overlaps" in second.stderr
+
+
+def scenario_recall(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-recall-") as tmp:
+        base = pathlib.Path(tmp)
+        repo = make_repo(base)
+        cli(repo, env, "remember", "--tool", "codex", "--key", "eval-policy",
+            "--category", "preference", "--text", "Answer in Chinese")
+        r = cli(repo, env, "recall", "Chinese", "--json")
+        return r.returncode == 0 and "eval-policy" in r.stdout
+
+
+def scenario_wip_history(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-wip-") as tmp:
+        base = pathlib.Path(tmp)
+        repo = make_repo(base)
+        (repo / "a.txt").write_text("one\n")
+        git(repo, "add", "a.txt")
+        cli(repo, env, "init", str(repo))
+        checkpoint_env = dict(env, AGENT_BATON_HOME=str(base / ".agent-baton"))
+        cli(repo, checkpoint_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip one")
+        (repo / "a.txt").write_text("two\n")
+        cli(repo, checkpoint_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip two")
+        log = git(repo, "log", "--oneline")
+        return log.returncode == 0 and len(log.stdout.strip().splitlines()) >= 2
+
+
+def scenario_five_section(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-gate-") as tmp:
+        repo = pathlib.Path(tmp) / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        message = pathlib.Path(tmp) / "bad-msg"
+        message.write_text("bad commit\n")
+        bad = subprocess.run(
+            [str(COMMIT_MSG), str(message)],
+            capture_output=True, text=True, env={key: value for key, value in env.items() if key != "BATON_TEST"},
+        )
+        return bad.returncode != 0 and "5段式" in bad.stdout + bad.stderr
+
+
+def scenario_handoff(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-handoff-") as tmp:
+        base = pathlib.Path(tmp)
+        repo = make_repo(base)
+        cli(repo, env, "init", str(repo))
+        cli(repo, env, "start", "--project", str(repo), "--tool", "claude",
+            "--summary", "task", "--file", "a.txt", "--session", "s1")
+        handoff = cli(repo, env, "handoff", "--project", str(repo), "--tool", "claude",
+                      "--to", "codex", "--summary", "continue", "--file", "a.txt", "--session", "s1")
+        if handoff.returncode:
+            return False
+        r = cli(repo, env, "pickup", "--project", str(repo), "--tool", "codex", "--accept", "--session", "s2")
+        return r.returncode == 0 and "continue" in r.stdout
+
+
+def scenario_installer(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-install-") as tmp:
+        home = pathlib.Path(tmp)
+        repo = make_repo(home)
+        local_env = dict(env, HOME=str(home))
+        r = cli(repo, local_env, "install", "--project")
+        fix = cli(repo, local_env, "doctor", "--fix")
+        return r.returncode == 0 and fix.returncode == 0
+
+
+SCENARIOS = {
+    "conflict": scenario_conflict,
+    "recall": scenario_recall,
+    "wip-history": scenario_wip_history,
+    "five-section-gate": scenario_five_section,
+    "handoff": scenario_handoff,
+    "installer-repair": scenario_installer,
+}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="baton-eval")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--only", help="run one scenario by name")
+    args = parser.parse_args()
+    names = [args.only] if args.only else list(SCENARIOS)
+    results = []
+    for name in names:
+        runner = SCENARIOS.get(name)
+        try:
+            passed = bool(runner and runner(ROOT, dict(os.environ, BATON_TEST="1")))
+            error = None if passed else ("unknown scenario" if runner is None else "scenario failed")
+        except Exception as exc:
+            passed = False
+            error = str(exc)
+        results.append({"name": name, "passed": passed, "error": error})
+    report = {"passed": all(result["passed"] for result in results), "scenarios": results}
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        for result in results:
+            print(f"{'PASS' if result['passed'] else 'FAIL'} {result['name']}")
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

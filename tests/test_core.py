@@ -301,6 +301,33 @@ class CoreTests(unittest.TestCase):
         rendered = "".join(self.store.render_memory_index("2026-07-25T01:00:00+08:00").values())
         self.assertNotIn("Public lesson", rendered)
 
+    def test_memory_fields_and_why_show_supersession_chain(self):
+        self.store.remember(
+            "codex", "release-flow", "decision", "Use five-section commits",
+            scope="project", source_session="session-old", confidence="high",
+            expires_at="2027-01-01T00:00:00Z", status="superseded",
+        )
+        self.store.remember(
+            "codex", "release-flow", "decision", "Use six-section commits",
+            scope="project", source_session="session-new", confidence="medium",
+        )
+        active = self.store.recall("six-section")[0]
+        self.assertEqual(active["scope"], "project")
+        self.assertEqual(active["source_session"], "session-new")
+        self.assertEqual(active["confidence"], "medium")
+        self.assertNotIn("expires_at", active)
+
+        chain = self.store.why("release-flow")
+        self.assertEqual([entry["memory_status"] for entry in chain["chain"]], ["superseded", "active"])
+        self.assertEqual(chain["chain"][0]["summary"], "Use five-section commits")
+        self.assertEqual(chain["chain"][0]["expires_at"], "2027-01-01T00:00:00Z")
+        self.assertEqual(chain["chain"][1]["summary"], "Use six-section commits")
+        self.assertEqual(chain["chain"][1]["confidence"], "medium")
+
+    def test_recall_expires_memory_at_boundary(self):
+        self.store.remember("codex", "temporary", "lesson", "Temporary note", expires_at="2026-01-01T00:00:00Z")
+        self.assertEqual(self.store.recall(), [])
+
     def test_memory_survives_workbench_archive(self):
         self.store.remember("codex", "durable", "project", "Keep this fact")
         self.store.append_event({"kind": "workbench", "tool": "codex", "summary": "one"})
@@ -640,6 +667,39 @@ class CoreTests(unittest.TestCase):
 
         # Subsequent pickup has no pending
         self.assertEqual(len(self.store.pickup(self.project, tool="codex")), 0)
+
+    def test_lease_intent_and_workbench_drift_detection(self):
+        self.store.start(
+            self.project, "claude", "edit", ["a.txt"], session_id="s1", intent="write",
+        )
+        self.store.append_event({
+            "kind": "workbench", "tool": "codex", "summary": "touched a.txt",
+            "files": [str(self.project / "a.txt")], "project": str(self.project),
+        })
+        events = self.store.read_jsonl(self.project / ".agent-baton" / "events.jsonl")
+        drift = [event for event in events if event.get("kind") == "lease_drift"]
+        self.assertEqual(len(drift), 1)
+        self.assertEqual(drift[0]["session_id"], "s1")
+        self.assertEqual(drift[0]["files"], ["a.txt"])
+        self.assertEqual(drift[0]["intent"], "write")
+
+    def test_handoff_pickup_transfers_lease_ownership(self):
+        self.store.start(
+            self.project, "claude", "handoff task", ["b.txt"], session_id="s1", intent="write",
+        )
+        envelope = self.store.handoff(
+            self.project, tool="claude", summary="transfer task", to_tool="codex",
+            files=["b.txt"], session_id="s1",
+        )
+        accepted = self.store.pickup(
+            self.project, tool="codex", accept=True, session_id="s2",
+        )
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["handoff_id"], envelope["handoff_id"])
+        active = self.store.active_leases(self.project)
+        self.assertEqual([lease["session_id"] for lease in active], ["s2"])
+        self.assertEqual(active[0]["tool"], "codex")
+        self.assertEqual(active[0]["intent"], "write")
 
     def test_recall_top_k_and_ranking(self):
         self.store.remember("tool", "jwt-auth-config", "decision", "use RS256 for all jwt tokens")

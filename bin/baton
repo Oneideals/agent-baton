@@ -214,6 +214,12 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--git", action="store_true", help="install pre-push and commit-msg into target git repo")
     x.add_argument("--hooks-dir", help="显式指定钩子安装目录(用于接管全局 core.hooksPath 指向的共享目录;原文件自动备份为 *.pre-baton.bak)")
 
+    x = sub.add_parser("install", help="install baton CLI and Codex hooks for user or project")
+    scope = x.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--user", action="store_true")
+    scope.add_argument("--project", action="store_true")
+    x.add_argument("--force", action="store_true", help="replace existing files after creating .bak backups")
+
     x = sub.add_parser("status")
     x.add_argument("path", nargs="?", default=".")
     x.add_argument("--json", action="store_true")
@@ -224,6 +230,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--session")
+    x.add_argument("--intent", choices=["read", "write", "delete", "generate"], default="write")
 
     x = sub.add_parser("finish")
     x.add_argument("--project", default=".")
@@ -320,6 +327,11 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--private", action="store_true")
+    x = sub.add_parser("lease-drift", help="record a touched file and detect lease drift in a registered project")
+    x.add_argument("--project", default=".")
+    x.add_argument("--tool", required=True)
+    x.add_argument("--file", required=True, action="append")
+    x.add_argument("--summary", default="Touched file")
 
     x = sub.add_parser("remember", help="record or supersede a scoped long-term memory")
     x.add_argument("--tool", required=True)
@@ -331,6 +343,10 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--status", choices=sorted(MEMORY_STATES), default="active")
     x.add_argument("--verified", action="store_true")
     x.add_argument("--private", action="store_true")
+    x.add_argument("--scope", help="memory scope label, e.g. global or project")
+    x.add_argument("--source-session", help="session that recorded this memory")
+    x.add_argument("--confidence", choices=["low", "medium", "high"])
+    x.add_argument("--expires-at", help="ISO-8601 timestamp with timezone")
 
     x = sub.add_parser("recall", help="retrieve active long-term memories by scope and query")
     x.add_argument("query", nargs="?", default="")
@@ -338,6 +354,11 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--category", choices=sorted(MEMORY_CATEGORIES))
     x.add_argument("--limit", type=int, default=20)
     x.add_argument("--top-k", type=int, default=None, help="limit recall to top-k most relevant memories")
+    x.add_argument("--include-private", action="store_true", help="include private memories (owner channel; hidden by default)")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("why", help="show a memory's source and evolution chain")
+    x.add_argument("key")
     x.add_argument("--include-private", action="store_true", help="include private memories (owner channel; hidden by default)")
     x.add_argument("--json", action="store_true")
 
@@ -355,8 +376,25 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--limit", type=int, default=20)
     x.add_argument("--json", action="store_true")
 
+    x = sub.add_parser("timeline", help="show a unified ordered event timeline")
+    x.add_argument("--project")
+    x.add_argument("--limit", type=int, default=50)
+    x.add_argument("--include-private", action="store_true")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("export", help="export JSONL events with secrets redacted by default")
+    x.add_argument("--include-private", action="store_true")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("index", help="manage the disposable SQLite index")
+    x.add_argument("action", choices=["rebuild"])
+    x.add_argument("--project", default=".")
+
     sub.add_parser("overview")
-    sub.add_parser("doctor")
+    x = sub.add_parser("doctor")
+    x.add_argument("--fix", action="store_true", help="repair missing installation state")
+    x.add_argument("--security", action="store_true", help="report permissions and symlink risks")
+    x.add_argument("--json", action="store_true")
     x = sub.add_parser("archive")
     x.add_argument("--retain", type=int, default=500)
     x.add_argument("--project-keep-days", type=int, default=7, help="archive heartbeats older than N days in every registered project (0 = off)")
@@ -369,6 +407,12 @@ def main(argv: List[str] = None) -> int:
         if args.command == "init":
             root = st.register_project(pathlib.Path(args.path))
             print(f"registered: {root}")
+        elif args.command == "install":
+            if args.user:
+                result = st.install_user(HERE.parent, force=args.force)
+            else:
+                result = st.install_project(pathlib.Path("."), HERE.parent, force=args.force)
+            print(json.dumps(result, ensure_ascii=False))
         elif args.command == "unregister":
             ok = st.unregister_project(pathlib.Path(args.path))
             if ok:
@@ -494,7 +538,7 @@ def main(argv: List[str] = None) -> int:
             status = st.project_status(pathlib.Path(args.path))
             print(json.dumps(status, ensure_ascii=False, indent=2) if args.json else "", end="") if args.json else print_status(status)
         elif args.command == "start":
-            event = st.start(pathlib.Path(args.project), args.tool, args.summary, args.file, args.session)
+            event = st.start(pathlib.Path(args.project), args.tool, args.summary, args.file, args.session, intent=args.intent)
             print(event["session_id"])
         elif args.command == "finish":
             event = st.finish(pathlib.Path(args.project), args.tool, args.summary, args.session, args.issue, push=args.push,
@@ -639,13 +683,40 @@ def main(argv: List[str] = None) -> int:
                     # 发版用 sync-git:checkpoint 阶段租约通常已释放,再跑 finish 必报 no active lease。
                     print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git . --summary '<type>(<scope>): <总结> [DONE]'` (将自动压缩合并上述 {count} 个快照)")
         elif args.command == "workbench":
-            print(st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})["id"])
+            event = st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})
+            print(event["id"])
+            if event.get("lease_drift"):
+                print("lease drift detected")
+        elif args.command == "lease-drift":
+            root = None
+            try:
+                root = st.project_root(pathlib.Path(args.project))
+                event = st.append_event({
+                    "kind": "workbench", "tool": args.tool, "summary": f"{args.summary}: {', '.join(args.file)}",
+                    "files": args.file, "project": str(root),
+                })
+                if event.get("lease_drift"):
+                    print("lease drift detected")
+            except Exception:
+                pass
+            if root is None:
+                return 0
+            drifted = [
+                event for event in st.read_jsonl(root / ".agent-baton" / "events.jsonl")
+                if event.get("kind") == "lease_drift"
+                and event.get("tool") == args.tool
+                and any(st.paths_overlap([touched], event.get("files", [])) for touched in args.file)
+            ]
+            if drifted:
+                print("lease drift detected")
         elif args.command == "remember":
             project = pathlib.Path(args.project) if args.project else None
             event = st.remember(
                 args.tool, args.key, args.category, args.text,
                 project=project, files=args.file, status=args.status,
                 verified=args.verified, private=args.private,
+                scope=args.scope, source_session=args.source_session,
+                confidence=args.confidence, expires_at=args.expires_at,
             )
             print(event["id"])
         elif args.command == "recall":
@@ -655,6 +726,24 @@ def main(argv: List[str] = None) -> int:
                 print(json.dumps(memories, ensure_ascii=False, indent=2))
             else:
                 print_memories(memories)
+        elif args.command == "why":
+            result = st.why(args.key, include_private=args.include_private)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                if not result["chain"]:
+                    print(f"no memory found for {args.key}")
+                else:
+                    print(f"# {args.key} ({result['count']} events)")
+                    for event in result["chain"]:
+                        status = event.get("memory_status", "?")
+                        confidence = event.get("confidence", "-")
+                        source = event.get("source_session", "-")
+                        expires = event.get("expires_at", "-")
+                        print(
+                            f"- {event.get('ts', '?')} [{status}] {event.get('summary', '')} "
+                            f"(confidence: {confidence}, session: {source}, expires: {expires})"
+                        )
         elif args.command == "review":
             result = st.review_memory(pathlib.Path(args.vault), date=args.date, timezone=args.timezone)
             if args.json:
@@ -685,10 +774,43 @@ def main(argv: List[str] = None) -> int:
                     if files:
                         line += f" | files: {files}"
                     print(line)
+        elif args.command == "timeline":
+            project = pathlib.Path(args.project) if args.project else None
+            events = st.timeline(project=project, limit=args.limit, include_private=args.include_private)
+            if args.json:
+                print(json.dumps(events, ensure_ascii=False, indent=2))
+            else:
+                for event in events:
+                    print(f"{event.get('ts', '?')} #{event.get('seq', '-')} [{event.get('kind', '?')}] {event.get('summary', '')}")
+        elif args.command == "export":
+            events = st.export_events(include_private=args.include_private)
+            if args.json:
+                print(json.dumps(events, ensure_ascii=False, indent=2))
+            else:
+                for event in events:
+                    print(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+        elif args.command == "index":
+            root = st.project_root(pathlib.Path(args.project))
+            events = st.read_jsonl(root / ".agent-baton" / "events.jsonl")
+            print(st.rebuild_index(events, root / ".agent-baton" / "index.sqlite3"))
         elif args.command == "overview":
             print(st.write_overview())
         elif args.command == "doctor":
+            if args.security:
+                report = st.security_report()
+                if args.json:
+                    print(json.dumps(report, ensure_ascii=False))
+                else:
+                    print("\n".join(f"ERROR {issue}" for issue in report["issues"]) or "OK")
+                return 0
             problems = st.doctor()
+            fixed = []
+            if args.fix:
+                fixed = st.doctor_fix(pathlib.Path("."))
+                problems = st.doctor()
+            if args.json:
+                print(json.dumps({"problems": problems, "fixed": fixed}, ensure_ascii=False))
+                return 0
             if problems:
                 print("\n".join(f"ERROR {x}" for x in problems))
                 return 1

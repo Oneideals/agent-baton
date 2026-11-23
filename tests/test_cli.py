@@ -203,6 +203,29 @@ class CliTests(unittest.TestCase):
         data = json.loads(r.stdout)
         self.assertEqual(len(data), 1)
 
+    def test_cli_remember_fields_and_why(self):
+        first = self.run_cli(
+            "remember", "--tool", "codex", "--key", "architecture", "--category", "decision",
+            "--text", "Store is source of truth", "--scope", "project",
+            "--source-session", "session-1", "--confidence", "high",
+        )
+        second = self.run_cli(
+            "remember", "--tool", "codex", "--key", "architecture", "--category", "decision",
+            "--text", "SQLite is an adapter", "--source-session", "session-2",
+            "--status", "superseded",
+        )
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+
+        r = self.run_cli("why", "architecture", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual([entry["summary"] for entry in data["chain"]], [
+            "Store is source of truth", "SQLite is an adapter",
+        ])
+        self.assertEqual(data["chain"][0]["scope"], "project")
+        self.assertEqual(data["chain"][1]["source_session"], "session-2")
+
 
 if __name__ == "__main__":
     unittest.main()

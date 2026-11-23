@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import uuid
@@ -20,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
-EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup"}
+EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup", "lease_drift"}
 ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
@@ -214,6 +215,10 @@ class Store:
         return event
 
     def _append_unlocked(self, path: pathlib.Path, event: Dict[str, Any]) -> Dict[str, Any]:
+        if "seq" not in event:
+            prior = self.read_jsonl(path)
+            event["seq"] = max([int(x.get("seq", 0) or 0) for x in prior] + [0]) + 1
+        event.setdefault("actor", event.get("tool") or "system")
         problems = validate_event(event)
         if problems:
             raise ValueError("invalid event: " + "; ".join(problems))
@@ -258,6 +263,19 @@ class Store:
                             return prev
                     except Exception:
                         pass
+        if data.get("kind") == "workbench" and data.get("project"):
+            project = self.project_root(pathlib.Path(str(data["project"])))
+            path = project / ".agent-baton" / "events.jsonl"
+            with locked(self._lock_for(path)):
+                result = self._append_unlocked(path, self._event(dict(data, project=str(project))))
+                drift = self._detect_lease_drift_unlocked(path, project, result)
+                if drift:
+                    result = dict(result, lease_drift=drift)
+            try:
+                self.write_project_view(project)
+            except Exception as exc:
+                result = dict(result, projection_error=str(exc))
+            return result
         return self._append(self.workbench_path, self._event(data))
 
     def append_project_event(self, project: pathlib.Path, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -677,6 +695,30 @@ class Store:
             lease["pid_alive"] = self._pid_alive(lease.get("pid"))
         return leases
 
+    def _detect_lease_drift_unlocked(
+        self, path: pathlib.Path, project: pathlib.Path, touched: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        touched_files = self.normalize_files(project, [str(x) for x in touched.get("files", [])])
+        if not touched_files:
+            return None
+        for lease in self._active_from_events(self.read_jsonl(path)):
+            if str(lease.get("tool", "")).casefold() == str(touched.get("tool", "")).casefold():
+                continue
+            overlap = [f for f in touched_files if self.paths_overlap([f], lease.get("files", []))]
+            if not overlap:
+                continue
+            return self._append_unlocked(path, self._event({
+                "kind": "lease_drift",
+                "tool": touched.get("tool", "agent"),
+                "session_id": lease.get("session_id", ""),
+                "owner_tool": lease.get("tool", ""),
+                "intent": lease.get("intent", "write"),
+                "summary": f"Touched files outside active lease: {', '.join(overlap)}",
+                "files": overlap,
+                "project": str(project),
+            }))
+        return None
+
     def _transition(self, project: pathlib.Path, tool: str, session_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         project = self.project_root(project)
         path = project / ".agent-baton" / "events.jsonl"
@@ -701,9 +743,19 @@ class Store:
     def abort(self, project: pathlib.Path, tool: str, session_id: str, summary: str) -> Dict[str, Any]:
         return self._transition(project, tool, session_id, {"kind": "abort", "summary": summary})
 
-    def start(self, project: pathlib.Path, tool: str, summary: str, files: List[str], session_id: Optional[str] = None) -> Dict[str, Any]:
+    def start(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        summary: str,
+        files: List[str],
+        session_id: Optional[str] = None,
+        intent: str = "write",
+    ) -> Dict[str, Any]:
         project = self.register_project(project)
         files = self.normalize_files(project, files)
+        if intent not in {"read", "write", "delete", "generate"}:
+            raise ValueError("intent must be read, write, delete, or generate")
         session_id = session_id or str(uuid.uuid4())
         path = project / ".agent-baton" / "events.jsonl"
         with locked(self._lock_for(path)):
@@ -712,7 +764,7 @@ class Store:
                 raise ActiveLeaseError("active session_id already exists")
             if any(self.paths_overlap(files, x.get("files", [])) for x in active):
                 raise ActiveLeaseError("active baton lease overlaps requested files")
-            event = self._event({"kind": "start", "tool": tool, "summary": summary, "files": files, "session_id": session_id, "base_head": self.git_facts(project).get("head"), "project": str(project), "pid": os.getpid()})
+            event = self._event({"kind": "start", "tool": tool, "summary": summary, "files": files, "session_id": session_id, "intent": intent, "base_head": self.git_facts(project).get("head"), "project": str(project), "pid": os.getpid()})
             result = self._append_unlocked(path, event)
         try:
             self.write_project_view(project)
@@ -856,6 +908,40 @@ class Store:
                 "summary": f"Accepted handoff {hid}: {accepted_envelope.get('summary')}",
                 "project": str(project),
             }))
+            source_sid = accepted_envelope.get("session_id")
+            if source_sid:
+                source_active = next(
+                    (
+                        lease for lease in self._active_from_events(self.read_jsonl(path))
+                        if lease.get("session_id") == source_sid
+                    ),
+                    None,
+                )
+                if source_active:
+                    self._append_unlocked(path, self._event({
+                        "kind": "abort",
+                        "tool": source_active.get("tool", ""),
+                        "session_id": source_sid,
+                        "summary": f"Lease transferred via handoff {hid}",
+                        "project": str(project),
+                    }))
+                    new_sid = session_id or str(uuid.uuid4())
+                    self._append_unlocked(path, self._event({
+                        "kind": "start",
+                        "tool": tool,
+                        "session_id": new_sid,
+                        "summary": accepted_envelope.get("summary", ""),
+                        "files": accepted_envelope.get("files", []),
+                        "intent": source_active.get("intent", "write"),
+                        "base_head": self.git_facts(project).get("head"),
+                        "project": str(project),
+                        "pid": os.getpid(),
+                    }))
+                    accepted_envelope["transferred_lease"] = {
+                        "from_session": source_sid,
+                        "to_session": new_sid,
+                        "owner": tool,
+                    }
             accepted_envelope["status"] = "accepted"
             accepted_envelope["accepted_by"] = tool
         try:
@@ -1161,6 +1247,10 @@ class Store:
         status: str = "active",
         verified: bool = False,
         private: bool = False,
+        scope: Optional[str] = None,
+        source_session: Optional[str] = None,
+        confidence: Optional[str] = None,
+        expires_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         key = key.strip()
         text = text.strip()
@@ -1172,6 +1262,10 @@ class Store:
             raise ValueError(f"invalid memory status: {status}")
         if not text:
             raise ValueError("memory text must not be empty")
+        if confidence is not None and confidence not in {"low", "medium", "high"}:
+            raise ValueError("confidence must be low, medium, or high")
+        if expires_at is not None and parse_ts(expires_at) is None:
+            raise ValueError("expires_at must be an ISO-8601 timestamp with timezone")
         data = {
             "kind": "memory",
             "tool": tool,
@@ -1183,6 +1277,14 @@ class Store:
             "private": private,
             "files": files or [],
         }
+        if scope is not None:
+            data["scope"] = scope
+        if source_session is not None:
+            data["source_session"] = source_session
+        if confidence is not None:
+            data["confidence"] = confidence
+        if expires_at is not None:
+            data["expires_at"] = expires_at
         if project is None:
             return self.append_event(data)
         root = self.register_project(project)
@@ -1229,8 +1331,28 @@ class Store:
             if event.get("memory_status") == "active"
             and (include_private or not event.get("private"))
             and (category is None or event.get("category") == category)
+            and self._memory_not_expired(event)
         ]
         return sorted(memories, key=lambda e: (e.get("ts", ""), e.get("memory_key", "")), reverse=True)
+
+    @staticmethod
+    def _memory_not_expired(event: Dict[str, Any]) -> bool:
+        expires_at = event.get("expires_at")
+        if not expires_at:
+            return True
+        expires = parse_ts(expires_at)
+        return expires is None or expires > dt.datetime.now(dt.timezone.utc)
+
+    def why(self, key: str, include_private: bool = False) -> Dict[str, Any]:
+        key = key.strip()
+        if not key:
+            raise ValueError("memory key must not be empty")
+        chain = [
+            event for event in self.all_events(include_private=include_private)
+            if event.get("kind") == "memory" and event.get("memory_key") == key
+        ]
+        chain.sort(key=lambda event: event.get("ts", ""))
+        return {"key": key, "chain": chain, "count": len(chain)}
 
     @staticmethod
     def _split_query_segments(query: str) -> List[str]:
@@ -1283,9 +1405,14 @@ class Store:
             summary = str(event.get("summary", "")).casefold()
             proj = str(event.get("project", "global")).casefold()
             files_str = " ".join(event.get("files", [])).casefold()
+            scope = str(event.get("scope", "")).casefold()
+            source_session = str(event.get("source_session", "")).casefold()
             # 权重与旧实现一致:key 10 / summary 5 / category 3 / files 2 / project 1。
             # 差别只在段的判定:ASCII 整段子串,中文段可用 bigram 覆盖度折算。
-            fields = ((key, 10), (summary, 5), (cat, 3), (files_str, 2), (proj, 1))
+            fields = (
+                (key, 10), (summary, 5), (cat, 3), (files_str, 2), (proj, 1),
+                (scope, 1), (source_session, 1),
+            )
             score = 0
             matched = True
             for seg in segments:
@@ -1635,6 +1762,166 @@ class Store:
             if invalid:
                 problems.append(f"invalid event: {path}:{row.get('id','?')}: {'; '.join(invalid)}")
         return problems
+
+    def _install_link(self, source: pathlib.Path, target: pathlib.Path, force: bool) -> str:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            if target.is_symlink() and target.resolve() == source.resolve():
+                return "unchanged"
+            if not force:
+                raise ValueError(f"refusing to overwrite {target}; use --force")
+            backup = target.with_name(target.name + ".bak")
+            if backup.exists():
+                backup = target.with_name(target.name + ".bak." + now_utc().replace(":", ""))
+            target.rename(backup)
+        target.symlink_to(source)
+        return "linked"
+
+    def _install_file(self, source: pathlib.Path, target: pathlib.Path, force: bool) -> str:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            if target.read_bytes() == source.read_bytes():
+                return "unchanged"
+            if not force:
+                raise ValueError(f"refusing to overwrite {target}; use --force")
+            backup = target.with_name(target.name + ".bak")
+            if backup.exists():
+                backup = target.with_name(target.name + ".bak." + now_utc().replace(":", ""))
+            shutil.copy2(target, backup)
+        shutil.copy2(source, target)
+        return "written"
+
+    def install_user(self, source_root: pathlib.Path, force: bool = False) -> Dict[str, Any]:
+        home = pathlib.Path.home()
+        changes = []
+        changes.append({
+            "path": str(self._install_link(source_root / "bin" / "baton", home / ".local" / "bin" / "baton", force)),
+        })
+        hooks_dir = self.root / "hooks" / "codex"
+        for hook in sorted((source_root / "hooks" / "codex").glob("*.sh")):
+            changes.append({
+                "path": str(hooks_dir / hook.name),
+                "action": self._install_file(hook, hooks_dir / hook.name, force),
+            })
+        return {"scope": "user", "force": force, "changes": changes}
+
+    def install_project(self, project: pathlib.Path, source_root: pathlib.Path, force: bool = False) -> Dict[str, Any]:
+        root = self.project_root(project)
+        hooks_dir = root / ".agent-baton" / "hooks"
+        for hook in sorted((source_root / "hooks" / "codex").glob("*.sh")):
+            self._install_file(hook, hooks_dir / hook.name, force)
+        subprocess.run(["git", "-C", str(root), "config", "--local", "core.hooksPath", str(hooks_dir)], check=True)
+        ignore_path = root / ".gitignore"
+        existing = ignore_path.read_text() if ignore_path.exists() else ""
+        lines = existing.splitlines()
+        added = []
+        for entry in ("PROGRESS.md", ".agent-baton/"):
+            if entry not in lines:
+                added.append(entry)
+                lines.append(entry)
+        if added:
+            atomic_write(ignore_path, "\n".join(lines).rstrip() + "\n")
+        return {"scope": "project", "project": str(root), "hooks_path": str(hooks_dir), "gitignore_added": added}
+
+    def timeline(
+        self,
+        project: Optional[pathlib.Path] = None,
+        limit: int = 50,
+        include_private: bool = False,
+    ) -> List[Dict[str, Any]]:
+        if project is None:
+            events = self.all_events(include_private=include_private)
+        else:
+            root = self.project_root(project)
+            events = self.read_jsonl(root / ".agent-baton" / "events.jsonl")
+            if not include_private:
+                events = [event for event in events if not event.get("private")]
+        index_path = (self.project_root(project) if project is not None else self.root) / ".agent-baton" / "index.sqlite3"
+        if not self._index_is_valid(index_path):
+            self.rebuild_index(events, index_path)
+        events = sorted(events, key=lambda event: (event.get("ts", ""), int(event.get("seq", 0) or 0)))
+        return events[-max(1, limit):][::-1]
+
+    def export_events(self, include_private: bool = False) -> List[Dict[str, Any]]:
+        events = self.all_events(include_private=include_private)
+        if include_private:
+            return events
+        return [redact(event) for event in events]
+
+    def rebuild_index(self, events: List[Dict[str, Any]], index_path: pathlib.Path) -> pathlib.Path:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        if index_path.exists() and not self._index_is_valid(index_path):
+            index_path.unlink()
+        connection = sqlite3.connect(index_path)
+        try:
+            connection.execute("DROP TABLE IF EXISTS events")
+            connection.execute("CREATE TABLE events (seq INTEGER, ts TEXT, kind TEXT, summary TEXT, actor TEXT, payload TEXT)")
+            rows = [
+                (int(event.get("seq", 0) or 0), event.get("ts", ""), event.get("kind", ""),
+                 event.get("summary", ""), event.get("actor", event.get("tool", "")),
+                 json.dumps(event, ensure_ascii=False))
+                for event in events
+            ]
+            connection.executemany("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)", rows)
+            connection.commit()
+        finally:
+            connection.close()
+        return index_path
+
+    @staticmethod
+    def _index_is_valid(index_path: pathlib.Path) -> bool:
+        if not index_path.exists():
+            return False
+        try:
+            connection = sqlite3.connect(index_path)
+            try:
+                result = connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='events'"
+                ).fetchone()
+                return result is not None
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            return False
+
+    def security_report(self) -> Dict[str, Any]:
+        issues = []
+        paths = [self.workbench_path, self.projects_path]
+        for project in self.registered_projects():
+            paths.append(project / ".agent-baton" / "events.jsonl")
+        for path in paths:
+            if not path.exists():
+                continue
+            mode = path.stat().st_mode & 0o777
+            if mode & 0o077:
+                issues.append(f"loose permissions on {path}: {oct(mode)}")
+            if path.is_symlink():
+                issues.append(f"unexpected symlink: {path}")
+        return {"issues": issues}
+
+    def doctor_fix(self, project: pathlib.Path) -> List[str]:
+        root = self.project_root(project)
+        hooks_dir = root / ".agent-baton" / "hooks"
+        current = subprocess.run(
+            ["git", "-C", str(root), "config", "--local", "--get", "core.hooksPath"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        fixed = []
+        if current != str(hooks_dir):
+            subprocess.run(["git", "-C", str(root), "config", "--local", "core.hooksPath", str(hooks_dir)], check=True)
+            fixed.append("core.hooksPath")
+        ignore_path = root / ".gitignore"
+        existing = ignore_path.read_text() if ignore_path.exists() else ""
+        lines = existing.splitlines()
+        added = []
+        for entry in ("PROGRESS.md", ".agent-baton/"):
+            if entry not in lines:
+                added.append(entry)
+                lines.append(entry)
+        if added:
+            atomic_write(ignore_path, "\n".join(lines).rstrip() + "\n")
+            fixed.append(".gitignore")
+        return fixed
 
     def doctor(self) -> List[str]:
         problems = self._doctor_path(self.workbench_path)

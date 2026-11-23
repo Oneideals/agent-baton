@@ -1,17 +1,23 @@
-# Agent Baton v2
+# Agent Baton Router
 
-This template is no longer copied into repositories automatically.
+This file is the compact always-on router. Do not copy the full protocol here.
 
-Global protocol: `~/.agent-baton/PROTOCOL.md`
+## Before work
+- Run `baton status <root>` and `baton recall --project <root> [query]`.
+- Register edits with `baton start --project <root> --tool <tool> --session <id> --summary <task> --file <path>` when the repository uses BATON leases.
+- If a covering lease exists, coordinate or use a separate worktree.
 
-Before substantive tasks, use `baton recall [query]` or `baton recall --project <root> [query]` to retrieve only relevant long-term memory.
+## During work
+- Keep secrets, tokens, cookies, full command output, and hidden reasoning out of summaries and memory.
+- Reusable conclusions: `baton remember --tool <tool> --key <key> --category <decision|lesson|plan|preference|progress|project|lesson> --text <fact>`.
 
-Explicitly register a project without modifying its worktree:
+## After work
+- Create a local snapshot with `baton checkpoint`, then release the lease with `baton finish`.
+- Show the snapshot and rollback card.
+- Push only after explicit user approval: `USER_APPROVED=1 baton sync-git <root> ...`.
 
-```bash
-baton init /path/to/project
-baton status /path/to/project
-baton recall --project /path/to/project
-```
-
-Project events live in `.agent-baton/events.jsonl`; `current.md` is generated and read-only.
+## Read on demand
+- Session start checklist: `docs/runbooks/session-start.md`
+- Release and five-section body: `docs/runbooks/release.md`
+- Cross-agent handoff: `docs/runbooks/handoff.md`
+- Full protocol: `PROTOCOL.md`

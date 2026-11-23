@@ -179,6 +179,12 @@ BATON 生成的提交正文不写 `Agent Tool:`、`Session ID:` 或智能体 `Co
 
 ---
 
+## 5.1 按需运行手册
+
+- `docs/runbooks/session-start.md`
+- `docs/runbooks/release.md`
+- `docs/runbooks/handoff.md`
+
 ## 6. 存储布局
 
 ```
