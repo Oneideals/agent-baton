@@ -185,7 +185,15 @@ class HookGateTests(OptimizeBase):
 
     def test_commit_msg_rejects_agent_tool_and_agent_coauthor(self):
         msg = self.home / "agent-msg.txt"
-        msg.write_text("feat: x\n\nAgent Tool: codex\n")
+        valid_body = (
+            "feat: x\n\n"
+            "## 🎯 本次解决的核心问题与根因复盘\n"
+            "- 🔴 问题现象: test\n- 🔍 根本原因: test\n- 💡 解决方案: test\n\n"
+            "## 📢 官网/用户端发布日志\n- test\n\n"
+            "## 📦 变更模块与统计\n- 1 file\n\n"
+            "### 📝 核心改动明细\n- test\n"
+        )
+        msg.write_text(valid_body + "Agent Tool: codex\n")
         env = dict(os.environ, GIT_DIR=str(self.project / ".git"))
         env.pop("BATON_TEST", None)
         hook = str(pathlib.Path(__file__).resolve().parents[1] / "hooks" / "commit-msg")
@@ -193,7 +201,11 @@ class HookGateTests(OptimizeBase):
         r = subprocess.run(["sh", hook, str(msg)], capture_output=True, text=True, env=env, cwd=self.project)
         self.assertNotEqual(r.returncode, 0)
 
-        msg.write_text("feat: x\n\nCo-Authored-By: Tencent Hunyuan Hy <noreply@anthropic.com>\n")
+        msg.write_text(valid_body + "Session ID: s1\n")
+        r = subprocess.run(["sh", hook, str(msg)], capture_output=True, text=True, env=env, cwd=self.project)
+        self.assertNotEqual(r.returncode, 0)
+
+        msg.write_text(valid_body + "Co-Authored-By: Tencent Hunyuan Hy <noreply@anthropic.com>\n")
         r = subprocess.run(["sh", hook, str(msg)], capture_output=True, text=True, env=env, cwd=self.project)
         self.assertNotEqual(r.returncode, 0)
 
