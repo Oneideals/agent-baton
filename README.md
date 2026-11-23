@@ -173,6 +173,8 @@ ERROR: active baton lease overlaps requested files
 
 显式的单项目 `baton sync-git <path>` 与 `finish --push` 默认保留每次提交的历史，不在发版时压缩；需要压缩时显式传 `--squash`。已推送的单次提交要回滚，优先使用 `git revert <sha>`，不要用 `baton rollback` 改写公开历史。
 
+正式发版提交使用五段正文：`## 1. 变更摘要`、`## 2. 根因与决策`、`## 3. 官网/用户端发布日志`、`## 4. 实现与验证`、`## 5. 风险、回滚与待办`。第 3 段只写用户可感知的变化，可直接复制到官网更新日志；第 4 段写内部文件、实现细节和验证证据。WIP、`checkpoint(...)`、`chore(baton)`、Merge、fixup 与 squash 提交豁免五段检查。
+
 BATON 生成的提交正文不写 `Agent Tool:`、`Session ID:` 或智能体 `Co-Authored-By:`；协作者只保留 GitHub 账户本人。
 
 ---
