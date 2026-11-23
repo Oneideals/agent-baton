@@ -876,6 +876,7 @@ class Store:
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
         no_squash: bool = False,
+        squash: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         event = self._transition(project, tool, session_id, {"kind": "finish", "summary": summary, "git": self.git_facts(project), "issues": issues or []})
@@ -884,7 +885,7 @@ class Store:
                 sync_result = self.git_sync(
                     project, tool=tool, summary=summary, issues=issues, push=True,
                     root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
-                    no_squash=no_squash,
+                    no_squash=no_squash, squash=squash,
                 )
                 event["git_sync"] = sync_result
             except Exception as exc:
@@ -1897,9 +1898,11 @@ class Store:
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
         no_squash: bool = False,
+        squash: bool = False,
     ) -> Dict[str, Any]:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
+        effective_squash = bool(squash) and not bool(no_squash)
         project = self.project_root(project)
         self.write_project_view(project)
 
@@ -1950,7 +1953,7 @@ class Store:
         elif auto_stage:
             # 当执行全量发版推送 (scope="all" 且 push=True) 时，自动将本地累积的未推送 WIP 快照提交
             # 压缩 (Soft Reset) 回上游基线，确保最终只生成一个高标准的五段式发版 Commit
-            if push and not no_squash:
+            if push and effective_squash:
                 upstream_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
                                               capture_output=True, text=True, env=git_env, timeout=timeout)
                 upstream_sha = None

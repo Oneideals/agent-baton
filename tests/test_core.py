@@ -434,8 +434,8 @@ class CoreTests(unittest.TestCase):
         unpushed = subprocess.check_output(["git", "log", "origin/main..HEAD", "--oneline"], cwd=self.project, text=True).splitlines()
         self.assertEqual(len(unpushed), 2)
 
-        # Finish and push -> should auto squash into 1 clean release commit
-        res = self.store.git_sync(self.project, tool="antigravity", summary="feat: complete feature [DONE]", push=True)
+        # Explicit squash -> should auto squash into 1 clean release commit
+        res = self.store.git_sync(self.project, tool="antigravity", summary="feat: complete feature [DONE]", push=True, squash=True)
         self.assertTrue(res["committed"])
         self.assertTrue(res["pushed"])
 
@@ -443,6 +443,30 @@ class CoreTests(unittest.TestCase):
         all_commits = subprocess.check_output(["git", "log", "--oneline"], cwd=self.project, text=True).splitlines()
         self.assertEqual(len(all_commits), 2)  # init + squashed release commit
         self.assertIn("feat: complete feature [DONE]", all_commits[0])
+
+    def test_git_sync_preserves_unpushed_wip_commits_by_default(self):
+        self.store.register_project(self.project)
+        remote_dir = self.home / "remote-preserve.git"
+        subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=self.project, check=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.project, check=True)
+
+        (self.project / "file1.py").write_text("x = 1\n")
+        self.store.checkpoint(self.project, tool="codex", summary="step 1")
+        (self.project / "file2.py").write_text("y = 2\n")
+        self.store.checkpoint(self.project, tool="codex", summary="step 2")
+
+        res = self.store.git_sync(
+            self.project, tool="codex", summary="feat: ship [DONE]", push=True
+        )
+
+        self.assertTrue(res["pushed"])
+        published = subprocess.check_output(
+            ["git", "log", "origin/main", "--pretty=%s"], cwd=self.project, text=True
+        ).splitlines()
+        self.assertEqual(published[0], "feat: ship [DONE]")
+        self.assertIn(published[1], ("wip(.agent-baton): step 2", "wip(root): step 2"))
+        self.assertIn(published[2], ("wip(.agent-baton): step 1", "wip(root): step 1"))
 
     def test_list_checkpoints(self):
         self.store.register_project(self.project)
