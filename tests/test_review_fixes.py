@@ -95,7 +95,7 @@ class CoreFixTests(unittest.TestCase):
         unpushed_before = len(git(self.project, "log", "@{u}..HEAD", "--oneline").stdout.splitlines())
         self.assertEqual(unpushed_before, 2)
         # 压缩发生在发版推送路径(push=True),目标是本地 bare 仓库,不出网
-        res = self.store.git_sync(self.project, tool="t", summary="feat: ship [DONE]", push=True)
+        res = self.store.git_sync(self.project, tool="t", summary="feat: ship [DONE]", push=True, squash=True)
         self.assertTrue(res["committed"], res)
         self.assertTrue(res["pushed"], res)
         # squash+release 后:本地相对远端只剩刚推送的一条,本地未推送集为空
@@ -117,7 +117,7 @@ class CoreFixTests(unittest.TestCase):
         git(self.project, "add", "loader.py")
         git(self.project, "commit", "-qm", "fix(core): checkpoint loader broke tests")
         res = self.store.git_sync(self.project, tool="t", summary="feat: ship [DONE]", push=False)
-        self.assertTrue(res["committed"], res)
+        self.assertFalse(res["committed"], res)
         unpushed = git(self.project, "log", "@{u}..HEAD", "--pretty=format:%s").stdout
         self.assertIn("fix(core): checkpoint loader broke tests", unpushed)
 

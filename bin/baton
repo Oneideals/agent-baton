@@ -230,6 +230,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--session", required=True)
     x.add_argument("--issue", action="append", default=[], type=issue_arg)
     x.add_argument("--push", action="store_true", help="automatically stage, commit, and push to GitHub")
+    x.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
     x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     add_commit_body_args(x)
 
@@ -254,12 +255,13 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--text", required=True, type=text_arg)
     x.add_argument("--session")
 
-    x = sub.add_parser("sync-git", help="commit and push; --all only syncs baton projections, never your source")
+    x = sub.add_parser("sync-git", help="commit and push; --all refreshes local baton projections only")
     x.add_argument("path", nargs="?", default=".")
     x.add_argument("--tool", default="agent")
     x.add_argument("--summary", default="sync project progress", type=summary_arg)
-    x.add_argument("--all", action="store_true", help="sync all registered projects (projection scope only)")
+    x.add_argument("--all", action="store_true", help="refresh all registered projects' local projections only; no commit or push")
     x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
+    x.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
     x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
@@ -495,7 +497,8 @@ def main(argv: List[str] = None) -> int:
         elif args.command == "finish":
             event = st.finish(pathlib.Path(args.project), args.tool, args.summary, args.session, args.issue, push=args.push,
                               root_causes=args.root_cause, release_notes=args.release_note,
-                              file_notes=dict(args.file_note), no_squash=args.no_squash)
+                              file_notes=dict(args.file_note), no_squash=args.no_squash,
+                              squash=args.squash)
             print(event["id"])
             if args.push and event.get("git_sync"):
                 gs = event["git_sync"]
@@ -533,7 +536,8 @@ def main(argv: List[str] = None) -> int:
             else:
                 res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push,
                                   root_causes=args.root_cause, release_notes=args.release_note,
-                                  file_notes=dict(args.file_note), no_squash=args.no_squash)
+                                  file_notes=dict(args.file_note), no_squash=args.no_squash,
+                                  squash=args.squash)
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:

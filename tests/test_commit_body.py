@@ -140,6 +140,19 @@ class CommitBodyTests(unittest.TestCase):
         body = self.sync(release_notes=["", "   "])
         self.assertNotIn("Release Notes", body)
 
+    def test_checkpoint_body_has_no_agent_or_session_metadata(self):
+        (self.project / "code.py").write_text("print('checkpoint')\n")
+        self.store.checkpoint(self.project, tool="codex", summary="snap", session_id="s1")
+        body = git(self.project, "show", "-s", "--format=%B", "HEAD").stdout
+
+        self.assertNotIn("Agent Tool:", body)
+        self.assertNotIn("Session ID:", body)
+
+    def test_release_body_has_no_agent_or_session_metadata(self):
+        body = self.sync()
+        self.assertNotIn("Agent Tool:", body)
+        self.assertNotIn("Session ID:", body)
+
     # ---- 后果 3:④ 明细要用调用方给的说明 ----
 
     def test_file_note_replaces_the_dish_naming_fallback(self):

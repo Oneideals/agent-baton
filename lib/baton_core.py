@@ -876,6 +876,7 @@ class Store:
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
         no_squash: bool = False,
+        squash: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         event = self._transition(project, tool, session_id, {"kind": "finish", "summary": summary, "git": self.git_facts(project), "issues": issues or []})
@@ -884,7 +885,7 @@ class Store:
                 sync_result = self.git_sync(
                     project, tool=tool, summary=summary, issues=issues, push=True,
                     root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
-                    no_squash=no_squash,
+                    no_squash=no_squash, squash=squash,
                 )
                 event["git_sync"] = sync_result
             except Exception as exc:
@@ -903,6 +904,19 @@ class Store:
             return
         subprocess.run(["git", "-C", str(project), "add", "-A", "--", *pre_staged],
                        capture_output=True, env=env, timeout=timeout)
+
+    def _unstage_baton_meta(self, project: pathlib.Path, git_env: Dict[str, str], timeout: int = 15) -> None:
+        for rel in BATON_META_PATHS:
+            check = subprocess.run(
+                ["git", "-C", str(project), "diff", "--cached", "--quiet", "--", rel],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+            if check.returncode == 0:
+                continue
+            subprocess.run(
+                ["git", "-C", str(project), "reset", "HEAD", "--", rel],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
 
     def checkpoint(
         self,
@@ -943,6 +957,7 @@ class Store:
                 raise ValueError("cannot stage files for checkpoint: " + (add_res.stderr or "").strip())
 
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
+        self._unstage_baton_meta(project, git_env, timeout=timeout)
         secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout)
         if secret_violation:
             subprocess.run(["git", "-C", str(project), "reset", "HEAD"], capture_output=True, env=git_env, timeout=timeout)
@@ -967,8 +982,6 @@ class Store:
         body_lines = [
             commit_subject,
             "",
-            f"Agent Tool: {tool}",
-            f"Session ID: {session_id or 'none'}",
             f"Timestamp: {now_utc()}",
             "",
             "### 📌 Local Checkpoint Snapshot (Safe Rollback Point)",
@@ -1897,9 +1910,11 @@ class Store:
         release_notes: Optional[List[str]] = None,
         file_notes: Optional[Dict[str, str]] = None,
         no_squash: bool = False,
+        squash: bool = False,
     ) -> Dict[str, Any]:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
+        effective_squash = bool(squash) and not bool(no_squash)
         project = self.project_root(project)
         self.write_project_view(project)
 
@@ -1935,22 +1950,20 @@ class Store:
         temp_index = None
         pre_staged: List[str] = []
         if scope == "projection":
-            # 临时索引必须落在真正的 git 目录里。在 linked worktree 中 .git 是
-            # 一个文件而非目录,拼 project/".git"/... 会得到非法路径,commit 直接失败。
-            gitdir_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--absolute-git-dir"],
-                                        capture_output=True, text=True, env=git_env, timeout=timeout)
-            gitdir = pathlib.Path(gitdir_res.stdout.strip()) if gitdir_res.returncode == 0 else (project / ".git")
-            temp_index = gitdir / f"baton-index-{os.getpid()}"
-            git_env["GIT_INDEX_FILE"] = str(temp_index)
-            subprocess.run(["git", "-C", str(project), "read-tree", "HEAD"], capture_output=True, env=git_env, timeout=timeout)
-            for rel in BATON_META_PATHS:
-                if (project / rel).exists():
-                    # 投影被 .gitignore 忽略时 add 会失败,那正是期望结果:无可提交。
-                    subprocess.run(["git", "-C", str(project), "add", "--", rel], capture_output=True, env=git_env, timeout=timeout)
+            return {
+                "project": str(project),
+                "branch": branch,
+                "committed": False,
+                "commit": None,
+                "pushed": False,
+                "push_error": None,
+                "unstaged_sensitive": [],
+                "reason": "projections are local-only",
+            }
         elif auto_stage:
             # 当执行全量发版推送 (scope="all" 且 push=True) 时，自动将本地累积的未推送 WIP 快照提交
             # 压缩 (Soft Reset) 回上游基线，确保最终只生成一个高标准的五段式发版 Commit
-            if push and not no_squash:
+            if push and effective_squash:
                 upstream_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
                                               capture_output=True, text=True, env=git_env, timeout=timeout)
                 upstream_sha = None
@@ -2015,6 +2028,7 @@ class Store:
     ) -> Dict[str, Any]:
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
         unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
+        self._unstage_baton_meta(project, git_env, timeout=timeout)
         if unstaged:
             result["unstaged_sensitive"] = unstaged
 
@@ -2070,7 +2084,6 @@ class Store:
             body_lines = [
                 subject,
                 "",
-                f"Agent Tool: {tool}",
                 f"Timestamp: {now_utc()}",
             ]
 
@@ -2216,7 +2229,17 @@ class Store:
 
         def sync_one(proj: pathlib.Path) -> Dict[str, Any]:
             try:
-                return self.git_sync(proj, tool="baton-sync", summary="daily sync", push=push, scope="projection")
+                self.write_project_view(proj)
+                return {
+                    "project": str(proj),
+                    "branch": self.git_facts(proj).get("branch") or "main",
+                    "committed": False,
+                    "commit": None,
+                    "pushed": False,
+                    "push_error": None,
+                    "unstaged_sensitive": [],
+                    "reason": "projections are local-only",
+                }
             except Exception as exc:
                 return {"project": str(proj), "error": str(exc), "committed": False, "pushed": False}
 

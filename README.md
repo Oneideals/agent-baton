@@ -83,13 +83,14 @@ baton checkpoints [project]                                          # 列出所
 baton rollback [steps] [--commit <sha>] [--file F] [-f/--force]      # 回退快照（支持 --file 精准局部回滚特定文件）
 baton heartbeat --project P --tool T --session S
 baton finish --project P --tool T --session S --summary '...'         # 收尾并释放租约（不碰 git;发版见 sync-git）
-baton sync-git [project]                  # 显式发版:全量提交并推送（人主动发起;此时租约已释放）
+baton sync-git [project]                  # 显式发版:默认保留每次提交并推送（人主动发起）
+baton sync-git [project] --squash         # 显式把所有 WIP 快照压缩成一个发版提交
 baton abort --project P --tool T --session S --summary '<中断原因>'
 baton lease-break [--session S] [-f/--force] [--stale]              # --stale 只清登记进程已消失的死租约
 baton status <project>                    # 输出中 [stale: process gone] 标记进程已消失的租约
 baton resolve <issue-id> --project P --tool T --text '<如何解决的>'
-baton sync-git [project]                     # 显式单项目:全量提交并推送(人主动发起)
-baton sync-git --all [--no-push]             # 批量:只提交 baton 投影,绝不代人提交源码
+baton sync-git [project]                     # 显式单项目:保留提交历史并推送(人主动发起)
+baton sync-git --all [--no-push]             # 批量:只刷新本地投影,不提交、不推送投影
 ```
 
 ### 跨 Agent 任务接力 (Handoff & Pickup)
@@ -162,19 +163,17 @@ ERROR: active baton lease overlaps requested files
 
 `summary` 与记忆文本里禁止出现密钥、token、cookie、完整命令输出与隐藏推理。`sync-git` 在提交前会过滤命中密钥模式的暂存文件。敏感元数据用 `--private` 标记，它不会出现在生成的视图里。门禁钩子的唯一测试旁路是 `BATON_TEST=1` 环境变量。
 
-### PROGRESS.md 是只读投影
+### PROGRESS.md 是本地只读投影
 
-它由 baton 生成，不要手改——下次同步会被覆盖。它也**不会**把自己算作项目变更（否则写入动作本身会让 `Git State` 永远停在 `dirty`）。
+它由 baton 生成，不要手改——下次同步会被覆盖。它、`.agent-baton/` 与 `.agent-baton.md` 都必须留在本地，不进入 Git 历史；`checkpoint`、`sync-git` 与 `sync-git --all` 都会把它们从暂存区移除。
 
-### 自动同步只碰投影，不代你提交源码
+### 自动同步只刷新本地投影，不提交源码
 
-`sync_all_projects_git`（定时器与 `sync-git --all` 走的路径）以 `scope="projection"` 调用 `git_sync`，提交范围限定在 `PROGRESS.md` 与 `.agent-baton/`。你未完成的源码不会被自动提交，更不会被推上远端。
+`sync_all_projects_git`（定时器与 `sync-git --all` 走的路径）只写 `PROGRESS.md` 与 `.agent-baton/`，不创建提交，也不推送。你未完成的源码和你已经暂存的源码都不会被动。
 
-实现上它把暂存动作导向一个临时索引（`GIT_INDEX_FILE`，落在 `git rev-parse --absolute-git-dir` 下，以兼容 linked worktree），所以**你自己 `git add` 好的东西一个字节都不会被动**——否则「半成品被自动提交」只是换个形式重演。
+显式的单项目 `baton sync-git <path>` 与 `finish --push` 默认保留每次提交的历史，不在发版时压缩；需要压缩时显式传 `--squash`。已推送的单次提交要回滚，优先使用 `git revert <sha>`，不要用 `baton rollback` 改写公开历史。
 
-显式的单项目 `baton sync-git <path>` 与 `finish --push` 仍是全量提交：那是人主动发起的。
-
-提交信息跟着范围走：投影同步是 `chore(baton): 同步进度投影`，不带 `wip`、不带 `[TODO]`；`[TODO]` 只在真有未决问题时出现在标题里。
+BATON 生成的提交正文不写 `Agent Tool:`、`Session ID:` 或智能体 `Co-Authored-By:`；协作者只保留 GitHub 账户本人。
 
 ---
 

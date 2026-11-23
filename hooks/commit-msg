@@ -23,6 +23,16 @@ fi
 # Check for the required sections:
 MISSING_SECTIONS=""
 
+if echo "$COMMIT_MSG" | grep -qiE '^(Agent Tool|Session ID):'; then
+  echo "\n❌ [COMMIT REJECTED] 提交正文不得包含智能体工具或会话元信息。"
+  exit 1
+fi
+
+if echo "$COMMIT_MSG" | grep -qiE '^Co-Authored-By: .*(claude|codex|antigravity|agy|alma|workbuddy|qoder|zcode|hunyuan|deepseek|copilot|gemini|cursor|智能体)'; then
+  echo "\n❌ [COMMIT REJECTED] 协作者只能是 GitHub 账户本人，不得添加智能体共同作者。"
+  exit 1
+fi
+
 if ! echo "$COMMIT_MSG" | grep -qE '## 🎯 (核心问题诊断与技术复盘|本次解决的核心问题与根因复盘)'; then
   if ! echo "$COMMIT_MSG" | grep -q "🔴 问题现象"; then
     MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 2 段：【## 🎯 本次解决的核心问题与根因复盘】（旧标题「核心问题诊断与技术复盘」同样接受；需含 🔴 问题现象 / 🔍 根本原因 / 💡 解决方案）"
