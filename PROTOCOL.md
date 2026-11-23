@@ -48,9 +48,9 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
        --root-cause @/path/to/root_cause.json \
        --release-note "<user facing release note>" \
        --file-note "<path>=<code-level explanation>" \
-       [--no-squash]
+       [--squash]
      ```
-     *(By default, this automatically squashes any local unpushed WIP checkpoints into a single clean 5-section release commit. When `--no-squash` is specified, all intermediate commit history is preserved and pushed directly.)*
+     *(By default, all intermediate commit history is preserved. When `--squash` is specified, local unpushed WIP checkpoints are compressed into a single clean 5-section release commit. `--no-squash` remains as a compatibility alias for the default behavior.)*
 
    ### 🚫 Physical Human-in-the-Loop Pre-Push Approval Gate
    All projects managed by Baton have physical Git hooks (`hooks/pre-push` & `hooks/commit-msg`):
@@ -61,6 +61,11 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
    The commit body follows a five-section format. Sections 3-5 are generated from the
    diff; sections 1-2 carry *why* and *what it means for users* — neither can be derived
    from a diff, so you must supply them.
+
+   Commit bodies must not contain agent identity: no `Agent Tool:`, no `Session ID:`,
+   and no agent `Co-Authored-By:` trailer. The Git author remains the configured GitHub
+   account owner. `PROGRESS.md`, `.agent-baton/`, and `.agent-baton.md` are local-only
+   projections and must never be staged or committed.
 
    ```
    --root-cause '<json>'        # 1. root-cause analysis; {title, symptom, cause, fixes[]};

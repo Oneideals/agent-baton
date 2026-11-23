@@ -255,11 +255,11 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--text", required=True, type=text_arg)
     x.add_argument("--session")
 
-    x = sub.add_parser("sync-git", help="commit and push; --all only syncs baton projections, never your source")
+    x = sub.add_parser("sync-git", help="commit and push; --all refreshes local baton projections only")
     x.add_argument("path", nargs="?", default=".")
     x.add_argument("--tool", default="agent")
     x.add_argument("--summary", default="sync project progress", type=summary_arg)
-    x.add_argument("--all", action="store_true", help="sync all registered projects (projection scope only)")
+    x.add_argument("--all", action="store_true", help="refresh all registered projects' local projections only; no commit or push")
     x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
     x.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
     x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")

@@ -373,7 +373,7 @@ class CoreTests(unittest.TestCase):
 
         log = subprocess.check_output(["git", "log", "-n", "1", "--pretty=%B"], cwd=self.project, text=True)
         self.assertIn("[TODO]", log)
-        self.assertIn("antigravity", log)
+        self.assertNotIn("Agent Tool:", log)
         self.assertIn("partial feature", log)
         self.assertIn("[TODO] `test1`: write unit tests", log)
 
