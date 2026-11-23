@@ -15,3 +15,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .lock
+
+# 实现计划隔离工作区
+.worktrees/
