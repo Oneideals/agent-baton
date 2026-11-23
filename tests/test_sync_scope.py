@@ -81,6 +81,40 @@ class SyncScopeTests(unittest.TestCase):
         self.assertTrue(res["committed"], res)
         self.assertIn("feature.py", self.committed_files())
 
+    def test_git_sync_never_commits_projection_files(self):
+        (self.project / "PROGRESS.md").write_text("projection\n")
+        git(self.project, "add", "PROGRESS.md")
+        git(self.project, "commit", "-qm", "track projection")
+        (self.project / ".agent-baton").mkdir()
+        (self.project / ".agent-baton" / "current.md").write_text("local state\n")
+        git(self.project, "add", ".agent-baton/current.md")
+        git(self.project, "commit", "-qm", "track agent state")
+        (self.project / "feature.py").write_text("real work\n")
+        (self.project / "PROGRESS.md").write_text("new projection\n")
+        (self.project / ".agent-baton" / "current.md").write_text("new local state\n")
+
+        res = self.store.git_sync(
+            self.project, tool="codex", summary="add feature", push=False
+        )
+
+        self.assertTrue(res["committed"])
+        committed = self.committed_files()
+        self.assertIn("feature.py", committed)
+        self.assertNotIn("PROGRESS.md", committed)
+        self.assertNotIn(".agent-baton/current.md", committed)
+
+    def test_projection_sync_is_local_only(self):
+        (self.project / "PROGRESS.md").write_text("projection\n")
+        head_before = git(self.project, "rev-parse", "HEAD").stdout.strip()
+
+        res = self.store.sync_all_projects_git(push=False)[0]
+
+        self.assertFalse(res["committed"])
+        self.assertFalse(res["pushed"])
+        self.assertEqual(res["reason"], "projections are local-only")
+        self.assertEqual(head_before, git(self.project, "rev-parse", "HEAD").stdout.strip())
+        self.assertIn("PROGRESS.md", git(self.project, "status", "--porcelain").stdout)
+
     # ---- 后果 3:不得动人的暂存区 ----
 
     def test_timer_leaves_staged_index_untouched(self):

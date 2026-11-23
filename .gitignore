@@ -18,3 +18,8 @@ __pycache__/
 
 # 实现计划隔离工作区
 .worktrees/
+
+# BATON 本地投影,不入库
+PROGRESS.md
+.agent-baton/
+.agent-baton.md

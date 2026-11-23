@@ -117,7 +117,7 @@ class CoreFixTests(unittest.TestCase):
         git(self.project, "add", "loader.py")
         git(self.project, "commit", "-qm", "fix(core): checkpoint loader broke tests")
         res = self.store.git_sync(self.project, tool="t", summary="feat: ship [DONE]", push=False)
-        self.assertTrue(res["committed"], res)
+        self.assertFalse(res["committed"], res)
         unpushed = git(self.project, "log", "@{u}..HEAD", "--pretty=format:%s").stdout
         self.assertIn("fix(core): checkpoint loader broke tests", unpushed)
 
