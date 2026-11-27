@@ -259,6 +259,16 @@ class HookGateTests(OptimizeBase):
         r = subprocess.run(["sh", hook, str(msg)], capture_output=True, text=True, env=env, cwd=self.project)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_commit_msg_rejects_body_wip_bypass_and_internal_terms_in_section3(self):
+        # Body line starting with wip: must NOT bypass 5-section check when subject is feat:
+        r_wip_body = self._run_commit_msg_hook("feat(auth): non-wip subject\n\nwip: sneak past\nAgent Tool: claude\n")
+        self.assertNotEqual(r_wip_body.returncode, 0)
+
+        # Section 3 must not contain internal paths/pytest
+        bad_s3 = self.NEW_FIVE_SECTION_MSG.replace("- 提交更容易阅读。", "- 修改 hooks/commit-msg 并跑通 pytest。")
+        r_s3 = self._run_commit_msg_hook(bad_s3)
+        self.assertNotEqual(r_s3.returncode, 0)
+
 
 class SessionReuseTests(OptimizeBase):
     """回归:session_id 在 finish 之后复用(跨轮次常见),start 必须能重开租约。"""

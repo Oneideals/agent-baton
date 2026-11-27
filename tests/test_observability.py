@@ -78,7 +78,7 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("survive corruption", r.stdout)
 
-    def test_index_is_rebuilt_from_jsonl_after_deletion(self):
+    def test_index_is_rebuilt_from_jsonl_after_deletion_and_invalidates_on_append(self):
         self.run_cli("start", "--project", str(self.repo), "--tool", "claude",
                      "--summary", "index me", "--file", "a.txt", "--session", "s1")
         self.run_cli("index", "rebuild", "--project", str(self.repo))
@@ -89,6 +89,24 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(index.exists())
         self.assertIn("index me", r.stdout)
+
+        # Appending another event invalidates stale index and updates SQLite query result
+        self.run_cli("finish", "--project", str(self.repo), "--tool", "claude",
+                     "--summary", "second indexed", "--session", "s1")
+        r2 = self.run_cli("timeline", "--project", str(self.repo), "--json")
+        self.assertEqual(len(json.loads(r2.stdout)), 2)
+
+        # Global timeline stores index directly under $AGENT_BATON_HOME/index.sqlite3
+        rg = self.run_cli("timeline", "--json")
+        self.assertEqual(rg.returncode, 0, rg.stderr)
+        self.assertTrue((self.home / ".agent-baton" / "index.sqlite3").exists())
+        self.assertFalse((self.home / ".agent-baton" / ".agent-baton").exists())
+
+        # Corrupt index.sqlite3 triggers automatic rebuild without crashing timeline()
+        (self.home / ".agent-baton" / "index.sqlite3").write_bytes(b"not a valid sqlite database")
+        rg2 = self.run_cli("timeline", "--json")
+        self.assertEqual(rg2.returncode, 0, rg2.stderr)
+        self.assertIsInstance(json.loads(rg2.stdout), list)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,773 @@
+import json
+import os
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import baton_transcripts as bt
+
+
+class TranscriptFoundationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-transcripts-")
+        self.root = pathlib.Path(self.tmp.name)
+        self.project = (self.root / "proj").resolve()
+        self.project.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_all_nine_tools_registered(self):
+        expected = {"claude", "codex", "antigravity", "opencode", "alma", "openbot", "grok", "pi", "omp"}
+        self.assertEqual(set(bt.SUPPORTED_TOOLS), expected)
+        self.assertEqual(set(bt.ADAPTERS.keys()), expected)
+
+    def test_redact_unbounded_redacts_secrets_without_truncating_long_text(self):
+        long_prefix = "上下文记录：" + ("a" * 22000)
+        fake_jwt = ".".join(["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"])
+        fake_sk = "sk-" + "fakeTestKey" + "1234567890abcdef"
+        fake_gh = "ghp_" + "fakeGitHubToken" + "1234567890123456789012345"
+        fake_pem = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END " + "RSA PRIVATE KEY-----"
+        secret_block = (
+            f"\nAuthorization: Bearer {fake_jwt}\n"
+            f"OPENAI_API_KEY={fake_sk}\n"
+            f"GITHUB_TOKEN={fake_gh}\n"
+            f"{fake_pem}\n"
+        )
+        long_suffix = "尾部精确断点：lib/baton_core.py:898"
+        raw = long_prefix + secret_block + long_suffix
+        cleaned = bt.redact_unbounded(raw)
+        self.assertGreater(len(cleaned), 20000)
+        self.assertTrue(cleaned.endswith(long_suffix))
+        self.assertNotIn(fake_sk, cleaned)
+        self.assertNotIn(fake_gh, cleaned)
+        self.assertNotIn(fake_jwt, cleaned)
+        self.assertNotIn("MIIEowIBAAKCAQEAtest", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+    def test_match_project_path_priorities(self):
+        sub = self.project / "src" / "pkg"
+        sub.mkdir(parents=True)
+        wt = (self.root / "proj-wt").resolve()
+        wt.mkdir()
+        unrelated = (self.root / "other").resolve()
+        unrelated.mkdir()
+        self.assertEqual(bt.match_project_path(str(self.project), self.project, [wt]), "exact")
+        self.assertEqual(bt.match_project_path(str(sub), self.project, [wt]), "subdir")
+        self.assertEqual(bt.match_project_path(str(wt), self.project, [wt]), "sibling_worktree")
+        self.assertEqual(bt.match_project_path(f"file://{self.project}", self.project, [wt]), "exact")
+        self.assertIsNone(bt.match_project_path(str(unrelated), self.project, [wt]))
+
+    def test_sqlite_readonly_does_not_mutate_db_and_handles_wal_snapshot(self):
+        db_path = self.root / "sample.db"
+        con = sqlite3.connect(db_path)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+        con.execute("INSERT INTO items VALUES (1, 'hello')")
+        con.commit()
+        con.close()
+        before_mtime = db_path.stat().st_mtime_ns
+        with bt.sqlite_readonly(db_path) as ro:
+            rows = ro.execute("SELECT val FROM items").fetchall()
+            self.assertEqual(rows, [("hello",)])
+            with self.assertRaises(sqlite3.OperationalError):
+                ro.execute("INSERT INTO items VALUES (2, 'mutate')")
+        self.assertEqual(db_path.stat().st_mtime_ns, before_mtime)
+
+    def test_streaming_jsonl_skips_malformed_and_oversized_lines_into_loss(self):
+        p = self.root / "bad.jsonl"
+        p.write_text(
+            '{"ok": 1}\n'
+            '{not valid json\n'
+            + '{"big": "' + ("x" * 2048) + '"}\n'
+            + '{"ok": 2}\n',
+            encoding="utf-8",
+        )
+        loss = bt.LossAccounting()
+        rows = list(bt.iter_jsonl_safe(p, loss, max_line_bytes=512))
+        self.assertEqual(rows, [{"ok": 1}, {"ok": 2}])
+        self.assertEqual(loss.skipped_lines, 1)
+        self.assertEqual(loss.oversized_lines, 1)
+
+
+class NineToolsAdaptersTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-9tools-")
+        self.root = pathlib.Path(self.tmp.name)
+        self.project = (self.root / "myproj").resolve()
+        self.project.mkdir()
+        self.env_patch = {
+            "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
+            "CODEX_HOME": str(self.root / "codex"),
+            "ANTIGRAVITY_HOME": str(self.root / "antigravity"),
+            "OPENCODE_DATA_HOME": str(self.root / "opencode"),
+            "ALMA_DATA_DIR": str(self.root / "alma"),
+            "OPENBOT_DATA_DIR": str(self.root / "openbot"),
+            "GROK_HOME": str(self.root / "grok"),
+            "PI_HOME": str(self.root / "pi"),
+            "OMP_HOME": str(self.root / "omp"),
+        }
+        self._old_env = {k: os.environ.get(k) for k in self.env_patch}
+        os.environ.update(self.env_patch)
+
+    def tearDown(self):
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def _create_claude_fixture(self):
+        d = pathlib.Path(self.env_patch["CLAUDE_CONFIG_DIR"]) / "projects" / "-myproj"
+        d.mkdir(parents=True)
+        fp = d / "cc-sess-1.jsonl"
+        rows = [
+            {"type": "api-request", "sessionId": "cc-sess-1", "timestamp": "2026-11-27T08:00:00Z"},
+            {
+                "type": "user", "sessionId": "cc-sess-1", "cwd": str(self.project),
+                "gitBranch": "main", "timestamp": "2026-11-27T08:01:00Z",
+                "message": {"role": "user", "content": "请重构 JWT 验签并保留旧接口兼容"},
+            },
+            {
+                "type": "assistant", "sessionId": "cc-sess-1", "cwd": str(self.project),
+                "timestamp": "2026-11-27T08:02:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "hidden"},
+                        {"type": "text", "text": "我先检查 src/jwt.py 并运行测试"},
+                        {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "pytest tests/test_jwt.py"}},
+                    ],
+                },
+            },
+            {
+                "type": "user", "sessionId": "cc-sess-1", "cwd": str(self.project),
+                "timestamp": "2026-11-27T08:02:30Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_1", "is_error": True, "content": "AssertionError: invalid signature"},
+                    ],
+                },
+            },
+            {"type": "system", "subtype": "compact_boundary", "sessionId": "cc-sess-1", "cwd": str(self.project), "timestamp": "2026-11-27T08:03:00Z"},
+            {
+                "type": "user", "sessionId": "cc-sess-1", "cwd": str(self.project),
+                "timestamp": "2026-11-27T08:04:00Z",
+                "message": {"role": "user", "content": "不要修改公开参数顺序"},
+            },
+        ]
+        fp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        return fp
+
+    def _create_codex_fixture(self):
+        d = pathlib.Path(self.env_patch["CODEX_HOME"]) / "sessions" / "2026" / "11" / "27"
+        d.mkdir(parents=True)
+        fp = d / "rollout-2026-11-27T08-10-00-codex-sess-1.jsonl"
+        rows = [
+            {"type": "session_meta", "timestamp": "2026-11-27T08:10:00Z", "payload": {"id": "codex-sess-1", "cwd": str(self.project)}},
+            {"type": "response_item", "timestamp": "2026-11-27T08:10:10Z", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "sys"}]}},
+            {"type": "response_item", "timestamp": "2026-11-27T08:11:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "修复 lease-break 权限检查"}]}},
+            {"type": "response_item", "timestamp": "2026-11-27T08:11:30Z", "payload": {"type": "function_call", "call_id": "fc_1", "name": "shell", "arguments": json.dumps({"command": "pytest tests/test_core.py"})}},
+            {"type": "response_item", "timestamp": "2026-11-27T08:11:40Z", "payload": {"type": "function_call_output", "call_id": "fc_1", "output": "Process exited with code 1\nFAILED test_lease"}},
+            {"type": "response_item", "timestamp": "2026-11-27T08:12:00Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已定位到 lease 过滤条件"}]}},
+            {"type": "event_msg", "timestamp": "2026-11-27T08:12:30Z", "payload": {"type": "turn_aborted", "reason": "quota_exceeded"}},
+        ]
+        fp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        return fp
+
+    def _create_grok_fixture(self):
+        from urllib.parse import quote
+        base = pathlib.Path(self.env_patch["GROK_HOME"]) / "sessions"
+        encoded = quote(str(self.project), safe="")
+        sdir = base / encoded / "grok-sess-1"
+        sdir.mkdir(parents=True)
+        (sdir / "prompt_context.json").write_text(json.dumps({"working_directory": str(self.project)}), encoding="utf-8")
+        (sdir / "summary.json").write_text(json.dumps({"session_summary": "Grok 正在排查 MCP schema", "updated_at": "2026-11-27T08:20:00Z"}), encoding="utf-8")
+        ch = [
+            {"type": "system", "content": "system prompt"},
+            {"type": "user", "content": "检查 MCP tools/list 返回"},
+            {"type": "reasoning", "encrypted_content": "enc_blob_123"},
+            {"type": "assistant", "content": "发现 handoff 缺少 context 参数"},
+        ]
+        (sdir / "chat_history.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in ch) + "\n", encoding="utf-8")
+        con = sqlite3.connect(base / "session_search.sqlite")
+        con.execute("CREATE TABLE session_docs (session_id TEXT, cwd TEXT, updated_at TEXT, title TEXT, content TEXT, content_hash TEXT)")
+        con.execute("INSERT INTO session_docs VALUES (?, ?, ?, ?, ?, ?)", ("grok-sess-1", str(self.project), "2026-11-27T08:20:00Z", "MCP Schema 检查", "content", "h1"))
+        con.commit()
+        con.close()
+        return sdir
+
+    def _create_pi_and_omp_fixtures(self):
+        # Pi tree with abandoned branch + compaction
+        pi_dir = pathlib.Path(self.env_patch["PI_HOME"]) / "agent" / "sessions" / "--myproj--"
+        pi_dir.mkdir(parents=True)
+        pi_file = pi_dir / "2026-11-27T08-30-00Z_pi-sess-1.jsonl"
+        pi_rows = [
+            {"type": "session", "id": "pi-sess-1", "cwd": str(self.project), "timestamp": "2026-11-27T08:30:00Z", "version": 3},
+            {"type": "message", "id": "n1", "parentId": None, "timestamp": "2026-11-27T08:30:10Z", "message": {"role": "user", "content": [{"type": "text", "text": "第一步需求"}]}},
+            # Abandoned branch off n1
+            {"type": "message", "id": "abandoned", "parentId": "n1", "timestamp": "2026-11-27T08:30:20Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "被放弃的错误方案"}]}},
+            # Active branch off n1
+            {"type": "compaction", "id": "c1", "parentId": "n1", "timestamp": "2026-11-27T08:31:00Z", "summary": "压缩摘要"},
+            {"type": "message", "id": "n2", "parentId": "c1", "timestamp": "2026-11-27T08:31:10Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "采用正确方案"}, {"type": "toolCall", "id": "tc1", "name": "bash", "arguments": {"command": "pytest"}}]}},
+            {"type": "message", "id": "n3", "parentId": "n2", "timestamp": "2026-11-27T08:31:20Z", "message": {"role": "toolResult", "toolCallId": "tc1", "toolName": "bash", "isError": True, "content": [{"type": "text", "text": "exit 1 failed"}]}},
+        ]
+        pi_file.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in pi_rows) + "\n", encoding="utf-8")
+
+        # OMP tree + history.db recaps
+        omp_root = pathlib.Path(self.env_patch["OMP_HOME"]) / "agent"
+        omp_dir = omp_root / "sessions" / "-myproj"
+        omp_dir.mkdir(parents=True)
+        omp_file = omp_dir / "2026-11-27T08-40-00Z_omp-sess-1.jsonl"
+        omp_rows = [
+            {"type": "title", "title": "OMP 迁移任务", "updatedAt": "2026-11-27T08:42:00Z"},
+            {"type": "session", "id": "omp-sess-1", "cwd": str(self.project), "timestamp": "2026-11-27T08:40:00Z", "version": 3},
+            {"type": "message", "id": "m1", "parentId": None, "timestamp": "2026-11-27T08:40:10Z", "message": {"role": "user", "content": [{"type": "text", "text": "OMP 执行 hooks 集成"}]}},
+            {"type": "message", "id": "m2", "parentId": "m1", "timestamp": "2026-11-27T08:41:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "已更新 session-context.sh"}]}},
+        ]
+        omp_file.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in omp_rows) + "\n", encoding="utf-8")
+        con = sqlite3.connect(omp_root / "history.db")
+        con.execute("CREATE TABLE session_titles (session_id TEXT, title TEXT, updated_at TEXT)")
+        con.execute("CREATE TABLE session_recaps (id INTEGER PRIMARY KEY, session_id TEXT, cwd TEXT, recap TEXT, created_at TEXT)")
+        con.execute("INSERT INTO session_titles VALUES ('omp-sess-1', 'OMP 迁移任务', '2026-11-27T08:42:00Z')")
+        con.execute("INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)", ("omp-sess-1", str(self.project), "已完成 hooks 改造并验证", "2026-11-27T08:42:00Z"))
+        con.commit()
+        con.close()
+
+    def _create_sqlite_tool_fixtures(self):
+        # Antigravity
+        ag_dir = pathlib.Path(self.env_patch["ANTIGRAVITY_HOME"])
+        ag_dir.mkdir(parents=True)
+        con = sqlite3.connect(ag_dir / "conversation_summaries.db")
+        con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count INT, last_modified_time TEXT, workspace_uris TEXT, raw_summary TEXT)")
+        con.execute("CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INT, user_body TEXT, agent_body TEXT)")
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("ag-conv-1", "Antigravity 调试", "preview", 4, "2026-11-27 08:50:00+00:00", json.dumps([f"file://{self.project}"]), "raw summary"),
+        )
+        con.execute("INSERT INTO conversations_fts VALUES (?, ?, ?, ?)", ("ag-conv-1", 0, "请修复 antigravity hook 注入", "已检查 antigravity-baton-hook.py"))
+        con.commit()
+        con.close()
+
+        # OpenCode (v2 tables)
+        oc_dir = pathlib.Path(self.env_patch["OPENCODE_DATA_HOME"])
+        oc_dir.mkdir(parents=True)
+        con = sqlite3.connect(oc_dir / "opencode.db")
+        con.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT, path TEXT, title TEXT, time_created INT, time_updated INT)")
+        con.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INT, time_created INT, time_updated INT, data TEXT)")
+        con.execute("CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INT, type TEXT, call_id TEXT, time_created INT, time_updated INT, data TEXT)")
+        con.execute("INSERT INTO session_v2 VALUES (?, ?, '', ?, ?, ?)", ("oc-sess-1", str(self.project), "OpenCode 修复", 1795520200000, 1795520260000))
+        con.execute("INSERT INTO session_message VALUES (?, ?, 'user', 1, 1795520201000, 1795520201000, ?)", ("msg1", "oc-sess-1", json.dumps({"text": "给 opencode 加解析器"})))
+        con.execute("INSERT INTO session_message VALUES (?, ?, 'assistant', 2, 1795520205000, 1795520205000, ?)", ("msg2", "oc-sess-1", json.dumps({"content": "正在读取 session_v2 表"})))
+        con.execute("INSERT INTO session_part VALUES (?, ?, 0, 'tool', 'call_oc', 1795520206000, 1795520207000, ?)", ("msg2", "oc-sess-1", json.dumps({"name": "bash", "state": {"status": "error", "input": {"command": "pytest"}, "error": "ImportError"}})))
+        con.commit()
+        con.close()
+
+        # Alma
+        al_dir = pathlib.Path(self.env_patch["ALMA_DATA_DIR"])
+        al_dir.mkdir(parents=True)
+        con = sqlite3.connect(al_dir / "chat_threads.db")
+        con.execute("CREATE TABLE workspaces (id TEXT, path TEXT, name TEXT)")
+        con.execute("CREATE TABLE chat_threads (id TEXT, title TEXT, workspace_id TEXT, updated_at TEXT)")
+        con.execute("CREATE TABLE chat_messages (id TEXT, thread_id TEXT, message TEXT, timestamp TEXT)")
+        con.execute("CREATE TABLE thread_briefs (thread_id TEXT, brief TEXT, updated_at TEXT)")
+        con.execute("CREATE TABLE agent_handoffs (id TEXT, status TEXT, packet TEXT, created_at TEXT)")
+        con.execute("INSERT INTO workspaces VALUES ('ws1', ?, 'myproj')", (str(self.project),))
+        con.execute("INSERT INTO chat_threads VALUES ('alma-t1', 'Alma 研发任务', 'ws1', '2026-11-27T09:00:00Z')")
+        con.execute("INSERT INTO thread_briefs VALUES ('alma-t1', 'Alma 原生简报：推进交接协议', '2026-11-27T09:00:00Z')")
+        u_msg = {"role": "user", "parts": [{"type": "text", "text": "在 Alma 里接着做 baton 升级"}]}
+        a_msg = {"role": "assistant", "parts": [
+            {"type": "reasoning", "text": "secret thought"},
+            {"type": "text", "text": "先编辑 lib/baton_core.py"},
+            {"type": "tool-Bash", "toolCallId": "tb1", "input": {"command": "pytest -q"}, "output": {"exitCode": 1, "stderr": "SyntaxError"}, "state": "output-error"},
+            {"type": "tool-Edit", "toolCallId": "te1", "input": {"file_path": "lib/baton_core.py"}, "output": "ok", "state": "output-available"},
+        ]}
+        con.execute("INSERT INTO chat_messages VALUES ('m1', 'alma-t1', ?, '2026-11-27T08:55:00Z')", (json.dumps(u_msg, ensure_ascii=False),))
+        con.execute("INSERT INTO chat_messages VALUES ('m2', 'alma-t1', ?, '2026-11-27T08:56:00Z')", (json.dumps(a_msg, ensure_ascii=False),))
+        con.commit()
+        con.close()
+
+        # OpenBot
+        ob_dir = pathlib.Path(self.env_patch["OPENBOT_DATA_DIR"])
+        ob_dir.mkdir(parents=True)
+        con = sqlite3.connect(ob_dir / "openbot.db")
+        con.execute("CREATE TABLE projection_agents (agent_id TEXT, thread_id TEXT, model TEXT, agent_json TEXT)")
+        con.execute("CREATE TABLE projection_threads (thread_id TEXT, agent_id TEXT, title TEXT, updated_at TEXT)")
+        con.execute("CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, turn_id TEXT, author TEXT, status TEXT, item_type TEXT, created_at TEXT, ordinal INT, message_json TEXT)")
+        con.execute("CREATE TABLE projection_provider_sessions (id TEXT, thread_id TEXT, provider TEXT, external_session_id TEXT, state TEXT)")
+        con.execute("INSERT INTO projection_agents VALUES ('ag1', 'ob-t1', 'omp/model', ?)", (json.dumps({"workspacePath": str(self.project), "name": "DevBot"}),))
+        con.execute("INSERT INTO projection_threads VALUES ('ob-t1', 'ag1', 'OpenBot 接力线程', '2026-11-27T09:10:00Z')")
+        con.execute("INSERT INTO projection_provider_sessions VALUES ('ps1', 'ob-t1', 'opencode', 'oc-sess-1', 'active')")
+        con.execute("INSERT INTO projection_thread_messages VALUES ('ob-t1', 'om1', 't1', 'user', 'completed', NULL, '2026-11-27T09:05:00Z', 1, ?)", (json.dumps({"text": "OpenBot 开始测试验证"}),))
+        con.execute("INSERT INTO projection_thread_messages VALUES ('ob-t1', 'om2', 't1', 'assistant', 'completed', 'plan', '2026-11-27T09:06:00Z', 2, ?)", (json.dumps({"text": "计划：1. 跑单测 2. 查日志"}),))
+        con.execute("INSERT INTO projection_thread_messages VALUES ('ob-t1', 'om3', 't1', 'assistant', 'completed', 'final_answer', '2026-11-27T09:07:00Z', 3, ?)", (json.dumps({"text": "已跑完第一轮检查"}),))
+        con.commit()
+        con.close()
+
+    def test_discover_and_load_all_nine_tools(self):
+        self._create_claude_fixture()
+        self._create_codex_fixture()
+        self._create_grok_fixture()
+        self._create_pi_and_omp_fixtures()
+        self._create_sqlite_tool_fixtures()
+
+        sessions = bt.discover_sessions(self.project, limit=50)
+        found_tools = {s.tool for s in sessions}
+        self.assertEqual(found_tools, set(bt.SUPPORTED_TOOLS))
+
+        # 1. Claude: compaction + failed tool call
+        cc = bt.load_transcript("claude", "cc-sess-1", self.project)
+        self.assertTrue(any("重构 JWT" in t.text for t in cc.turns if t.role == "user"))
+        self.assertTrue(any(tc.status == "error" for t in cc.turns for tc in t.tool_calls))
+        cc_post_compact = bt.distill_transcript(cc, since_compact=True)
+        self.assertEqual(len(cc_post_compact["user_spine"]), 1)
+        self.assertIn("不要修改公开参数顺序", cc_post_compact["user_spine"][0]["text"])
+
+        # 2. Codex: turn_aborted + failed shell
+        cx = bt.load_transcript("codex", "codex-sess-1", self.project)
+        self.assertTrue(cx.loss.source_aborted)
+        cx_d = bt.distill_transcript(cx)
+        self.assertTrue(len(cx_d["failures"]) >= 1)
+
+        # 3. Grok: encrypted reasoning counted in loss + summary recap
+        gk = bt.load_transcript("grok", "grok-sess-1", self.project)
+        self.assertEqual(gk.loss.encrypted_reasoning_blocks, 1)
+        self.assertIn("MCP schema", gk.recap)
+
+        # 4. Pi: tree branch pruning drops abandoned node
+        pi_t = bt.load_transcript("pi", "pi-sess-1", self.project)
+        all_pi_text = "\n".join(t.text for t in pi_t.turns)
+        self.assertNotIn("被放弃的错误方案", all_pi_text)
+        self.assertIn("采用正确方案", all_pi_text)
+        self.assertTrue(any(tc.status == "error" for t in pi_t.turns for tc in t.tool_calls))
+
+        # 5. OMP: tree + history.db recap
+        omp_t = bt.load_transcript("omp", "omp-sess-1", self.project)
+        self.assertIn("hooks 改造", omp_t.recap)
+        self.assertTrue(any("hooks 集成" in t.text for t in omp_t.turns))
+
+        # 6. Antigravity
+        ag_t = bt.load_transcript("antigravity", "ag-conv-1", self.project)
+        self.assertTrue(any("antigravity hook" in t.text for t in ag_t.turns))
+
+        # 7. OpenCode v2
+        oc_t = bt.load_transcript("opencode", "oc-sess-1", self.project)
+        self.assertTrue(any("opencode 加解析器" in t.text for t in oc_t.turns))
+        self.assertTrue(any(tc.status == "error" for t in oc_t.turns for tc in t.tool_calls))
+
+        # 8. Alma: thread_brief + failed tool-Bash + touched file from tool-Edit
+        al_t = bt.load_transcript("alma", "alma-t1", self.project)
+        self.assertIn("Alma 原生简报", al_t.recap)
+        al_d = bt.distill_transcript(al_t)
+        self.assertTrue(len(al_d["failures"]) >= 1)
+        self.assertIn("lib/baton_core.py", al_d["touched_files"])
+
+        # 9. OpenBot: plan + final_answer + provider lineage
+        ob_t = bt.load_transcript("openbot", "ob-t1", self.project)
+        self.assertTrue(any("OpenBot 开始测试验证" in t.text for t in ob_t.turns))
+        self.assertIn("oc-sess-1", json.dumps(ob_t.metadata))
+
+    def test_distill_budget_before_user_and_query_transcript(self):
+        turns = []
+        for i in range(1, 16):
+            turns.append(bt.CanonicalTurn(turn=i * 2 - 1, role="user", ts=f"2026-11-27T08:{i:02d}:00Z", tool_source="claude", text=f"用户指令 #{i}"))
+            tc = []
+            if i == 3:
+                tc.append(bt.CanonicalToolCall(id="e1", name="Bash", input_summary="pytest", files=["a.py"], status="error", exit_code=1, error_excerpt="BoomError"))
+            turns.append(bt.CanonicalTurn(turn=i * 2, role="assistant", ts=f"2026-11-27T08:{i:02d}:30Z", tool_source="claude", text=f"助手回复 #{i}", tool_calls=tc))
+        tr = bt.CanonicalTranscript(tool="claude", session_id="s-big", cwd=str(self.project), source_path="/tmp/s.jsonl", turns=turns)
+
+        d_min = bt.distill_transcript(tr, budget="minimal")
+        d_std = bt.distill_transcript(tr, budget="standard")
+        self.assertLess(len(d_min["recent_turns"]), len(d_std["recent_turns"]))
+        # User spine and failures are always preserved even in minimal budget
+        self.assertEqual(len(d_min["user_spine"]), 15)
+        self.assertEqual(len(d_min["failures"]), 1)
+
+        # before_user=4 slices before 4th user message (keeps user #1..#3)
+        d_cut = bt.distill_transcript(tr, before_user=4)
+        self.assertEqual(len(d_cut["user_spine"]), 3)
+
+        # query_transcript on JSONL
+        out_jsonl = self.root / "transcript.jsonl"
+        bt.write_canonical_transcript_jsonl(tr, out_jsonl)
+        hits = bt.query_transcript(out_jsonl, search="指令 #12")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["turn"], 23)
+        fails = bt.query_transcript(out_jsonl, failures_only=True)
+        self.assertEqual(len(fails), 1)
+        self.assertEqual(fails[0]["turn"], 6)
+        users = bt.query_transcript(out_jsonl, user_only=True, tail=2)
+        self.assertEqual([u["text"] for u in users], ["用户指令 #14", "用户指令 #15"])
+
+    def test_audit_regressions_quoted_redaction_and_real_schemas(self):
+        # 1. Quoted credentials redacted while preserving JSON/quote wrappers
+        raw = 'secret: "my_super_secret_token_value"\nCOOKIE="session_id=abcdef1234567890; path=/"\n'
+        red = bt.redact_unbounded(raw)
+        self.assertNotIn("my_super_secret_token_value", red)
+        self.assertNotIn("abcdef1234567890", red)
+        self.assertIn('"[REDACTED]"', red)
+
+        # 2. Broken symlink and subagents/*.jsonl do not break Claude discovery
+        with tempfile.TemporaryDirectory(prefix="baton-reg-") as tmp:
+            root = pathlib.Path(tmp)
+            proj = (root / "proj").resolve()
+            proj.mkdir()
+            cc_dir = root / "cc"
+            pdir = cc_dir / "projects" / "-proj"
+            (pdir / "subagents").mkdir(parents=True)
+            (pdir / "broken.jsonl").symlink_to(root / "does-not-exist.jsonl")
+            (pdir / "subagents" / "sub1.jsonl").write_text(
+                json.dumps({"type": "user", "sessionId": "sub1", "cwd": str(proj), "message": {"role": "user", "content": "sub"}}) + "\n",
+                encoding="utf-8",
+            )
+            (pdir / "main1.jsonl").write_text(
+                json.dumps({"type": "user", "sessionId": "main1", "cwd": str(proj), "message": {"role": "user", "content": "主会话"}}) + "\n",
+                encoding="utf-8",
+            )
+
+            # Grok real type=tool_result + exit: 1 + updates.jsonl aborted + summary.json title
+            from urllib.parse import quote
+            gk_dir = root / "grok"
+            sdir = gk_dir / "sessions" / quote(str(proj), safe="") / "gk-1"
+            sdir.mkdir(parents=True)
+            (sdir / "prompt_context.json").write_text(json.dumps({"working_directory": str(proj)}), encoding="utf-8")
+            (sdir / "summary.json").write_text(json.dumps({"session_summary": "Grok 修复标题"}), encoding="utf-8")
+            (sdir / "chat_history.jsonl").write_text("\n".join([
+                json.dumps({"type": "user", "content": "跑一下单测"}),
+                json.dumps({"type": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "run_terminal_command", "arguments": "{\"command\":\"pytest\"}"}]}),
+                json.dumps({"type": "tool_result", "tool_call_id": "c1", "content": "exit: 1\nAssertionError: boom"}),
+            ]) + "\n", encoding="utf-8")
+            (sdir / "updates.jsonl").write_text(
+                json.dumps({"params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "未落盘尾巴"}}}}) + "\n",
+                encoding="utf-8",
+            )
+            con = sqlite3.connect(gk_dir / "sessions" / "session_search.sqlite")
+            con.execute("CREATE TABLE session_docs (session_id TEXT, cwd TEXT, updated_at TEXT, title TEXT, content TEXT, content_hash TEXT)")
+            con.execute("INSERT INTO session_docs VALUES ('gk-1', ?, '2026-11-27T10:00:00Z', '', 'c', 'h')", (str(proj),))
+            con.commit()
+            con.close()
+
+            # Antigravity binary raw_summary BLOB & empty FTS warning
+            ag_dir = root / "ag"
+            ag_dir.mkdir()
+            con = sqlite3.connect(ag_dir / "conversation_summaries.db")
+            con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count INT, last_modified_time TEXT, workspace_uris TEXT, raw_summary BLOB)")
+            con.execute("CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INT, user_body TEXT, agent_body TEXT)")
+            con.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)", ("ag-blob", "AG Blob", "clean preview text", 2, "2026-11-27T10:00:00Z", json.dumps([f"file://{proj}"]), b"\n\x05proto\xff\xfe"))
+            con.commit()
+            con.close()
+
+            # OpenBot :thought commentary filtered + projection_turns aborted
+            ob_dir = root / "ob"
+            ob_dir.mkdir()
+            con = sqlite3.connect(ob_dir / "openbot.db")
+            con.execute("CREATE TABLE projection_agents (agent_id TEXT, thread_id TEXT, model TEXT, agent_json TEXT)")
+            con.execute("CREATE TABLE projection_threads (thread_id TEXT, agent_id TEXT, title TEXT, updated_at TEXT)")
+            con.execute("CREATE TABLE projection_turns (turn_id TEXT, thread_id TEXT, status TEXT)")
+            con.execute("CREATE TABLE projection_thread_activities (activity_id TEXT, thread_id TEXT, activity_type TEXT)")
+            con.execute("CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, turn_id TEXT, author TEXT, status TEXT, item_type TEXT, created_at TEXT, ordinal INT, message_json TEXT)")
+            con.execute("INSERT INTO projection_agents VALUES ('a1', 'ob-1', 'm', ?)", (json.dumps({"workspacePath": str(proj)}),))
+            con.execute("INSERT INTO projection_threads VALUES ('ob-1', 'a1', 'OB Thread', '2026-11-27T10:00:00Z')")
+            con.execute("INSERT INTO projection_turns VALUES ('t1', 'ob-1', 'interrupted')")
+            con.execute("INSERT INTO projection_thread_activities VALUES ('act1', 'ob-1', 'turn.started')")
+            con.execute("INSERT INTO projection_thread_messages VALUES ('ob-1', 't1:thought', 't1', 'assistant', 'completed', 'commentary', '2026-11-27T10:00:00Z', 1, ?)", (json.dumps({"text": "SECRET INTERNAL THOUGHT"}),))
+            con.execute("INSERT INTO projection_thread_messages VALUES ('ob-1', 't1:assistant', 't1', 'assistant', 'completed', 'final_answer', '2026-11-27T10:00:01Z', 2, ?)", (json.dumps({"text": "Final visible answer"}),))
+            con.commit()
+            con.close()
+
+            # OMP __advisor.jsonl/changes.jsonl excluded + custom_message preserved
+            omp_dir = root / "omp" / "agent" / "sessions" / "-proj"
+            omp_dir.mkdir(parents=True)
+            (omp_dir / "__advisor.jsonl").write_text(json.dumps({"type": "title", "title": "adv"}) + "\n", encoding="utf-8")
+            (omp_dir / "changes.jsonl").write_text(json.dumps({"type": "change", "tool": "write"}) + "\n", encoding="utf-8")
+            (omp_dir / "2026-11-27T10-00-00Z_omp-c1.jsonl").write_text("\n".join([
+                json.dumps({"type": "session", "id": "omp-c1", "cwd": str(proj)}),
+                json.dumps({"type": "custom_message", "id": "cm1", "parentId": None, "customType": "note", "content": [{"type": "text", "text": "自定义指令保留"}]}),
+            ]) + "\n", encoding="utf-8")
+
+            # Alma agent_handoffs + dangling tool + OpenCode todo + pending tool
+            al_dir = root / "alma"
+            al_dir.mkdir()
+            con = sqlite3.connect(al_dir / "chat_threads.db")
+            con.execute("CREATE TABLE workspaces (id TEXT, path TEXT)")
+            con.execute("CREATE TABLE chat_threads (id TEXT, title TEXT, workspace_id TEXT, updated_at TEXT)")
+            con.execute("CREATE TABLE chat_messages (id TEXT, thread_id TEXT, message TEXT, timestamp TEXT)")
+            con.execute("CREATE TABLE agent_missions (id TEXT, thread_id TEXT)")
+            con.execute("CREATE TABLE agent_handoffs (id TEXT, mission_id TEXT, status TEXT, packet TEXT, created_at TEXT)")
+            con.execute("INSERT INTO workspaces VALUES ('w1', ?)", (str(proj),))
+            con.execute("INSERT INTO chat_threads VALUES ('al-1', 'Alma T', 'w1', '2026-11-27T10:00:00Z')")
+            con.execute("INSERT INTO agent_missions VALUES ('mis1', 'al-1')")
+            con.execute("INSERT INTO agent_handoffs VALUES ('ah1', 'mis1', 'completed', ?, '2026-11-27T10:00:00Z')", (json.dumps({"goal": "交付交接包"}),))
+            con.execute("INSERT INTO chat_messages VALUES ('m1', 'al-1', ?, '2026-11-27T10:00:00Z')", (json.dumps({"role": "assistant", "parts": [{"type": "tool-Bash", "toolCallId": "tb", "input": {"command": "sleep 9"}, "state": "input-streaming"}]}),))
+            con.commit()
+            con.close()
+
+            oc_dir = root / "oc"
+            oc_dir.mkdir()
+            con = sqlite3.connect(oc_dir / "opencode.db")
+            con.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT, path TEXT, title TEXT, time_created INT, time_updated INT)")
+            con.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INT, time_created INT, time_updated INT, data TEXT)")
+            con.execute("CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INT, type TEXT, call_id TEXT, time_created INT, time_updated INT, data TEXT)")
+            con.execute("CREATE TABLE todo (session_id TEXT, content TEXT, status TEXT, priority TEXT, position INT, time_created INT, time_updated INT)")
+            con.execute("INSERT INTO session_v2 VALUES ('oc-1', ?, '', 'OC Todo', 1795520200000, 1795520260000)", (str(proj),))
+            con.execute("INSERT INTO session_message VALUES ('m1', 'oc-1', 'assistant', 1, 1795520201000, 1795520201000, '{}')")
+            con.execute("INSERT INTO session_part VALUES ('m1', 'oc-1', 0, 'tool', 'c1', 1795520202000, 1795520202000, ?)", (json.dumps({"name": "bash", "state": {"status": "running", "input": {"command": "make"}}}),))
+            con.execute("INSERT INTO todo VALUES ('oc-1', '补全集成测试', 'pending', 'high', 0, 1795520200000, 1795520200000)")
+            con.commit()
+            con.close()
+
+            old_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "GROK_HOME", "ANTIGRAVITY_HOME", "OPENBOT_DATA_DIR", "OMP_HOME", "ALMA_DATA_DIR", "OPENCODE_DATA_HOME")}
+            os.environ.update({
+                "CLAUDE_CONFIG_DIR": str(cc_dir),
+                "GROK_HOME": str(gk_dir),
+                "ANTIGRAVITY_HOME": str(ag_dir),
+                "OPENBOT_DATA_DIR": str(ob_dir),
+                "OMP_HOME": str(root / "omp"),
+                "ALMA_DATA_DIR": str(al_dir),
+                "OPENCODE_DATA_HOME": str(oc_dir),
+            })
+            try:
+                cc_list = bt.discover_sessions(proj, tools=["claude"], limit=10)
+                self.assertEqual([s.session_id for s in cc_list], ["main1"])
+
+                gk_list = bt.discover_sessions(proj, tools=["grok"], limit=10)
+                self.assertEqual(gk_list[0].title, "Grok 修复标题")
+                gk_tr = bt.load_transcript("grok", "gk-1", proj)
+                self.assertTrue(gk_tr.loss.source_aborted)
+                self.assertTrue(any(tc.status == "error" and tc.exit_code == 1 for t in gk_tr.turns for tc in t.tool_calls))
+                self.assertTrue(any("未落盘尾巴" in t.text for t in gk_tr.turns))
+
+                ag_tr = bt.load_transcript("antigravity", "ag-blob", proj)
+                self.assertEqual(ag_tr.recap, "clean preview text")
+                self.assertFalse(ag_tr.recap.startswith("b'"))
+                self.assertTrue(any("no FTS" in w for w in ag_tr.loss.warnings))
+
+                ob_tr = bt.load_transcript("openbot", "ob-1", proj)
+                self.assertTrue(ob_tr.loss.source_aborted)
+                self.assertEqual(ob_tr.loss.omitted_reasoning_blocks, 1)
+                self.assertNotIn("SECRET INTERNAL THOUGHT", "\n".join(t.text for t in ob_tr.turns))
+                self.assertIn("Final visible answer", "\n".join(t.text for t in ob_tr.turns))
+
+                omp_list = bt.discover_sessions(proj, tools=["omp"], limit=10)
+                self.assertEqual([s.session_id for s in omp_list], ["omp-c1"])
+                omp_tr = bt.load_transcript("omp", "omp-c1", proj)
+                self.assertTrue(any("自定义指令保留" in t.text for t in omp_tr.turns))
+
+                al_tr = bt.load_transcript("alma", "al-1", proj)
+                self.assertEqual(al_tr.loss.dangling_tool_calls, 1)
+                self.assertIn("交付交接包", json.dumps(al_tr.metadata, ensure_ascii=False))
+
+                oc_tr = bt.load_transcript("opencode", "oc-1", proj)
+                self.assertEqual(oc_tr.loss.dangling_tool_calls, 1)
+                self.assertIn("补全集成测试", json.dumps(oc_tr.metadata, ensure_ascii=False))
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # 3. truncated_tool_outputs counted in distilled loss without mutating transcript.loss
+        big_err = "E" * 2000
+        tr_err = bt.CanonicalTranscript(
+            tool="claude", session_id="s-err", cwd=str(self.project), source_path="/tmp/x",
+            turns=[bt.CanonicalTurn(
+                turn=1, role="assistant", ts="2026-11-27T10:00:00Z", tool_source="claude", text="err",
+                tool_calls=[bt.CanonicalToolCall(id="1", name="Bash", status="error", error_excerpt=big_err)],
+            )],
+        )
+        d_err = bt.distill_transcript(tr_err, budget="minimal")
+        self.assertEqual(d_err["loss_accounting"]["truncated_tool_outputs"], 1)
+        self.assertEqual(tr_err.loss.truncated_tool_outputs, 0)
+        self.assertIn("truncated", d_err["failures"][0]["error"])
+
+        # 4. redact_unbounded handles JSON key-value pairs and JSON-escaped quotes, and redacts metadata
+        sec_a = "my_super_" + "secret_1234"
+        sec_b = "abc_secret_" + "xyz_999"
+        sec_c = "raw_json_" + "secret_1234"
+        sec_d = "raw_json_" + "pw_5678"
+        sec_e = "sk-ant-" + "secret1234567890abcd"
+        escaped_json = json.dumps({
+            "cmd": f'API_KEY="{sec_a}" token="{sec_b}"',
+            "api_key": sec_c,
+            "password": sec_d,
+        })
+        red = bt.redact_unbounded(escaped_json)
+        self.assertNotIn(sec_a, red)
+        self.assertNotIn(sec_b, red)
+        self.assertNotIn(sec_c, red)
+        self.assertNotIn(sec_d, red)
+        tr_meta = bt.CanonicalTranscript(
+            tool="opencode", session_id="s-meta", cwd=str(self.project), source_path="/tmp/oc.db",
+            metadata={"todos": [{"content": f"deploy {sec_e}", "status": "pending"}]},
+        )
+        d_meta = bt.distill_transcript(tr_meta)
+        self.assertNotIn(sec_e, json.dumps(d_meta["metadata"]))
+
+        # 5. Codex skips boilerplate title & parses custom_tool_call / tool_search_call; Claude skips subagents & matches sessionId
+        old_env2 = {k: os.environ.get(k) for k in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_DATA_HOME")}
+        try:
+            cx_root = self.root / "cx_custom"
+            cx_dir = cx_root / "sessions" / "2026" / "11" / "27"
+            cx_dir.mkdir(parents=True)
+            (cx_dir / "rollout-custom.jsonl").write_text("\n".join([
+                json.dumps({"type": "session_meta", "payload": {"id": "cx-custom-1", "cwd": str(self.project)}}),
+                json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "# AGENTS.md instructions\n<INSTRUCTIONS>\nfoo\n</INSTRUCTIONS>"}}),
+                json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "真正的用户需求：修复认证回归"}}),
+                json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": "*** Begin Patch\n*** Update File: lib/baton_core.py\n@@\n"}}),
+                json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": "Exit code: 1\nPatch failed"}}),
+                json.dumps({"type": "response_item", "payload": {"type": "tool_search_call", "call_id": "c2", "status": "completed", "arguments": {"query": "baton"}}}),
+            ]) + "\n", encoding="utf-8")
+
+            cc_root = self.root / "cc_custom"
+            sub_dir = cc_root / "projects" / "-p" / "subagents"
+            sub_dir.mkdir(parents=True)
+            (sub_dir / "agent-1.jsonl").write_text(json.dumps({"type": "user", "sessionId": "cc-real-9", "cwd": str(self.project), "message": {"role": "user", "content": "subagent leak"}}) + "\n")
+            (cc_root / "projects" / "-p" / "weird_filename.jsonl").write_text(json.dumps({"type": "user", "sessionId": "cc-real-9", "cwd": str(self.project), "message": {"role": "user", "content": "主会话内容"}}) + "\n")
+
+            oc_root = self.root / "oc_legacy"
+            oc_root.mkdir(parents=True)
+            con = sqlite3.connect(oc_root / "opencode.db")
+            con.execute("CREATE TABLE session (id TEXT, directory TEXT, path TEXT, title TEXT, time_updated INT)")
+            con.execute("CREATE TABLE message (id TEXT, session_id TEXT, time_created INT, data TEXT)")
+            con.execute("CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INT, data TEXT)")
+            con.execute("INSERT INTO session VALUES ('oc-leg-1', ?, '', 'Legacy', 1795520200000)", (str(self.project),))
+            con.execute("INSERT INTO message VALUES ('m1', 'oc-leg-1', 1795520201000, ?)", (json.dumps({"role": "user"}),))
+            con.execute("INSERT INTO part VALUES ('p1', 'm1', 'oc-leg-1', 1795520201000, ?)", (json.dumps({"type": "text", "text": "旧版消息"}),))
+            con.execute("INSERT INTO message VALUES ('m2', 'oc-leg-1', 1795520202000, ?)", (json.dumps({"role": "assistant"}),))
+            con.execute("INSERT INTO part VALUES ('p2', 'm2', 'oc-leg-1', 1795520202000, ?)", (json.dumps({"type": "tool", "tool": "bash", "state": {"status": "completed", "input": {"command": "pytest"}, "output": "Exit code: 2\nBoom"}}),))
+            con.commit()
+            con.close()
+
+            os.environ["CODEX_HOME"] = str(cx_root)
+            os.environ["CLAUDE_CONFIG_DIR"] = str(cc_root)
+            os.environ["OPENCODE_DATA_HOME"] = str(oc_root)
+            cx_tr = bt.load_transcript("codex", "cx-custom-1", self.project)
+            self.assertEqual(cx_tr.title, "真正的用户需求：修复认证回归")
+            self.assertEqual(len([tc for t in cx_tr.turns for tc in t.tool_calls]), 2)
+            self.assertIn("lib/baton_core.py", bt.distill_transcript(cx_tr)["touched_files"])
+            cc_tr = bt.load_transcript("claude", "cc-real-9", self.project)
+            self.assertIsNotNone(cc_tr)
+            self.assertIn("主会话内容", cc_tr.turns[0].text)
+            oc_leg = bt.load_transcript("opencode", "oc-leg-1", self.project)
+            self.assertEqual(oc_leg.turns[1].tool_calls[0].status, "error")
+            self.assertEqual(oc_leg.turns[1].tool_calls[0].exit_code, 2)
+        finally:
+            for k, v in old_env2.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_adversarial_transcript_regressions(self):
+        # 1. C2: sqlite_readonly never creates -wal/-shm sidecars in source dir & rejects missing db
+        with self.assertRaises(sqlite3.OperationalError):
+            with bt.sqlite_readonly(self.root / "missing.db"):
+                pass
+        wal_dir = self.root / "wal_ro_test"
+        wal_dir.mkdir()
+        wal_db = wal_dir / "ext.db"
+        con = sqlite3.connect(wal_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE t (x TEXT)")
+        con.execute("INSERT INTO t VALUES ('hello-wal')")
+        con.commit()
+        con.close()
+        # Clean sidecars so only ext.db remains in WAL header mode
+        for suf in ("-wal", "-shm"):
+            p = pathlib.Path(str(wal_db) + suf)
+            if p.exists():
+                p.unlink()
+        before_entries = sorted(p.name for p in wal_dir.iterdir())
+        with bt.sqlite_readonly(wal_db) as rcon:
+            self.assertEqual(rcon.execute("SELECT x FROM t").fetchone()[0], "hello-wal")
+        after_entries = sorted(p.name for p in wal_dir.iterdir())
+        self.assertEqual(before_entries, after_entries)
+
+        # 2. C3: dict-key redaction, redact-before-truncate, truncated PEM, Basic, URL creds, no prose false positive
+        raw_sec = "myval_" + "supersecret9999"
+        red_dict = bt._redact_value({"api_key": raw_sec, "normal": "The token: represents auth state"})
+        self.assertEqual(red_dict["api_key"], "[REDACTED]")
+        self.assertEqual(red_dict["normal"], "The token: represents auth state")
+        basic_str = "Authorization: Bas" + "ic dXNlcjpwYXNzMTIz"
+        url_str = "https://admin:" + "s3cr3tp4ss@db.example.com/app"
+        trunc_pem = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEowIBAAKCAQEAtruncated"
+        self.assertNotIn("dXNlcjpwYXNzMTIz", bt.redact_unbounded(basic_str))
+        self.assertNotIn("s3cr3tp4ss", bt.redact_unbounded(url_str))
+        self.assertNotIn("MIIEowIBAAKCAQEA", bt.redact_unbounded(trunc_pem))
+        long_cmd = "echo " + ("a" * 285) + " API_KEY=" + raw_sec + " tail"
+        self.assertNotIn(raw_sec, bt._summarize_tool_input({"command": long_cmd}))
+
+        # 3. H12: shell error detection skips Read tool, parses JSON exit_code on Bash
+        self.assertEqual(bt._detect_shell_error("exit_code: 1", "Read"), (False, None))
+        self.assertEqual(bt._detect_shell_error('{"metadata": {"exit_code": 2}, "output": "fail"}', "Bash"), (True, 2))
+
+        # 4. H13: iter_jsonl_safe skips oversized lines safely; query_transcript reads large canonical lines
+        big_fp = self.root / "oversized.jsonl"
+        big_fp.write_text('{"a": "' + ("x" * 2048) + '"}\n{"ok": 1}\n', encoding="utf-8")
+        loss_big = bt.LossAccounting()
+        rows_big = list(bt.iter_jsonl_safe(big_fp, loss_big, max_line_bytes=256))
+        self.assertEqual(rows_big, [{"ok": 1}])
+        self.assertEqual(loss_big.oversized_lines, 1)
+        tr_large = bt.CanonicalTranscript(
+            tool="claude", session_id="large-1", cwd=str(self.project), source_path="/tmp/l",
+            turns=[bt.CanonicalTurn(turn=1, role="user", ts="2026-11-27T10:00:00Z", tool_source="claude", text="Z" * (bt.MAX_JSONL_LINE_BYTES + 100))],
+        )
+        tr_out = self.root / "canonical_large.jsonl"
+        bt.write_canonical_transcript_jsonl(tr_large, tr_out)
+        self.assertEqual(len(bt.query_transcript(tr_out, search="ZZZ")), 1)
+
+        # 5. H14 & M14: Pi/OMP branch_summary leaf + compaction recap + cycle fallback; timestamp/path normalization
+        self.assertEqual(bt.normalize_timestamp(True), "")
+        self.assertTrue(bt.normalize_timestamp(1795520000000000).startswith("2026-"))
+        self.assertIsNone(bt.normalize_path("relative/path"))
+        pi_cyc = self.root / "pi_cyc.jsonl"
+        pi_cyc.write_text("\n".join([
+            json.dumps({"type": "session", "id": "pi-c1", "cwd": str(self.project)}),
+            json.dumps({"type": "message", "id": "n1", "parentId": "n2", "message": {"role": "user", "content": "cycle msg"}}),
+            json.dumps({"type": "compaction", "id": "n2", "parentId": "n1", "summary": "compaction recap text"}),
+            json.dumps({"type": "branch_summary", "id": "n3", "parentId": "n2", "summary": "branch kept"}),
+        ]) + "\n", encoding="utf-8")
+        tr_cyc = bt._load_tree_jsonl("pi", self.root, str(pi_cyc))
+        self.assertEqual(tr_cyc.recap, "compaction recap text")
+        self.assertTrue(any("cycle" in w for w in tr_cyc.loss.warnings))
+        self.assertTrue(any("branch kept" in t.text for t in tr_cyc.turns))
+
+        # 6. OpenCode schema without `path` column + legacy time.compacted after message
+        old_oc = os.environ.get("OPENCODE_DATA_HOME")
+        try:
+            oc_min = self.root / "oc_min"
+            oc_min.mkdir()
+            con = sqlite3.connect(oc_min / "opencode.db")
+            con.execute("CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_updated INT)")
+            con.execute("CREATE TABLE message (id TEXT, session_id TEXT, time_created INT, data TEXT)")
+            con.execute("CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INT, data TEXT)")
+            con.execute("INSERT INTO session VALUES ('oc-min-1', ?, 'Minimal', 1795520200000)", (str(self.project),))
+            con.execute("INSERT INTO message VALUES ('m1', 'oc-min-1', 1795520201000, ?)", (json.dumps({"role": "user", "time": {"compacted": 1795520201500}}),))
+            con.execute("INSERT INTO part VALUES ('p1', 'm1', 'oc-min-1', 1795520201000, ?)", (json.dumps({"type": "text", "text": "old compacted turn"}),))
+            con.execute("INSERT INTO message VALUES ('m2', 'oc-min-1', 1795520202000, ?)", (json.dumps({"role": "user"}),))
+            con.execute("INSERT INTO part VALUES ('p2', 'm2', 'oc-min-1', 1795520202000, ?)", (json.dumps({"type": "text", "text": "fresh after compact"}),))
+            con.commit()
+            con.close()
+            os.environ["OPENCODE_DATA_HOME"] = str(oc_min)
+            tr_oc = bt.load_transcript("opencode", "oc-min-1", self.project)
+            self.assertIsNotNone(tr_oc)
+            sliced = bt.slice_turns(tr_oc.turns, since_compact=True)
+            self.assertEqual([t.text for t in sliced], ["fresh after compact"])
+        finally:
+            if old_oc is None:
+                os.environ.pop("OPENCODE_DATA_HOME", None)
+            else:
+                os.environ["OPENCODE_DATA_HOME"] = old_oc
+
+
+if __name__ == "__main__":
+    unittest.main()

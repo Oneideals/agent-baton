@@ -41,6 +41,15 @@ class EvalSuiteTests(unittest.TestCase):
         report = json.loads(r.stdout)
         self.assertFalse(report["passed"])
 
+    def test_baton_eval_subcommand_forwards_to_evaluator(self):
+        r = subprocess.run(
+            [str(BATON), "eval", "--json", "--only", "recall"],
+            cwd=self.home, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads(r.stdout)
+        self.assertTrue(report["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,22 +21,95 @@ case "$TOOL" in
   *) TOOL=claude ;;
 esac
 
-BATON="$HOME/.local/bin/baton"
+BATON="${BATON_BIN:-$HOME/.local/bin/baton}"
 [ -x "$BATON" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
 CWD="${CLAUDE_PROJECT_DIR:-$PWD}"
 ROOT="$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null || true)"
 
-# status 放在 recall 之前:若下游再截断,先丢掉的是价值较低的记忆而非租约状态。
+# status + pending handoffs 放在 recall 之前:若下游再截断,先丢掉的是价值较低的记忆而非租约与待接力任务。
 if [ -n "$ROOT" ]; then
+  PENDING_BLOCK="$("$BATON" pickup --project "$ROOT" --tool "$TOOL" --json 2>/dev/null | python3 -c '
+import json, shlex, sys
+try:
+    items = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if not isinstance(items, list) or not items:
+    sys.exit(0)
+tool_arg = sys.argv[1]
+lines = []
+for h in items[:3]:
+    hid = h.get("handoff_id", "")
+    src = h.get("tool", "")
+    acct = ("/" + h["from_account"]) if h.get("from_account") else ""
+    ws = h.get("workstream", "default")
+    mode = str(h.get("mode", "handoff")).upper()
+    to_t = h.get("to_tool", "any")
+    summary = h.get("summary", "")
+    md = h.get("handoff_md_path", "")
+    proj = h.get("project", ".")
+    lines.append(f"- [{mode}] {hid} ({src}{acct} -> {to_t}, ws={ws}): {summary}")
+    if md:
+        lines.append(f"  Brief: {md}")
+    lines.append(f"  接力命令: baton resume {shlex.quote(str(proj))} --tool {shlex.quote(str(tool_arg))} --handoff-id {shlex.quote(str(hid))}")
+print("\n".join(lines))
+' "$TOOL" 2>/dev/null || true)"
+
+  RESCUE_HINT=""
+  if [ -z "$PENDING_BLOCK" ]; then
+    RESCUE_HINT="$(BATON_CMD="$BATON" ROOT_DIR="$ROOT" TOOL_NAME="$TOOL" python3 -c '
+import datetime, json, os, shlex, subprocess
+baton, root, tool = os.environ["BATON_CMD"], os.environ["ROOT_DIR"], os.environ["TOOL_NAME"]
+try:
+    st = json.loads(subprocess.run([baton, "status", root, "--json"], capture_output=True, text=True, timeout=6).stdout or "{}")
+except Exception:
+    st = {}
+dirty = (st.get("git") or {}).get("state") == "dirty"
+leases = st.get("active_leases") or []
+expired = st.get("expired_leases") or []
+if not (dirty or leases or expired):
+    raise SystemExit(0)
+try:
+    sess = json.loads(subprocess.run([baton, "sessions", root, "--limit", "5", "--json"], capture_output=True, text=True, timeout=6).stdout or "[]")
+except Exception:
+    sess = []
+now_utc = datetime.datetime.now(datetime.timezone.utc)
+recent = []
+for item in sess:
+    ts_s = str(item.get("updated_at") or "")
+    if not ts_s:
+        continue
+    try:
+        dt_val = datetime.datetime.fromisoformat(ts_s.replace("Z", "+00:00"))
+        if dt_val.tzinfo is None:
+            dt_val = dt_val.replace(tzinfo=datetime.timezone.utc)
+        if (now_utc - dt_val).total_seconds() <= 86400:
+            recent.append(item)
+    except Exception:
+        pass
+if recent:
+    top = recent[0]
+    t_tool = top.get("tool", "")
+    t_sid = top.get("session_id", "")
+    t_ts = top.get("updated_at", "")
+    print(f"检测到未提交改动或未闭/刚过期租约且存在近 24 小时本地会话 [{t_tool}] {t_sid} ({t_ts})。\n如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool {shlex.quote(str(tool))} --rescue")
+' 2>/dev/null || true)"
+  fi
+
   BODY="$(
     printf '项目根目录: %s\n\n[租约与状态]\n' "$ROOT"
     "$BATON" status "$ROOT" 2>/dev/null
+    if [ -n "$PENDING_BLOCK" ]; then
+      printf '\n[待接力任务 (Pending Handoffs)]\n%s\n' "$PENDING_BLOCK"
+    elif [ -n "$RESCUE_HINT" ]; then
+      printf '\n[离线救援提示 (Offline Rescue)]\n%s\n' "$RESCUE_HINT"
+    fi
     printf '\n[活跃记忆:全局 + 本项目]\n'
     "$BATON" recall --project "$ROOT" --limit 8 2>/dev/null
   )"
-  RULE="本会话若修改文件:动手前 \`baton start --project <root> --tool $TOOL --session <id> --summary <任务> --file <path>\` 登记租约;每轮修改完成打本地快照 \`baton checkpoint --summary <简述>\` 并释放租约(严禁擅自 --push),并在回复末尾附上【📌 本轮快照与回滚卡片】(含 SHA 与回滚指令);想回退某步执行 \`baton rollback\`;释放租约后,用户确认验收通过方可 \`USER_APPROVED=1 baton sync-git <root> --tool $TOOL --summary '<type>(<scope>): <总结> [DONE]'\` 五段式正式发版(--root-cause/--release-note/--file-note 必带,可选 --verification/--risk/--rollback；wip/checkpoint/chore(baton) 豁免；勿再 finish 已释放的会话);若已有活跃租约覆盖同一批文件则停下协调或另开 worktree;产出可复用结论用 \`baton remember --tool $TOOL --key <key> --category <decision|lesson|plan|preference|progress|project> --text <事实>\`。"
+  RULE="本会话若修改文件:动手前 \`baton start --project <root> --tool $TOOL --session <id> --summary <任务> --file <path>\` 登记租约;若存在待接力任务先执行 \`baton resume <root> --tool $TOOL\` 接手上下文(账号突然耗尽未交接则加 \`--rescue\`);换账号/换工具前执行 \`baton handoff --project <root> --tool $TOOL --summary <摘要> --goal <目标> --breakpoint <断点> --next <下一步>\` 导出零遗漏交接包;每轮修改完成打本地快照 \`baton checkpoint --summary <简述>\` 并释放租约(严禁擅自 --push),并在回复末尾附上【📌 本轮快照与回滚卡片】(含 SHA 与回滚指令);想回退某步执行 \`baton rollback\`;释放租约后,用户确认验收通过方可 \`USER_APPROVED=1 baton sync-git <root> --tool $TOOL --summary '<type>(<scope>): <总结> [DONE]'\` 五段式正式发版(--root-cause/--release-note/--file-note 必带,可选 --verification/--risk/--rollback；wip/checkpoint/chore(baton) 豁免；勿再 finish 已释放的会话);若已有活跃租约覆盖同一批文件则停下协调或另开 worktree;产出可复用结论用 \`baton remember --tool $TOOL --key <key> --category <decision|lesson|plan|preference|progress|project> --text <事实>\`。"
 else
   BODY="$(
     printf '当前不在 Git 项目内 (cwd: %s)\n\n[活跃全局记忆]\n' "$CWD"

@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 
-BATON = os.path.expanduser("~/.local/bin/baton")
+BATON = os.environ.get("BATON_BIN") or os.path.expanduser("~/.local/bin/baton")
 
 
 def main() -> None:
@@ -26,7 +27,11 @@ def main() -> None:
             pass
 
     # On subsequent turns, inject a lightweight reminder to prevent attention drift across multi-turn sessions
-    invocation_num = payload.get("invocationNum", 1)
+    raw_inv = payload.get("invocationNum", 1)
+    try:
+        invocation_num = int(raw_inv)
+    except (TypeError, ValueError):
+        invocation_num = 1
     if invocation_num > 1:
         reminder = (
             "## 🎽 Agent Baton 交付纪律 (持续常驻)\n\n"
@@ -61,6 +66,7 @@ def main() -> None:
     if root:
         body_parts.append(f"项目根目录: {root}\n")
         # baton status
+        status_json = {}
         try:
             status_res = subprocess.run(
                 [BATON, "status", root],
@@ -71,8 +77,83 @@ def main() -> None:
             if status_res.stdout.strip():
                 body_parts.append("[租约与状态]")
                 body_parts.append(status_res.stdout.strip() + "\n")
+            st_json_res = subprocess.run(
+                [BATON, "status", root, "--json"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if st_json_res.returncode == 0 and st_json_res.stdout.strip():
+                status_json = json.loads(st_json_res.stdout)
         except Exception:
             pass
+
+        # pending handoffs (before recall so it never gets truncated)
+        pending_added = False
+        try:
+            pu_res = subprocess.run(
+                [BATON, "pickup", "--project", root, "--tool", "antigravity", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if pu_res.returncode == 0 and pu_res.stdout.strip():
+                pending_items = json.loads(pu_res.stdout)
+                if isinstance(pending_items, list) and pending_items:
+                    lines = ["[待接力任务 (Pending Handoffs)]"]
+                    for h in pending_items[:3]:
+                        hid = h.get("handoff_id", "")
+                        src = h.get("tool", "")
+                        acct = f"/{h['from_account']}" if h.get("from_account") else ""
+                        ws = h.get("workstream", "default")
+                        lines.append(f"- [{str(h.get('mode', 'handoff')).upper()}] {hid} ({src}{acct} -> {h.get('to_tool', 'any')}, ws={ws}): {h.get('summary', '')}")
+                        if h.get("handoff_md_path"):
+                            lines.append(f"  Brief: {h['handoff_md_path']}")
+                        lines.append(f"  接力命令: baton resume {shlex.quote(str(root))} --tool antigravity --handoff-id {shlex.quote(str(hid))}")
+                    body_parts.append("\n".join(lines) + "\n")
+                    pending_added = True
+        except Exception:
+            pass
+
+        if not pending_added:
+            dirty = (status_json.get("git") or {}).get("state") == "dirty"
+            leases = status_json.get("active_leases") or []
+            expired = status_json.get("expired_leases") or []
+            if dirty or leases or expired:
+                try:
+                    import datetime as _dt
+                    sess_res = subprocess.run(
+                        [BATON, "sessions", root, "--limit", "5", "--json"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                    )
+                    if sess_res.returncode == 0 and sess_res.stdout.strip():
+                        sess_items = json.loads(sess_res.stdout)
+                        now_utc = _dt.datetime.now(_dt.timezone.utc)
+                        recent = []
+                        if isinstance(sess_items, list):
+                            for item in sess_items:
+                                ts_s = str(item.get("updated_at") or "")
+                                if not ts_s:
+                                    continue
+                                try:
+                                    dt_val = _dt.datetime.fromisoformat(ts_s.replace("Z", "+00:00"))
+                                    if dt_val.tzinfo is None:
+                                        dt_val = dt_val.replace(tzinfo=_dt.timezone.utc)
+                                    if (now_utc - dt_val).total_seconds() <= 86400:
+                                        recent.append(item)
+                                except Exception:
+                                    pass
+                        if recent:
+                            top = recent[0]
+                            body_parts.append(
+                                "[离线救援提示 (Offline Rescue)]\n"
+                                f"检测到未提交改动或未闭/刚过期租约且存在近 24 小时本地会话 [{top.get('tool')}] {top.get('session_id')} ({top.get('updated_at', '')})。\n"
+                                f"如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool antigravity --rescue\n"
+                            )
+                except Exception:
+                    pass
 
         # baton recall
         try:
@@ -94,7 +175,7 @@ def main() -> None:
             "2. 每轮代码修改完成时: 执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'` 打本地快照，并释放租约 `baton finish --project <root> ...`（严禁擅自 --push）\n"
             "3. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA、修改摘要与快捷回退指令（如 `baton rollback` 或指定 SHA），方便用户随时撤销！\n"
             "4. 用户若指示回退: 执行 `baton rollback [steps]` 或 `baton rollback --commit <sha>` 精准恢复\n"
-            "5. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式发版推送(租约已在第 2 条释放,发版走 sync-git,再跑 finish 必报 no active lease): `USER_APPROVED=1 baton sync-git <root> --tool antigravity --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --verification '<验证证据>' --risk '<风险>' --rollback '<回滚方式>' [--squash]；五段正文强制检查，wip/checkpoint/chore(baton) 豁免]`（默认自动压缩本地 WIP，如需保留独立历史加 `--no-squash`）\n"
+            "5. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式发版推送(租约已在第 2 条释放,发版走 sync-git,再跑 finish 必报 no active lease): `USER_APPROVED=1 baton sync-git <root> --tool antigravity --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --verification '<验证证据>' --risk '<风险>' --rollback '<回滚方式>' [--squash]；五段正文强制检查，wip/checkpoint/chore(baton) 豁免`（默认保留每次提交历史；如需压缩本地 WIP 快照请追加 `--squash`）\n"
             "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
             "7. 严禁使用单行 `git commit -m` 绕过 5 段式发版标准。"
         )
@@ -137,4 +218,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        print(json.dumps({"injectSteps": []}))
+        sys.exit(0)

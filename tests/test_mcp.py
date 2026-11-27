@@ -104,9 +104,14 @@ class McpSurfaceTests(unittest.TestCase):
         tools = bm.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, self.store)
         resources = bm.handle_request({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}, self.store)
         prompts = bm.handle_request({"jsonrpc": "2.0", "id": 3, "method": "prompts/list"}, self.store)
-        self.assertIn("status", [tool["name"] for tool in tools["result"]["tools"]])
-        self.assertIn("remember", [tool["name"] for tool in tools["result"]["tools"]])
-        self.assertEqual(len(resources["result"]["resources"]), 5)
+        tool_names = [tool["name"] for tool in tools["result"]["tools"]]
+        self.assertIn("status", tool_names)
+        self.assertIn("remember", tool_names)
+        self.assertIn("sessions", tool_names)
+        self.assertIn("resume", tool_names)
+        self.assertIn("transcript", tool_names)
+        self.assertEqual(len(resources["result"]["resources"]), 6)
+        self.assertIn("baton://handoffs", [r["uri"] for r in resources["result"]["resources"]])
         self.assertEqual(len(prompts["result"]["prompts"]), 3)
 
     def test_tool_call_status_remember_recall(self):
@@ -147,6 +152,142 @@ class McpSurfaceTests(unittest.TestCase):
             "params": {"name": "session-start"},
         }, self.store)
         self.assertIn("baton recall", json.dumps(response, ensure_ascii=False))
+
+    def test_handoff_resume_sessions_transcript_and_handoffs_resource(self):
+        old_cc = os.environ.get("CLAUDE_CONFIG_DIR")
+        cc_dir = self.home / "cc_mcp"
+        proj_dir = cc_dir / "projects" / "-repo"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        (proj_dir / "cc-mcp-1.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cc-mcp-1", "cwd": str(self.project.resolve()),
+                "timestamp": "2026-11-27T10:00:00Z",
+                "message": {"role": "user", "content": "MCP 交接测试需求：确保签名逻辑幂等"},
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.environ["CLAUDE_CONFIG_DIR"] = str(cc_dir)
+        try:
+            sess = bm.handle_request({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {"name": "sessions", "arguments": {"project": str(self.project), "tools": ["claude"]}},
+            }, self.store)
+            self.assertFalse(sess["result"]["isError"])
+            self.assertIn("cc-mcp-1", sess["result"]["content"][0]["text"])
+
+            ho = bm.handle_request({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {"name": "handoff", "arguments": {
+                    "project": str(self.project), "tool": "claude", "account": "a1", "session": "s1",
+                    "summary": "MCP 交接", "goal": "保持幂等", "next_steps": ["写单测"],
+                }},
+            }, self.store)
+            self.assertFalse(ho["result"]["isError"])
+            ho_data = json.loads(ho["result"]["content"][0]["text"])
+            hid = ho_data["handoff_id"]
+
+            res_ho = bm.handle_request({
+                "jsonrpc": "2.0", "id": 12, "method": "resources/read",
+                "params": {"uri": "baton://handoffs"},
+            }, self.store)
+            self.assertIn(hid, json.dumps(res_ho, ensure_ascii=False))
+
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {"name": "resume", "arguments": {
+                    "project": str(self.project), "tool": "claude", "account": "a2", "session": "s2",
+                }},
+            }, self.store)
+            self.assertFalse(res["result"]["isError"])
+            res_data = json.loads(res["result"]["content"][0]["text"])
+            self.assertEqual(res_data["status"], "resumed")
+            self.assertEqual(res_data["handoff"]["handoff_id"], hid)
+
+            tr = bm.handle_request({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": {"name": "transcript", "arguments": {
+                    "project": str(self.project), "handoff_id": hid, "search": "幂等",
+                }},
+            }, self.store)
+            self.assertFalse(tr["result"]["isError"])
+            self.assertIn("确保签名逻辑幂等", tr["result"]["content"][0]["text"])
+        finally:
+            if old_cc is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = old_cc
+
+    def test_mcp_resources_real_state_and_string_false_accept(self):
+        self.store.start(self.project, "claude", "lease-mcp", ["a.py"], session_id="s-mcp")
+        self.store.finish(self.project, "claude", "done", "s-mcp", issues=[{"id": "iss-1", "status": "open", "text": "real open bug"}])
+        self.store.start(self.project, "codex", "active-mcp", ["a.py"], session_id="s-mcp-2")
+
+        res_leases = json.loads(bm.handle_request({"jsonrpc": "2.0", "id": 20, "method": "resources/read", "params": {"uri": "baton://leases"}}, self.store)["result"]["contents"][0]["text"])
+        self.assertEqual(res_leases[0]["active_leases"][0]["session_id"], "s-mcp-2")
+
+        res_issues = json.loads(bm.handle_request({"jsonrpc": "2.0", "id": 21, "method": "resources/read", "params": {"uri": "baton://issues"}}, self.store)["result"]["contents"][0]["text"])
+        self.assertEqual(res_issues["issues"][0]["id"], "iss-1")
+
+        # String "false" for resume accept should preview, not claim
+        self.store.handoff(self.project, tool="codex", summary="preview test", session_id="s-mcp-2", attach_transcript=False)
+        res_prev = bm.handle_request({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "resume", "arguments": {"project": str(self.project), "tool": "claude", "accept": "false"}},
+        }, self.store)
+        self.assertEqual(json.loads(res_prev["result"]["content"][0]["text"])["status"], "pending_preview")
+
+        # Added MCP tools: why, timeline, checkpoints, doctor + owner private resource channel
+        self.store.remember("codex", "mcp-why-k", "decision", "v1", project=self.project, status="superseded", superseded_by="mcp-why-k2")
+        r_why = bm.handle_request({"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "why", "arguments": {"key": "mcp-why-k"}}}, self.store)
+        self.assertFalse(r_why["result"]["isError"])
+        self.assertEqual(json.loads(r_why["result"]["content"][0]["text"])["chain"][0]["superseded_by"], "mcp-why-k2")
+        r_tl = bm.handle_request({"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "timeline", "arguments": {"project": str(self.project)}}}, self.store)
+        self.assertFalse(r_tl["result"]["isError"])
+        r_doc = bm.handle_request({"jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": {"name": "doctor", "arguments": {}}}, self.store)
+        self.assertFalse(r_doc["result"]["isError"])
+        self.store.remember("codex", "priv-k", "lesson", "owner only fact", private=True)
+        priv_res = bm.handle_request({"jsonrpc": "2.0", "id": 26, "method": "resources/read", "params": {"uri": "baton://memories?include_private=true"}}, self.store)
+        self.assertIn("owner only fact", json.dumps(priv_res, ensure_ascii=False))
+
+    def test_mcp_malformed_requests_and_strict_arg_parsing(self):
+        # Non-dict JSON-RPC payload and malformed params/arguments return JSON-RPC errors without crashing
+        self.assertEqual(bm.handle_request([1, 2, 3], self.store)["error"]["code"], -32600)
+        self.assertEqual(bm.handle_request({"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": []}, self.store)["error"]["code"], -32602)
+        self.assertEqual(bm.handle_request({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "status", "arguments": "bad"}}, self.store)["error"]["code"], -32602)
+
+        # Non-string project arg is caught inside _call_tool as tool error
+        bad_proj = bm.handle_request({
+            "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+            "params": {"name": "status", "arguments": {"project": 12345}},
+        }, self.store)
+        self.assertTrue(bad_proj["result"]["isError"])
+
+        # Reversed turn range and non-positive limit rejected cleanly
+        bad_turn = bm.handle_request({
+            "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+            "params": {"name": "transcript", "arguments": {"project": str(self.project), "handoff_id": "x", "turn": "5..2"}},
+        }, self.store)
+        self.assertTrue(bad_turn["result"]["isError"])
+
+        bad_limit = bm.handle_request({
+            "jsonrpc": "2.0", "id": 34, "method": "tools/call",
+            "params": {"name": "sessions", "arguments": {"project": str(self.project), "limit": 0}},
+        }, self.store)
+        self.assertTrue(bad_limit["result"]["isError"])
+
+        # String "false" for user_only / failures_only does not filter out non-matching turns
+        ho = self.store.handoff(self.project, tool="claude", summary="bool test", attach_transcript=False)
+        tr_path = self.project / ho["bundle_path"] / "transcript.jsonl"
+        tr_path.write_text(json.dumps({"turn": 1, "role": "assistant", "ts": "2026-11-27T10:00:00Z", "text": "hello assistant", "tool_calls": []}) + "\n", encoding="utf-8")
+        ok_tr = bm.handle_request({
+            "jsonrpc": "2.0", "id": 35, "method": "tools/call",
+            "params": {"name": "transcript", "arguments": {
+                "project": str(self.project), "handoff_id": ho["handoff_id"],
+                "user_only": "false", "failures_only": "false",
+            }},
+        }, self.store)
+        self.assertFalse(ok_tr["result"]["isError"])
+        self.assertEqual(len(json.loads(ok_tr["result"]["content"][0]["text"])), 1)
 
 
 if __name__ == "__main__":

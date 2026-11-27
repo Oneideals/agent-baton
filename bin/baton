@@ -87,6 +87,31 @@ def text_arg(value: str) -> str:
     return _reject_mojibake(value, "--text")
 
 
+def positive_int_arg(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a positive integer: {value!r}") from exc
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1: {value!r}")
+    return n
+
+
+def turn_range_arg(value: str) -> tuple:
+    s = (value or "").strip()
+    if not s:
+        raise argparse.ArgumentTypeError("--turn must be N or START..END")
+    if ".." in s:
+        a, b = s.split("..", 1)
+        start = positive_int_arg(a.strip())
+        end = positive_int_arg(b.strip())
+        if start > end:
+            raise argparse.ArgumentTypeError(f"invalid --turn range {s!r}: start must be <= end")
+        return (start, end)
+    n = positive_int_arg(s)
+    return (n, n)
+
+
 def add_commit_body_args(x) -> None:
     """五段式第 2、3、4、5 段的语义入参。"""
     x.add_argument("--root-cause", action="append", default=[], type=root_cause_arg,
@@ -131,6 +156,12 @@ def print_status(status: Dict) -> None:
     print(f"open-issues: {len(status['open_issues'])}")
     for issue in status["open_issues"]:
         print(f"  {issue.get('id')}: {issue.get('text')}")
+    pending_ho = status.get("pending_handoffs", [])
+    if pending_ho:
+        print(f"pending-handoffs: {len(pending_ho)}")
+        for h in pending_ho:
+            acct = f"/{h['from_account']}" if h.get("from_account") else ""
+            print(f"  [{str(h.get('mode', 'handoff')).upper()}] {h.get('handoff_id')} {h.get('tool')}{acct}->{h.get('to_tool')} ws={h.get('workstream','default')} {h.get('summary')}")
     print(f"events: {status['events']}")
 
 
@@ -301,13 +332,36 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--stale", action="store_true", help="only break leases whose registering process is gone (crash leftovers)")
     x.add_argument("--json", action="store_true")
 
-    x = sub.add_parser("handoff", help="create a structured handoff envelope for another agent/tool")
+    x = sub.add_parser("sessions", help="list recent local sessions across supported AI tools (read-only)")
+    x.add_argument("project", nargs="?", default=".")
+    x.add_argument("--tool", action="append", default=[], help="filter by tool slug (repeatable; default: all 9 tools)")
+    x.add_argument("--all-projects", action="store_true", help="list sessions across all directories")
+    x.add_argument("--limit", type=positive_int_arg, default=20)
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("handoff", help="create a structured unbounded handoff bundle for another agent/account")
     x.add_argument("--project", default=".")
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--to", dest="to_tool", help="target agent/tool (default: any)")
-    x.add_argument("--context", help="handoff context/details (supports text or @file)")
+    x.add_argument("--context", help="handoff context/details (supports text or @file, unbounded in HANDOFF.md)")
     x.add_argument("--session")
+    x.add_argument("--account", help="account label for same-tool multi-account switching")
+    x.add_argument("--workstream", default="default", help="workstream lineage name (default: default)")
+    x.add_argument("--from-session", help="explicit local source session ID or path to attach")
+    x.add_argument("--no-transcript", action="store_true", help="skip reading local tool transcript")
+    x.add_argument("--budget", choices=("minimal", "standard", "verbose", "full"), default="standard")
+    x.add_argument("--since-compact", action="store_true", help="only distill turns after the latest compaction boundary")
+    x.add_argument("--before-user", type=positive_int_arg, help="slice transcript strictly before user message N (1-based)")
+    x.add_argument("--last", dest="last_n", type=positive_int_arg, help="keep only last N turns")
+    x.add_argument("--goal", help="L2: current task goal")
+    x.add_argument("--done", action="append", default=[], help="L2: completed item (repeatable)")
+    x.add_argument("--breakpoint", help="L2: exact stopping point (file:line / blocker)")
+    x.add_argument("--decision", action="append", default=[], help="L2: key decision or discarded dead end (repeatable)")
+    x.add_argument("--next", dest="next_steps", action="append", default=[], help="L2: next concrete action (repeatable)")
+    x.add_argument("--verification", action="append", default=[], help="L2: verification command/evidence (repeatable)")
+    x.add_argument("--constraint", action="append", default=[], help="L2: hard constraint (repeatable)")
+    x.add_argument("--rollback", help="L2: rollback anchor/command")
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--json", action="store_true")
 
@@ -316,6 +370,37 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--tool", required=True)
     x.add_argument("--accept", action="store_true", help="accept and claim the pending handoff")
     x.add_argument("--session")
+    x.add_argument("--account", help="receiving account label")
+    x.add_argument("--allow-same-tool", action="store_true", help="allow same tool without session/account to claim")
+    x.add_argument("--handoff-id", help="target specific handoff ID")
+    x.add_argument("--workstream", help="filter by workstream name")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("resume", help="claim pending handoff or offline-rescue an abrupt session from local tool stores")
+    x.add_argument("project", nargs="?", default=".")
+    x.add_argument("--tool", required=True, help="receiving tool name")
+    x.add_argument("--account", help="receiving account label")
+    x.add_argument("--session", help="receiving session ID")
+    x.add_argument("--workstream", default="default")
+    x.add_argument("--handoff-id", help="specific handoff ID to resume")
+    x.add_argument("--rescue", action="store_true", help="offline rescue from local tool session storage without prior handoff")
+    x.add_argument("--from", dest="from_tool", help="source tool for rescue (claude/codex/antigravity/opencode/alma/openbot/grok/pi/omp)")
+    x.add_argument("--from-session", help="source session ID or file path for rescue")
+    x.add_argument("--budget", choices=("minimal", "standard", "verbose", "full"), default="standard")
+    x.add_argument("--since-compact", action="store_true")
+    x.add_argument("--before-user", type=positive_int_arg)
+    x.add_argument("--last", dest="last_n", type=positive_int_arg)
+    x.add_argument("--no-accept", action="store_true", help="preview without claiming")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("transcript", help="query full lossless transcript stored inside a handoff bundle")
+    x.add_argument("handoff_id")
+    x.add_argument("--project", default=".")
+    x.add_argument("--search", help="case-insensitive substring search")
+    x.add_argument("--turn", type=turn_range_arg, help="turn range, e.g. 5..15 or 10")
+    x.add_argument("--tail", type=positive_int_arg, help="return only last N matching turns")
+    x.add_argument("--user-only", action="store_true")
+    x.add_argument("--failures", action="store_true")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("checkpoints", help="list all unpushed local WIP checkpoints pending release")
@@ -347,6 +432,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--source-session", help="session that recorded this memory")
     x.add_argument("--confidence", choices=["low", "medium", "high"])
     x.add_argument("--expires-at", help="ISO-8601 timestamp with timezone")
+    x.add_argument("--superseded-by", help="replacement key when status=superseded")
 
     x = sub.add_parser("recall", help="retrieve active long-term memories by scope and query")
     x.add_argument("query", nargs="?", default="")
@@ -359,7 +445,12 @@ def main(argv: List[str] = None) -> int:
 
     x = sub.add_parser("why", help="show a memory's source and evolution chain")
     x.add_argument("key")
+    x.add_argument("--project", help="optional project filter")
     x.add_argument("--include-private", action="store_true", help="include private memories (owner channel; hidden by default)")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("eval", help="run scenario-based end-to-end evaluations")
+    x.add_argument("--only", help="run one scenario by name")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("review", help="render a daily BATON review and memory index into Obsidian")
@@ -592,6 +683,8 @@ def main(argv: List[str] = None) -> int:
                     c = f"commit={res.get('commit')}" if res.get("committed") else "clean"
                     p = "pushed" if res.get("pushed") else ("push-error: " + str(res.get("push_error")) if res.get("push_error") else "not-pushed")
                     print(f"git-sync: {res['project']} ({c}, {p})")
+                    if res.get("note"):
+                        print(f"note: {res['note']}")
                     if res.get("push_error"):
                         return 3
         elif args.command == "checkpoint":
@@ -621,23 +714,83 @@ def main(argv: List[str] = None) -> int:
                     print(f"🧹 Cleared {len(res['cleared_sessions'])} active lease(s): {', '.join(res['cleared_sessions'])}")
                 else:
                     print("✨ No active leases found.")
+        elif args.command == "sessions":
+            items = st.list_local_sessions(
+                pathlib.Path(args.project),
+                tools=args.tool or None,
+                all_projects=args.all_projects,
+                limit=args.limit,
+            )
+            if args.json:
+                print(json.dumps(items, ensure_ascii=False, indent=2))
+            else:
+                if not items:
+                    print("✨ 未发现匹配的本地会话 (No local sessions found).")
+                else:
+                    for s in items:
+                        print(f"[{s['tool']}] {s['session_id']} ({s['match_kind']}, {s.get('updated_at', '')})")
+                        print(f"  title: {s.get('title', '')}")
+                        print(f"  cwd:   {s.get('cwd', '')}")
         elif args.command == "handoff":
             ctx = args.context or ""
             if ctx.startswith("@"):
                 cpath = pathlib.Path(ctx[1:]).expanduser()
-                if cpath.exists():
+                if not cpath.is_file():
+                    raise ValueError(f"context file not found or not a file: {cpath}")
+                try:
                     ctx = cpath.read_text(encoding="utf-8")
-            envelope = st.handoff(pathlib.Path(args.project), args.tool, args.summary, to_tool=args.to_tool,
-                                  context=ctx, session_id=args.session, files=args.file)
+                except OSError as exc:
+                    raise ValueError(f"cannot read context file {cpath}: {exc}") from exc
+            envelope = st.handoff(
+                pathlib.Path(args.project),
+                args.tool,
+                args.summary,
+                to_tool=args.to_tool,
+                context=ctx,
+                session_id=args.session,
+                files=args.file,
+                account=args.account,
+                workstream=args.workstream,
+                from_session=args.from_session,
+                attach_transcript=not args.no_transcript,
+                budget=args.budget,
+                since_compact=args.since_compact,
+                before_user=args.before_user,
+                last_n=args.last_n,
+                goal=args.goal,
+                completed=args.done,
+                breakpoint=args.breakpoint,
+                decisions=args.decision,
+                next_steps=args.next_steps,
+                verification=args.verification,
+                constraints=args.constraint,
+                rollback=args.rollback,
+            )
             if args.json:
                 print(json.dumps(envelope, ensure_ascii=False, indent=2))
             else:
-                print(f"🤝 [HANDOFF] ID: {envelope['handoff_id']} (to: {envelope['to_tool']})")
+                acct = f"/{envelope['from_account']}" if envelope.get("from_account") else ""
+                print(f"🤝 [HANDOFF] ID: {envelope['handoff_id']} ({envelope['tool']}{acct} -> {envelope['to_tool']}, ws={envelope.get('workstream', 'default')})")
                 print(f"   Summary: {envelope['summary']}")
+                if envelope.get("handoff_md_path"):
+                    print(f"   Brief:   {envelope['handoff_md_path']}")
+                if envelope.get("transcript_turns"):
+                    print(f"   Turns:   {envelope['transcript_turns']} saved in transcript.jsonl")
+                if envelope.get("missing_slots"):
+                    print(f"   ⚠️ 未填写建议槽位: {', '.join(envelope['missing_slots'])}")
                 if envelope.get("context"):
-                    print(f"   Context: {envelope['context']}")
+                    print(f"   Context: {envelope['context'][:400]}")
         elif args.command == "pickup":
-            envelopes = st.pickup(pathlib.Path(args.project), args.tool, accept=args.accept, session_id=args.session)
+            envelopes = st.pickup(
+                pathlib.Path(args.project),
+                args.tool,
+                accept=args.accept,
+                session_id=args.session,
+                account=args.account,
+                allow_same_tool=args.allow_same_tool,
+                handoff_id=args.handoff_id,
+                workstream=args.workstream,
+            )
             if args.json:
                 print(json.dumps(envelopes, ensure_ascii=False, indent=2))
             else:
@@ -646,14 +799,73 @@ def main(argv: List[str] = None) -> int:
                 else:
                     for env in envelopes:
                         status_tag = f"[{env.get('status', 'pending').upper()}]"
-                        print(f"📦 {status_tag} {env.get('handoff_id')} from {env.get('tool')} -> {env.get('to_tool')}")
+                        print(f"📦 {status_tag} {env.get('handoff_id')} from {env.get('tool')} -> {env.get('to_tool')} (ws={env.get('workstream', 'default')})")
                         print(f"   Summary: {env.get('summary')}")
+                        if env.get("handoff_md_path"):
+                            print(f"   Brief:   {env.get('handoff_md_path')}")
                         if env.get("context"):
-                            print(f"   Context: {env.get('context')}")
+                            print(f"   Context: {env.get('context')[:400]}")
                         if env.get("files"):
-                            print(f"   Files: {', '.join(env.get('files'))}")
+                            print(f"   Files:   {', '.join(env.get('files'))}")
                     if not args.accept:
-                        print("\n💡 提示：运行 `baton pickup --tool <tool> --accept` 接力认领该任务")
+                        print("\n💡 提示：运行 `baton resume . --tool <tool>` 或 `baton pickup --tool <tool> --accept` 接力认领该任务")
+        elif args.command == "resume":
+            res = st.resume(
+                pathlib.Path(args.project),
+                args.tool,
+                account=args.account,
+                session_id=args.session,
+                workstream=args.workstream,
+                handoff_id=args.handoff_id,
+                rescue=args.rescue,
+                from_tool=args.from_tool,
+                from_session=args.from_session,
+                budget=args.budget,
+                since_compact=args.since_compact,
+                before_user=args.before_user,
+                last_n=args.last_n,
+                accept=not args.no_accept,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                st_name = res.get("status")
+                if st_name in ("resumed", "rescued", "pending_preview", "rescue_preview"):
+                    ho = res.get("handoff") or {}
+                    print(f"🚀 [{st_name.upper()}] handoff={ho.get('handoff_id')} brief={res.get('handoff_md_path', '')}")
+                    if ho.get("transferred_lease"):
+                        tl = ho["transferred_lease"]
+                        print(f"🔑 租约已过户: {tl.get('from_session')} -> {tl.get('to_session')} ({tl.get('owner')})")
+                    if res.get("brief_markdown"):
+                        print("\n" + res["brief_markdown"])
+                else:
+                    print(f"ℹ️ {st_name}: {res.get('hint', '')}")
+                    for cand in res.get("rescue_candidates") or []:
+                        print(f"  - [{cand['tool']}] {cand['session_id']} ({cand.get('updated_at', '')}) {cand.get('title', '')}")
+        elif args.command == "transcript":
+            rows = st.transcript_query(
+                pathlib.Path(args.project),
+                args.handoff_id,
+                search=args.search,
+                turn_range=args.turn,
+                tail=args.tail,
+                user_only=args.user_only,
+                failures_only=args.failures,
+            )
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=2))
+            else:
+                if not rows:
+                    print("✨ 没有匹配的原始对话轮次。")
+                else:
+                    for r in rows:
+                        print(f"--- Turn {r.get('turn')} [{r.get('role')}] {r.get('ts', '')} ---")
+                        if r.get("text"):
+                            print(r["text"])
+                        for tc in r.get("tool_calls") or []:
+                            print(f"  [tool:{tc.get('name')}:{tc.get('status')}] {tc.get('input_summary', '')}")
+                            if tc.get("error_excerpt"):
+                                print(f"    error: {tc['error_excerpt']}")
         elif args.command == "checkpoints":
             res = st.list_checkpoints(pathlib.Path(args.project))
             if args.json:
@@ -681,7 +893,7 @@ def main(argv: List[str] = None) -> int:
                         print("   - 撤销最近 N 轮: `baton rollback <N>` (例如: `baton rollback 2`)")
                     print("🚀 正式发版推送指令：")
                     # 发版用 sync-git:checkpoint 阶段租约通常已释放,再跑 finish 必报 no active lease。
-                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git . --summary '<type>(<scope>): <总结> [DONE]'` (将自动压缩合并上述 {count} 个快照)")
+                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git . --summary '<type>(<scope>): <总结> [DONE]'` (默认保留提交历史；如需压缩合并上述 {count} 个快照请追加 --squash)")
         elif args.command == "workbench":
             event = st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})
             print(event["id"])
@@ -689,6 +901,7 @@ def main(argv: List[str] = None) -> int:
                 print("lease drift detected")
         elif args.command == "lease-drift":
             root = None
+            detected_ts = None
             try:
                 root = st.project_root(pathlib.Path(args.project))
                 event = st.append_event({
@@ -697,17 +910,28 @@ def main(argv: List[str] = None) -> int:
                 })
                 if event.get("lease_drift"):
                     print("lease drift detected")
+                    return 0
+                detected_ts = event.get("ts")
             except Exception:
                 pass
             if root is None:
                 return 0
-            drifted = [
-                event for event in st.read_jsonl(root / ".agent-baton" / "events.jsonl")
-                if event.get("kind") == "lease_drift"
-                and event.get("tool") == args.tool
-                and any(st.paths_overlap([touched], event.get("files", [])) for touched in args.file)
-            ]
-            if drifted:
+            # Only look back to matching timestamp window (e.g. post_tool_use.sh calling workbench then lease-drift within 5s dedup)
+            from baton_core import _canon_tool_name, parse_ts
+            req_tool = _canon_tool_name(args.tool)
+            ref_dt = parse_ts(detected_ts) if detected_ts else None
+            recent_drift = []
+            for ev in st.read_jsonl(root / ".agent-baton" / "events.jsonl"):
+                if ev.get("kind") != "lease_drift":
+                    continue
+                if _canon_tool_name(ev.get("tool")) != req_tool:
+                    continue
+                if not any(st.paths_overlap([touched], ev.get("files", [])) for touched in args.file):
+                    continue
+                ev_dt = parse_ts(ev.get("ts", ""))
+                if ref_dt is not None and ev_dt is not None and abs((ref_dt - ev_dt).total_seconds()) <= 10:
+                    recent_drift.append(ev)
+            if recent_drift:
                 print("lease drift detected")
         elif args.command == "remember":
             project = pathlib.Path(args.project) if args.project else None
@@ -717,6 +941,7 @@ def main(argv: List[str] = None) -> int:
                 verified=args.verified, private=args.private,
                 scope=args.scope, source_session=args.source_session,
                 confidence=args.confidence, expires_at=args.expires_at,
+                superseded_by=args.superseded_by,
             )
             print(event["id"])
         elif args.command == "recall":
@@ -727,7 +952,8 @@ def main(argv: List[str] = None) -> int:
             else:
                 print_memories(memories)
         elif args.command == "why":
-            result = st.why(args.key, include_private=args.include_private)
+            project = pathlib.Path(args.project) if args.project else None
+            result = st.why(args.key, include_private=args.include_private, project=project)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
@@ -740,10 +966,22 @@ def main(argv: List[str] = None) -> int:
                         confidence = event.get("confidence", "-")
                         source = event.get("source_session", "-")
                         expires = event.get("expires_at", "-")
+                        sup_by = f", superseded_by: {event['superseded_by']}" if event.get("superseded_by") else ""
                         print(
                             f"- {event.get('ts', '?')} [{status}] {event.get('summary', '')} "
-                            f"(confidence: {confidence}, session: {source}, expires: {expires})"
+                            f"(confidence: {confidence}, session: {source}, expires: {expires}{sup_by})"
                         )
+        elif args.command == "eval":
+            eval_bin = HERE / "baton-eval"
+            if not eval_bin.is_file():
+                raise FileNotFoundError(f"baton-eval not found at {eval_bin}")
+            cmd = [sys.executable, str(eval_bin)]
+            if args.only:
+                cmd.extend(["--only", args.only])
+            if args.json:
+                cmd.append("--json")
+            res = subprocess.run(cmd)
+            return res.returncode
         elif args.command == "review":
             result = st.review_memory(pathlib.Path(args.vault), date=args.date, timezone=args.timezone)
             if args.json:
@@ -800,13 +1038,16 @@ def main(argv: List[str] = None) -> int:
                 report = st.security_report()
                 if args.json:
                     print(json.dumps(report, ensure_ascii=False))
-                else:
-                    print("\n".join(f"ERROR {issue}" for issue in report["issues"]) or "OK")
+                    return 0
+                if report["issues"]:
+                    print("\n".join(f"ERROR {issue}" for issue in report["issues"]))
+                    return 1
+                print("OK")
                 return 0
             problems = st.doctor()
             fixed = []
             if args.fix:
-                fixed = st.doctor_fix(pathlib.Path("."))
+                fixed = st.doctor_fix(pathlib.Path("."), source_root=HERE.parent)
                 problems = st.doctor()
             if args.json:
                 print(json.dumps({"problems": problems, "fixed": fixed}, ensure_ascii=False))
@@ -827,7 +1068,7 @@ def main(argv: List[str] = None) -> int:
             root = st.register_project(pathlib.Path(args.path))
             print(migrate_markdown(root, st))
         return 0
-    except (ValueError, ActiveLeaseError) as exc:
+    except (ValueError, ActiveLeaseError, FileNotFoundError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

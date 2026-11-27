@@ -34,16 +34,34 @@ def make_repo(base: pathlib.Path) -> pathlib.Path:
     return repo
 
 
+def isolated_env(base: pathlib.Path, env) -> dict:
+    return dict(
+        env,
+        HOME=str(base),
+        AGENT_BATON_HOME=str(base / ".agent-baton"),
+        CLAUDE_CONFIG_DIR=str(base / "iso_cc"),
+        CODEX_HOME=str(base / "iso_cx"),
+        ANTIGRAVITY_HOME=str(base / "iso_agy"),
+        OPENCODE_DATA_HOME=str(base / "iso_oc"),
+        ALMA_DATA_DIR=str(base / "iso_alma"),
+        OPENBOT_DATA_DIR=str(base / "iso_ob"),
+        GROK_HOME=str(base / "iso_grok"),
+        PI_HOME=str(base / "iso_pi"),
+        OMP_HOME=str(base / "iso_omp"),
+    )
+
+
 def scenario_conflict(root: pathlib.Path, env) -> bool:
     with tempfile.TemporaryDirectory(prefix="baton-eval-conflict-") as tmp:
         base = pathlib.Path(tmp)
+        local_env = isolated_env(base, env)
         repo = make_repo(base)
-        if cli(repo, env, "init", str(repo)).returncode:
+        if cli(repo, local_env, "init", str(repo)).returncode:
             return False
-        if cli(repo, env, "start", "--project", str(repo), "--tool", "claude",
+        if cli(repo, local_env, "start", "--project", str(repo), "--tool", "claude",
                "--summary", "edit", "--file", "a.txt", "--session", "s1").returncode:
             return False
-        second = cli(repo, env, "start", "--project", str(repo), "--tool", "codex",
+        second = cli(repo, local_env, "start", "--project", str(repo), "--tool", "codex",
                      "--summary", "edit", "--file", "a.txt", "--session", "s2")
         return second.returncode == 2 and "overlaps" in second.stderr
 
@@ -51,24 +69,29 @@ def scenario_conflict(root: pathlib.Path, env) -> bool:
 def scenario_recall(root: pathlib.Path, env) -> bool:
     with tempfile.TemporaryDirectory(prefix="baton-eval-recall-") as tmp:
         base = pathlib.Path(tmp)
+        local_env = isolated_env(base, env)
         repo = make_repo(base)
-        cli(repo, env, "remember", "--tool", "codex", "--key", "eval-policy",
-            "--category", "preference", "--text", "Answer in Chinese")
-        r = cli(repo, env, "recall", "Chinese", "--json")
+        if cli(repo, local_env, "remember", "--tool", "codex", "--key", "eval-policy",
+               "--category", "preference", "--text", "Answer in Chinese").returncode:
+            return False
+        r = cli(repo, local_env, "recall", "Chinese", "--json")
         return r.returncode == 0 and "eval-policy" in r.stdout
 
 
 def scenario_wip_history(root: pathlib.Path, env) -> bool:
     with tempfile.TemporaryDirectory(prefix="baton-eval-wip-") as tmp:
         base = pathlib.Path(tmp)
+        local_env = isolated_env(base, env)
         repo = make_repo(base)
         (repo / "a.txt").write_text("one\n")
         git(repo, "add", "a.txt")
-        cli(repo, env, "init", str(repo))
-        checkpoint_env = dict(env, AGENT_BATON_HOME=str(base / ".agent-baton"))
-        cli(repo, checkpoint_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip one")
+        if cli(repo, local_env, "init", str(repo)).returncode:
+            return False
+        if cli(repo, local_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip one").returncode:
+            return False
         (repo / "a.txt").write_text("two\n")
-        cli(repo, checkpoint_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip two")
+        if cli(repo, local_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip two").returncode:
+            return False
         log = git(repo, "log", "--oneline")
         return log.returncode == 0 and len(log.stdout.strip().splitlines()) >= 2
 
@@ -90,15 +113,18 @@ def scenario_five_section(root: pathlib.Path, env) -> bool:
 def scenario_handoff(root: pathlib.Path, env) -> bool:
     with tempfile.TemporaryDirectory(prefix="baton-eval-handoff-") as tmp:
         base = pathlib.Path(tmp)
+        local_env = isolated_env(base, env)
         repo = make_repo(base)
-        cli(repo, env, "init", str(repo))
-        cli(repo, env, "start", "--project", str(repo), "--tool", "claude",
-            "--summary", "task", "--file", "a.txt", "--session", "s1")
-        handoff = cli(repo, env, "handoff", "--project", str(repo), "--tool", "claude",
+        if cli(repo, local_env, "init", str(repo)).returncode:
+            return False
+        if cli(repo, local_env, "start", "--project", str(repo), "--tool", "claude",
+               "--summary", "task", "--file", "a.txt", "--session", "s1").returncode:
+            return False
+        handoff = cli(repo, local_env, "handoff", "--project", str(repo), "--tool", "claude",
                       "--to", "codex", "--summary", "continue", "--file", "a.txt", "--session", "s1")
         if handoff.returncode:
             return False
-        r = cli(repo, env, "pickup", "--project", str(repo), "--tool", "codex", "--accept", "--session", "s2")
+        r = cli(repo, local_env, "pickup", "--project", str(repo), "--tool", "codex", "--accept", "--session", "s2")
         return r.returncode == 0 and "continue" in r.stdout
 
 
@@ -106,10 +132,99 @@ def scenario_installer(root: pathlib.Path, env) -> bool:
     with tempfile.TemporaryDirectory(prefix="baton-eval-install-") as tmp:
         home = pathlib.Path(tmp)
         repo = make_repo(home)
-        local_env = dict(env, HOME=str(home))
+        local_env = isolated_env(home, env)
         r = cli(repo, local_env, "install", "--project")
         fix = cli(repo, local_env, "doctor", "--fix")
         return r.returncode == 0 and fix.returncode == 0
+
+
+def scenario_cross_account_handoff(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-cross-acct-") as tmp:
+        base = pathlib.Path(tmp)
+        repo = make_repo(base)
+        (repo / "pay.py").write_text("def verify(): return True\n", encoding="utf-8")
+        git(repo, "add", "pay.py")
+        git(repo, "commit", "-qm", "init pay")
+        local_env = isolated_env(base, env)
+        if cli(repo, local_env, "init", str(repo)).returncode:
+            return False
+        if cli(repo, local_env, "start", "--project", str(repo), "--tool", "claude",
+               "--summary", "pay-sign", "--file", "pay.py", "--session", "s-acct-a").returncode:
+            return False
+        ctx_file = base / "long_ctx.txt"
+        ctx_file.write_text("ARCH-DETAIL:" + ("X" * 10000) + "\nTAIL-ANCHOR-999\n", encoding="utf-8")
+        ho = cli(
+            repo, local_env, "handoff", "--project", str(repo), "--tool", "claude",
+            "--account", "acct-a", "--to", "claude", "--session", "s-acct-a",
+            "--summary", "same-tool cross-account switch", "--context", f"@{ctx_file}",
+            "--goal", "finish pay signature", "--breakpoint", "pay.py:1",
+            "--next", "add unit tests", "--file", "pay.py", "--no-transcript", "--json",
+        )
+        if ho.returncode != 0:
+            return False
+        ho_data = json.loads(ho.stdout)
+        md_path = pathlib.Path(ho_data["handoff_md_path"])
+        if not md_path.exists() or "TAIL-ANCHOR-999" not in md_path.read_text(encoding="utf-8"):
+            return False
+        res = cli(
+            repo, local_env, "resume", str(repo), "--tool", "claude",
+            "--account", "acct-b", "--session", "s-acct-b", "--json",
+        )
+        if res.returncode != 0:
+            return False
+        res_data = json.loads(res.stdout)
+        tl = (res_data.get("handoff") or {}).get("transferred_lease") or {}
+        return res_data.get("status") == "resumed" and tl.get("to_session") == "s-acct-b"
+
+
+def scenario_offline_rescue(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-rescue-") as tmp:
+        base = pathlib.Path(tmp)
+        repo = make_repo(base).resolve()
+        (repo / "svc.py").write_text("v = 1\n", encoding="utf-8")
+        git(repo, "add", "svc.py")
+        git(repo, "commit", "-qm", "init svc")
+        cc_dir = base / "cc_rescue"
+        pdir = cc_dir / "projects" / "-repo"
+        pdir.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {
+                "type": "user", "sessionId": "cc-quota-hit", "cwd": str(repo),
+                "timestamp": "2026-11-27T09:00:00Z",
+                "message": {"role": "user", "content": "修复队列积压，绝不能丢消息"},
+            },
+            {
+                "type": "assistant", "sessionId": "cc-quota-hit", "cwd": str(repo),
+                "timestamp": "2026-11-27T09:01:00Z",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu-q1", "name": "Bash", "input": {"command": "pytest tests/test_q.py"}},
+                ]},
+            },
+            {
+                "type": "user", "sessionId": "cc-quota-hit", "cwd": str(repo),
+                "timestamp": "2026-11-27T09:01:10Z",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu-q1", "is_error": True, "content": "TimeoutError: ack timeout"},
+                ]},
+            },
+        ]
+        (pdir / "cc-quota-hit.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8"
+        )
+        local_env = isolated_env(base, env)
+        local_env["CLAUDE_CONFIG_DIR"] = str(cc_dir)
+        if cli(repo, local_env, "init", str(repo)).returncode:
+            return False
+        res = cli(repo, local_env, "resume", str(repo), "--tool", "codex", "--session", "cx-new", "--rescue", "--json")
+        if res.returncode != 0:
+            return False
+        res_data = json.loads(res.stdout)
+        hid = (res_data.get("handoff") or {}).get("handoff_id")
+        brief = res_data.get("brief_markdown", "")
+        if not (res_data.get("status") == "rescued" and hid and "绝不能丢消息" in brief and "ack timeout" in brief):
+            return False
+        tr = cli(repo, local_env, "transcript", hid, "--project", str(repo), "--failures", "--json")
+        return tr.returncode == 0 and "ack timeout" in tr.stdout
 
 
 SCENARIOS = {
@@ -119,6 +234,8 @@ SCENARIOS = {
     "five-section-gate": scenario_five_section,
     "handoff": scenario_handoff,
     "installer-repair": scenario_installer,
+    "cross-account-handoff": scenario_cross_account_handoff,
+    "offline-rescue": scenario_offline_rescue,
 }
 
 

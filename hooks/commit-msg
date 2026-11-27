@@ -16,7 +16,9 @@ COMMIT_MSG_FILE="$1"
 COMMIT_MSG=$(cat "$COMMIT_MSG_FILE")
 
 # Allow merge commits, fixup commits, and temporary wip/checkpoint/stash/baton projection commits
-if echo "$COMMIT_MSG" | grep -qiE '^(Merge|fixup!|squash!|wip(\([^\)]+\))?:|checkpoint(\([^\)]+\))?:|chore\(baton\):)'; then
+# Match ONLY the first line (commit subject), not arbitrary lines inside the commit body.
+FIRST_LINE=$(printf '%s\n' "$COMMIT_MSG" | head -n 1)
+if printf '%s\n' "$FIRST_LINE" | grep -qiE '^(Merge|fixup!|squash!|wip(\([^\)]+\))?:|checkpoint(\([^\)]+\))?:|chore\(baton\):)'; then
   exit 0
 fi
 
@@ -35,29 +37,35 @@ fi
 
 check_section() {
   heading="$1"
-  label="$2"
-  if ! echo "$COMMIT_MSG" | grep -qF "$heading"; then
-    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少${label}：【${heading}】"
+  display="$2"
+  label="$3"
+  if ! printf '%s\n' "$COMMIT_MSG" | grep -qE "^[[:space:]]*${heading}([[:space:]]|$)"; then
+    MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少${label}：【${display}】"
   fi
 }
 
 check_marker() {
   marker="$1"
   label="$2"
-  if ! echo "$COMMIT_MSG" | grep -qF "$marker"; then
+  if ! printf '%s\n' "$COMMIT_MSG" | grep -qF "$marker"; then
     MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 缺少第 2 段必需标记：【${marker}】（${label}）"
   fi
 }
 
-check_section "## 1. 变更摘要" "第 1 段"
-check_section "## 2. 根因与决策" "第 2 段"
-check_section "## 3. 官网/用户端发布日志" "第 3 段"
-check_section "## 4. 实现与验证" "第 4 段"
-check_section "## 5. 风险、回滚与待办" "第 5 段"
+check_section "## 1\\. 变更摘要" "## 1. 变更摘要" "第 1 段"
+check_section "## 2\\. 根因与决策" "## 2. 根因与决策" "第 2 段"
+check_section "## 3\\. 官网/用户端发布日志" "## 3. 官网/用户端发布日志" "第 3 段"
+check_section "## 4\\. 实现与验证" "## 4. 实现与验证" "第 4 段"
+check_section "## 5\\. 风险、回滚与待办" "## 5. 风险、回滚与待办" "第 5 段"
 
 check_marker "🔴 问题现象" "问题现象"
 check_marker "🔍 根本原因" "根本原因"
 check_marker "💡 解决方案" "解决方案"
+
+SECTION_3=$(printf '%s\n' "$COMMIT_MSG" | awk '/^[[:space:]]*## 3\. 官网\/用户端发布日志/{in3=1;next} /^[[:space:]]*## [0-9]+\./{in3=0} in3{print}')
+if [ -n "$SECTION_3" ] && printf '%s\n' "$SECTION_3" | grep -qiE '(hooks/|tests/|lib/|bin/|PROTOCOL\.md|(^|[^a-zA-Z0-9_])pytest([^a-zA-Z0-9_]|$))'; then
+  MISSING_SECTIONS="${MISSING_SECTIONS}\n  - 第 3 段（官网/用户端发布日志）不得出现内部路径或测试词（hooks/、tests/、lib/、bin/、PROTOCOL.md、pytest）"
+fi
 
 if [ -n "$MISSING_SECTIONS" ]; then
   echo "\n❌ [COMMIT REJECTED] 本项目强制执行【5段式发版级提交规范】！"

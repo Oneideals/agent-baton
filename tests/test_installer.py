@@ -29,12 +29,26 @@ class InstallerTests(unittest.TestCase):
         )
 
     def test_install_user_creates_cli_symlink_and_codes_hooks(self):
+        # Preserve unrelated user hooks inside ~/.codex/hooks.json when registering baton hooks
+        codex_hooks = self.home / ".codex" / "hooks.json"
+        codex_hooks.parent.mkdir(parents=True, exist_ok=True)
+        codex_hooks.write_text(json.dumps({
+            "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "/usr/local/bin/custom-hook", "timeout": 5}]}]}
+        }), encoding="utf-8")
+
         r = self.run_cli("install", "--user")
         self.assertEqual(r.returncode, 0, r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(pathlib.Path(payload["changes"][0]["path"]), self.home / ".local" / "bin" / "baton")
+        self.assertEqual(payload["changes"][0]["action"], "linked")
         self.assertTrue((self.home / ".local" / "bin" / "baton").is_symlink())
         hooks_dir = self.home / ".agent-baton" / "hooks" / "codex"
-        for name in ("pre_tool_use.sh", "post_tool_use.sh", "stop.sh"):
+        for name in ("_common.py", "pre_tool_use.sh", "post_tool_use.sh", "stop.sh"):
             self.assertTrue((hooks_dir / name).exists(), name)
+        merged = json.loads(codex_hooks.read_text(encoding="utf-8"))["hooks"]
+        self.assertTrue(any("/usr/local/bin/custom-hook" in json.dumps(e) for e in merged["PreToolUse"]))
+        self.assertTrue(any("pre_tool_use.sh" in json.dumps(e) for e in merged["PreToolUse"]))
+        self.assertTrue("SessionStart" in merged)
 
     def test_install_project_sets_hooks_path_and_gitignore(self):
         r = self.run_cli("install", "--project")
@@ -47,6 +61,12 @@ class InstallerTests(unittest.TestCase):
         ignored = (self.repo / ".gitignore").read_text()
         self.assertIn("PROGRESS.md", ignored)
         self.assertIn(".agent-baton/", ignored)
+        self.assertIn(".agent-baton.md", ignored)
+        self.assertTrue((self.repo / ".agent-baton" / "hooks" / "commit-msg").exists())
+        self.assertTrue((self.repo / ".agent-baton" / "hooks" / "pre-push").exists())
+        self.assertTrue((self.repo / ".agent-baton" / "hooks" / "codex" / "_common.py").exists())
+        self.assertTrue((self.repo / ".agent-baton" / "hooks" / "codex" / "pre_tool_use.sh").exists())
+        self.assertTrue((self.repo / ".agent-baton" / "hooks" / "codex" / "hooks.json").exists())
 
     def test_install_does_not_overwrite_without_force(self):
         target = self.home / ".local" / "bin" / "baton"
@@ -67,15 +87,34 @@ class InstallerTests(unittest.TestCase):
             cwd=self.repo, check=True,
         )
         (self.repo / ".gitignore").unlink(missing_ok=True)
+        (self.home / ".local" / "bin" / "baton").unlink(missing_ok=True)
         first = self.run_cli("doctor", "--fix", "--json")
         self.assertEqual(first.returncode, 0, first.stderr)
-        second = self.run_cli("doctor", "--fix")
+        self.assertTrue((self.home / ".local" / "bin" / "baton").is_symlink())
+        second = self.run_cli("doctor", "--fix", "--json")
         self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout)["fixed"], [])
         before = (self.repo / ".gitignore").read_text()
         self.run_cli("doctor", "--fix")
         self.assertEqual((self.repo / ".gitignore").read_text(), before)
         state = json.loads(first.stdout)
+        self.assertIn("cli_symlink", state["fixed"])
         self.assertTrue(state["fixed"])
+        # .gitignore must remain world-readable (not forced to 0o600)
+        self.assertEqual((self.repo / ".gitignore").stat().st_mode & 0o777, 0o644)
+
+    def test_install_codex_hooks_tolerates_malformed_entries(self):
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        (codex_dir / "hooks.json").write_text(json.dumps({
+            "hooks": {
+                "Stop": [{"hooks": ["not-a-dict"]}, {"hooks": "not-a-list"}],
+            }
+        }), encoding="utf-8")
+        r = self.run_cli("install", "--user")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads((codex_dir / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("SessionStart", data["hooks"])
 
 
 class AgentsRouterTests(unittest.TestCase):

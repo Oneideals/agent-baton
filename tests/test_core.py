@@ -741,6 +741,128 @@ class CoreTests(unittest.TestCase):
         self.assertIn("step 1", log)
         self.assertIn("step 2", log)
 
+    def test_commit_failure_restores_staged_and_squash_no_upstream_and_merge_and_secrets(self):
+        self.store.register_project(self.project)
+        # 1. checkpoint & git_sync restore pre_staged when commit-msg fails
+        hdir = self.project / ".agent-baton" / "hooks"
+        hdir.mkdir(parents=True, exist_ok=True)
+        cm = hdir / "commit-msg"
+        cm.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        cm.chmod(0o755)
+        subprocess.run(["git", "-C", str(self.project), "config", "--local", "core.hooksPath", str(hdir)], check=True)
+        (self.project / "pre.py").write_text("p=1\n")
+        (self.project / "unstaged.py").write_text("u=1\n")
+        subprocess.run(["git", "-C", str(self.project), "add", "pre.py"], check=True)
+        with self.assertRaises(ValueError):
+            self.store.checkpoint(self.project, tool="codex", summary="fail cp")
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(self.project), "diff", "--cached", "--name-only"], capture_output=True, text=True).stdout.splitlines(),
+            ["pre.py"],
+        )
+        res_fail = self.store.git_sync(self.project, tool="codex", summary="feat(core): x [DONE]", push=False)
+        self.assertIn("commit failed", res_fail["push_error"])
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(self.project), "diff", "--cached", "--name-only"], capture_output=True, text=True).stdout.splitlines(),
+            ["pre.py"],
+        )
+
+        # 2. squash without upstream squashes leading WIPs onto base commit and attempts push
+        cm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "reset", "HEAD"], capture_output=True)
+        self.store.checkpoint(self.project, tool="codex", summary="wip 1")
+        (self.project / "unstaged.py").write_text("u=2\n")
+        self.store.checkpoint(self.project, tool="codex", summary="wip 2")
+        remote = self.home / "no-upstream-remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+        subprocess.run(["git", "-C", str(self.project), "remote", "add", "origin", str(remote)], check=True)
+        gs_sq = self.store.git_sync(self.project, tool="codex", summary="feat(core): release [DONE]", push=True, squash=True)
+        self.assertTrue(gs_sq["committed"], gs_sq)
+        self.assertTrue(gs_sq["pushed"], gs_sq)
+        self.assertEqual(len(subprocess.run(["git", "-C", str(self.project), "log", "--oneline"], capture_output=True, text=True).stdout.splitlines()), 2)
+
+        # 3. DIFF_SECRET_PATTERNS catches Bearer & JWT
+        bearer_tok = "Be" + "arer " + "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "eyJzdWIiOiIxMjM0In0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        (self.project / "jwt.py").write_text(f'TOKEN = "{bearer_tok}"\n')
+        subprocess.run(["git", "-C", str(self.project), "add", "jwt.py"], check=True)
+        self.assertIsNotNone(self.store.scan_staged_diff_for_secrets(self.project, os.environ))
+
+        # 4. merge_events deduplicates, sorts by ts/seq, normalizes seq, and enforces mem_winners
+        merged = hc.Store.merge_events(
+            [{"id": "e1", "ts": "2026-11-27T10:00:00Z", "seq": 1, "kind": "workbench"}],
+            [{"id": "e1", "ts": "2026-11-27T10:00:00Z", "seq": 1, "kind": "workbench"},
+             {"id": "e2", "ts": "2026-11-27T09:00:00Z", "seq": 1, "kind": "memory"}],
+        )
+        self.assertEqual([e["id"] for e in merged], ["e2", "e1"])
+        self.assertEqual([e["seq"] for e in merged], [1, 2])
+
+        mem_merged = hc.Store.merge_events(
+            [{"id": "m-win", "ts": "2026-11-27T10:00:00Z", "seq": 1, "kind": "memory",
+              "project": "/p", "memory_key": "k1", "memory_version": 5, "summary": "winner"}],
+            [{"id": "m-lose", "ts": "2026-11-27T10:00:00Z", "seq": 2, "kind": "memory",
+              "project": "/p", "memory_key": "k1", "memory_version": 2, "summary": "loser"}],
+        )
+        self.assertEqual([e["id"] for e in mem_merged], ["m-lose", "m-win"])
+
+    def test_adversarial_core_regressions(self):
+        self.store.register_project(self.project)
+        # 1. git_sync --squash abort restores BOTH orig HEAD and partial index staging
+        (self.project / "partial.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "add", "partial.py"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "commit", "-qm", "base partial"], check=True)
+        (self.project / "partial.py").write_text("line1-wip\nline2\nline3\n", encoding="utf-8")
+        self.store.checkpoint(self.project, tool="codex", summary="wip A")
+        (self.project / "partial.py").write_text("line1-wip\nline2-wip\nline3\n", encoding="utf-8")
+        self.store.checkpoint(self.project, tool="codex", summary="wip B")
+        orig_head = subprocess.run(["git", "-C", str(self.project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        # Stage a specific version into index, then modify working tree differently
+        (self.project / "partial.py").write_text("staged-only-version\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "add", "partial.py"], check=True)
+        (self.project / "partial.py").write_text("worktree-extra-version\n", encoding="utf-8")
+        # Force commit-msg hook failure during squash
+        hdir = self.project / ".agent-baton" / "hooks"
+        hdir.mkdir(parents=True, exist_ok=True)
+        cm = hdir / "commit-msg"
+        cm.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        cm.chmod(0o755)
+        subprocess.run(["git", "-C", str(self.project), "config", "--local", "core.hooksPath", str(hdir)], check=True)
+        res_abort = self.store.git_sync(self.project, tool="codex", summary="feat(core): release [DONE]", push=False, squash=True)
+        self.assertIn("commit failed", res_abort.get("push_error", ""))
+        after_head = subprocess.run(["git", "-C", str(self.project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(after_head, orig_head)
+        staged_blob = subprocess.run(["git", "-C", str(self.project), "show", ":partial.py"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(staged_blob, "staged-only-version\n")
+        self.assertEqual((self.project / "partial.py").read_text(encoding="utf-8"), "worktree-extra-version\n")
+
+        # 2. rollback(force=False) does NOT treat .agent-baton-notes.txt as baton metadata
+        subprocess.run(["git", "-C", str(self.project), "reset", "HEAD"], capture_output=True)
+        subprocess.run(["git", "-C", str(self.project), "checkout", "--", "partial.py"], check=True)
+        (self.project / ".agent-baton-notes.txt").write_text("user file\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.store.rollback(self.project, steps=1, force=False)
+        (self.project / ".agent-baton-notes.txt").unlink()
+
+        # 3. security_report catches dangling symlinks and checks index.sqlite3
+        dangling = self.store.root / "index.sqlite3"
+        dangling.unlink(missing_ok=True)
+        os.symlink(self.home / "nonexistent-target", dangling)
+        sec = self.store.security_report()
+        self.assertTrue(any("symlink" in iss and "index.sqlite3" in iss for iss in sec["issues"]), sec["issues"])
+        dangling.unlink()
+
+        # 4. _latest_memories disambiguates same-basename projects
+        p_a = (self.home / "org_a" / "app").resolve()
+        p_b = (self.home / "org_b" / "app").resolve()
+        for p in (p_a, p_b):
+            p.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=p, check=True)
+            self.store.register_project(p)
+        self.store.remember("claude", "same-key", "decision", "fact from org_a", project=p_a)
+        self.store.remember("claude", "same-key", "decision", "fact from org_b", project=p_b)
+        mems = self.store._latest_memories()
+        summaries = {m["summary"] for m in mems.values()}
+        self.assertIn("fact from org_a", summaries)
+        self.assertIn("fact from org_b", summaries)
+
 
 if __name__ == "__main__":
     unittest.main()
