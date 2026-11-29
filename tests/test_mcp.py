@@ -110,6 +110,9 @@ class McpSurfaceTests(unittest.TestCase):
         self.assertIn("sessions", tool_names)
         self.assertIn("resume", tool_names)
         self.assertIn("transcript", tool_names)
+        by_name = {tool["name"]: tool for tool in tools["result"]["tools"]}
+        for tname in ("status", "start", "heartbeat", "finish", "checkpoint", "checkpoints", "rollback", "handoff", "pickup", "resume", "transcript"):
+            self.assertNotIn("project", by_name[tname]["inputSchema"].get("required", []), tname)
         self.assertEqual(len(resources["result"]["resources"]), 6)
         self.assertIn("baton://handoffs", [r["uri"] for r in resources["result"]["resources"]])
         self.assertEqual(len(prompts["result"]["prompts"]), 3)
@@ -202,6 +205,13 @@ class McpSurfaceTests(unittest.TestCase):
             res_data = json.loads(res["result"]["content"][0]["text"])
             self.assertEqual(res_data["status"], "resumed")
             self.assertEqual(res_data["handoff"]["handoff_id"], hid)
+
+            # baton://handoffs still surfaces recent completed handoff index after pickup
+            res_ho_after = bm.handle_request({
+                "jsonrpc": "2.0", "id": 15, "method": "resources/read",
+                "params": {"uri": "baton://handoffs"},
+            }, self.store)
+            self.assertIn(hid, json.dumps(res_ho_after, ensure_ascii=False))
 
             tr = bm.handle_request({
                 "jsonrpc": "2.0", "id": 14, "method": "tools/call",

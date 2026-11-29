@@ -32,8 +32,8 @@ def main() -> int:
     print(f"registered projects: {len(store.registered_projects())}")
     print(f"archived workbench events: {archived}")
 
-    # Fallback Git sync across registered projects
-    sync_results = store.sync_all_projects_git(push=True)
+    # Refresh local baton projections across registered projects
+    sync_results = store.sync_all_projects_git()
     for res in sync_results:
         if res.get("committed") or res.get("pushed"):
             print(f"git sync: {res['project']} (commit={res.get('commit')}, pushed={res.get('pushed')})")

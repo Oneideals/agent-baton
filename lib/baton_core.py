@@ -74,10 +74,37 @@ SENSITIVE_FILE_PATTERNS = [
 ]
 
 SENSITIVE_WHITELIST_PATTERNS = [
-    re.compile(r"(?i)\.env\.(example|sample|template)$"),
+    re.compile(r"(?i)\.env(?:\.[^/]+)?\.(example|sample|template)$"),
     re.compile(r"(?i)example\.env$"),
     re.compile(r"(?i)template\.env$"),
 ]
+
+SECRET_WORKTREE_PATTERNS = [
+    re.compile(r"(?i)(^|/)\.env(\.[^/]+)?$"),
+    re.compile(r"(?i)(^|/)(secrets?|credentials?|private_key|id_rsa|id_ed25519|id_ecdsa)(?:\.(json|ya?ml|toml|ini|conf|cfg|env|txt|xml|plist|properties|key|pem))?$"),
+    re.compile(r"(?i)\.(pem|key|p12|pfx|keystore|jks)$"),
+    re.compile(r"(?i)(^|/)(auth|tokens?|session)\.json$"),
+]
+
+SECTION_3_FORBIDDEN_RE = re.compile(
+    r"(hooks/|tests/|lib/|bin/|PROTOCOL\.md|(?<![a-zA-Z0-9_])pytest(?![a-zA-Z0-9_]))",
+    re.I,
+)
+
+
+def validate_release_note(text: str) -> str:
+    """校验第 3 段用户向发布日志，拦截内部路径、测试词及 U+FFFD。"""
+    if "\ufffd" in text:
+        bad = text.index("\ufffd")
+        raise ValueError(
+            f"--release-note 含 U+FFFD 替换字符（第 {bad} 字符附近：{text[max(0, bad-12):bad+12]!r}），"
+            "说明文本编码已损坏，拒绝写进提交历史"
+        )
+    if text and SECTION_3_FORBIDDEN_RE.search(text):
+        raise ValueError(
+            "第 3 段（官网/用户端发布日志）不得包含内部路径或测试词（hooks/、tests/、lib/、bin/、PROTOCOL.md、pytest）"
+        )
+    return text
 
 DIFF_SECRET_PATTERNS = [
     (re.compile(r"sk-[A-Za-z0-9_-]{20,}"), "OpenAI/Anthropic/LLM API Key"),
@@ -102,13 +129,16 @@ _FALLBACK_TOOL_ALIASES = {
 }
 
 
-def _canon_tool_name(tool: Optional[str]) -> str:
+def canon_tool_name(tool: Optional[str]) -> str:
     raw = (tool or "").strip().casefold()
     if not raw or raw == "any":
         return raw
     if _bt is not None:
         return _bt.canonical_tool_name(raw)
     return _FALLBACK_TOOL_ALIASES.get(raw, raw)
+
+
+_canon_tool_name = canon_tool_name
 
 
 def _volume_suspicious(path: pathlib.Path) -> bool:
@@ -953,7 +983,7 @@ class Store:
         a = (account or "").strip()
         return f"{t}:{a}" if a else t
 
-    def _collect_pending_handoffs_from_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _collect_handoffs_from_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         handoffs: Dict[str, Dict[str, Any]] = {}
         for e in events:
             if e.get("kind") == "handoff":
@@ -968,9 +998,20 @@ class Store:
                     handoffs[hid]["accepted_at"] = e.get("ts")
                     handoffs[hid]["accepted_account"] = e.get("account", "")
                     handoffs[hid]["accepted_session"] = e.get("session_id", "")
-        pending = [h for h in handoffs.values() if h.get("status") == "pending"]
-        pending.sort(key=lambda h: h.get("ts", ""))
-        return pending
+        items = list(handoffs.values())
+        items.sort(key=lambda h: h.get("ts", ""))
+        return items
+
+    def _collect_pending_handoffs_from_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [h for h in self._collect_handoffs_from_events(events) if h.get("status") == "pending"]
+
+    def list_handoffs(self, project: pathlib.Path, *, limit: int = 20) -> List[Dict[str, Any]]:
+        project = self.project_root(project)
+        events = self.read_jsonl(project / ".agent-baton" / "events.jsonl")
+        items = self._collect_handoffs_from_events(events)
+        pending = [h for h in items if h.get("status") == "pending"]
+        recent = [h for h in reversed(items) if h.get("status") != "pending"][: max(0, limit - len(pending))]
+        return pending + recent
 
     def _render_handoff_markdown(
         self,
@@ -1474,7 +1515,7 @@ class Store:
         return resolved
 
     @classmethod
-    def _resolve_bundle_file(
+    def resolve_bundle_file(
         cls,
         project: pathlib.Path,
         bundle_path: Optional[str],
@@ -1493,6 +1534,8 @@ class Store:
         if not resolved.is_relative_to(bdir):
             return None
         return resolved
+
+    _resolve_bundle_file = resolve_bundle_file
 
     @classmethod
     def _verify_bundle_checksum(cls, project: pathlib.Path, envelope: Dict[str, Any]) -> bool:
@@ -1612,13 +1655,13 @@ class Store:
         req_tool = _canon_tool_name(tool)
         if src_tool != req_tool:
             return True
-        if allow_same_tool:
-            return True
-        # Same tool: allow cross-account or cross-session handoff, block exact same session
+        # Same tool: exact same source session is always blocked even when allow_same_tool is requested
         src_sid = str(envelope.get("session_id") or "").strip()
         req_sid = str(session_id or "").strip()
         if src_sid and req_sid:
             return src_sid != req_sid
+        if allow_same_tool:
+            return True
         src_acct = str(envelope.get("from_account") or "").strip()
         req_acct = str(account or "").strip()
         if src_acct and req_acct and src_acct != req_acct:
@@ -1767,6 +1810,15 @@ class Store:
             pass
         return [accepted_envelope]
 
+    def _inject_delta_into_brief(self, brief_md: str, delta: Dict[str, Any]) -> str:
+        if not brief_md or not delta.get("entries") or "## 1.5 离开期间增量变化" in brief_md:
+            return brief_md
+        delta_block = "\n".join(self._render_delta_lines(delta))
+        marker = "\n## 2. 客观开发现场"
+        if marker in brief_md:
+            return brief_md.replace(marker, delta_block + "\n" + marker, 1)
+        return brief_md.rstrip("\n") + "\n" + delta_block + "\n"
+
     def resume(
         self,
         project: pathlib.Path,
@@ -1774,7 +1826,7 @@ class Store:
         *,
         account: Optional[str] = None,
         session_id: Optional[str] = None,
-        workstream: str = "default",
+        workstream: Optional[str] = None,
         handoff_id: Optional[str] = None,
         rescue: bool = False,
         from_tool: Optional[str] = None,
@@ -1784,6 +1836,7 @@ class Store:
         before_user: Optional[int] = None,
         last_n: Optional[int] = None,
         accept: bool = True,
+        allow_same_tool: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         if not rescue:
@@ -1793,7 +1846,7 @@ class Store:
                 accept=accept,
                 session_id=session_id,
                 account=account,
-                allow_same_tool=True,
+                allow_same_tool=allow_same_tool,
                 handoff_id=handoff_id,
                 workstream=None if handoff_id else (workstream if workstream else None),
             )
@@ -1802,20 +1855,14 @@ class Store:
                 if env.get("bundle_path") and not self._verify_bundle_checksum(project, env):
                     raise ValueError(f"handoff bundle integrity check failed for {env.get('handoff_id')}")
                 brief_md = ""
-                md_path = self._resolve_bundle_file(project, env.get("bundle_path"), "HANDOFF.md")
+                md_path = self.resolve_bundle_file(project, env.get("bundle_path"), "HANDOFF.md")
                 if md_path is not None and md_path.exists() and md_path.is_file():
                     brief_md = md_path.read_text(encoding="utf-8")
                     env["handoff_md_path"] = str(md_path)
                 else:
                     env.pop("handoff_md_path", None)
-                delta = env.get("delta") or {"workstream": env.get("workstream") or workstream, "since_handoff_id": None, "entries": []}
-                if brief_md and delta.get("entries") and "## 1.5 离开期间增量变化" not in brief_md:
-                    delta_block = "\n".join(self._render_delta_lines(delta))
-                    marker = "\n## 2. 客观开发现场"
-                    if marker in brief_md:
-                        brief_md = brief_md.replace(marker, delta_block + "\n" + marker, 1)
-                    else:
-                        brief_md = brief_md.rstrip("\n") + "\n" + delta_block + "\n"
+                delta = env.get("delta") or {"workstream": env.get("workstream") or workstream or "default", "since_handoff_id": None, "entries": []}
+                brief_md = self._inject_delta_into_brief(brief_md, delta)
                 return {
                     "status": "resumed" if accept else "pending_preview",
                     "handoff": env,
@@ -1894,6 +1941,7 @@ class Store:
                 src_tool = chosen.tool
                 src_sid = chosen.session_id
 
+        rescue_ws = workstream or "default"
         summary = f"离线救援接续 ({src_tool} session {src_sid[:12]})"
         created = self.handoff(
             project,
@@ -1901,7 +1949,7 @@ class Store:
             summary=summary,
             to_tool=target_tool,
             session_id=src_sid,
-            workstream=workstream,
+            workstream=rescue_ws,
             from_session=src_sid,
             attach_transcript=True,
             budget=budget,
@@ -1924,16 +1972,10 @@ class Store:
             env = picked[0] if picked else created
         else:
             env = dict(created)
-            env["delta"] = self._compute_workstream_delta(project, workstream, target_tool, account)
+            env["delta"] = self._compute_workstream_delta(project, rescue_ws, target_tool, account)
         brief_md = pathlib.Path(created["handoff_md_path"]).read_text(encoding="utf-8")
-        delta = env.get("delta") or {"workstream": workstream, "since_handoff_id": None, "entries": []}
-        if brief_md and delta.get("entries") and "## 1.5 离开期间增量变化" not in brief_md:
-            delta_block = "\n".join(self._render_delta_lines(delta))
-            marker = "\n## 2. 客观开发现场"
-            if marker in brief_md:
-                brief_md = brief_md.replace(marker, delta_block + "\n" + marker, 1)
-            else:
-                brief_md = brief_md.rstrip("\n") + "\n" + delta_block + "\n"
+        delta = env.get("delta") or {"workstream": rescue_ws, "since_handoff_id": None, "entries": []}
+        brief_md = self._inject_delta_into_brief(brief_md, delta)
         return {
             "status": "rescued" if accept else "rescue_preview",
             "handoff": env,
@@ -2113,6 +2155,10 @@ class Store:
         return result
 
     def _unstage_baton_meta(self, project: pathlib.Path, git_env: Dict[str, str], timeout: int = 15) -> None:
+        head_ok = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, env=git_env, timeout=timeout,
+        ).returncode == 0
         for rel in BATON_META_PATHS:
             check = subprocess.run(
                 ["git", "-C", str(project), "diff", "--cached", "--quiet", "--", rel],
@@ -2120,10 +2166,16 @@ class Store:
             )
             if check.returncode == 0:
                 continue
-            subprocess.run(
-                ["git", "-C", str(project), "reset", "HEAD", "--", rel],
-                capture_output=True, env=git_env, timeout=timeout,
-            )
+            if head_ok:
+                subprocess.run(
+                    ["git", "-C", str(project), "reset", "HEAD", "--", rel],
+                    capture_output=True, env=git_env, timeout=timeout,
+                )
+            else:
+                subprocess.run(
+                    ["git", "-C", str(project), "rm", "--cached", "-r", "--ignore-unmatch", "--", rel],
+                    capture_output=True, env=git_env, timeout=timeout,
+                )
 
     def checkpoint(
         self,
@@ -3072,33 +3124,59 @@ class Store:
         changes.append({"path": str(codex_hooks_json), "action": ch_action})
         return {"scope": "user", "force": force, "changes": changes}
 
-    def install_project(self, project: pathlib.Path, source_root: pathlib.Path, force: bool = False) -> Dict[str, Any]:
-        root = self.project_root(project)
+    def _sync_project_hooks_and_gitignore(
+        self,
+        root: pathlib.Path,
+        source_root: pathlib.Path,
+        *,
+        force_hooks: bool,
+        check_diff: bool,
+    ) -> Dict[str, Any]:
         hooks_dir = root / ".agent-baton" / "hooks"
         codex_hooks_dir = hooks_dir / "codex"
+        fixed: List[str] = []
+
         for hook in self._codex_hook_sources(source_root):
             dst = codex_hooks_dir / hook.name
-            self._install_file(hook, dst, force)
-            if hook.suffix == ".sh":
-                dst.chmod(0o755)
+            if not check_diff or not dst.exists() or dst.read_bytes() != hook.read_bytes():
+                self._install_file(hook, dst, force=force_hooks)
+                if hook.suffix == ".sh":
+                    dst.chmod(0o755)
+                if "codex_hooks" not in fixed:
+                    fixed.append("codex_hooks")
+
         session_ctx_src = source_root / "hooks" / "session-context.sh"
         session_ctx_dst = hooks_dir / "session-context.sh"
-        if session_ctx_src.exists():
-            self._install_file(session_ctx_src, session_ctx_dst, force)
+        if session_ctx_src.exists() and (not check_diff or not session_ctx_dst.exists() or session_ctx_dst.read_bytes() != session_ctx_src.read_bytes()):
+            self._install_file(session_ctx_src, session_ctx_dst, force=force_hooks)
             session_ctx_dst.chmod(0o755)
+            fixed.append("session_context_hook")
+
         codex_hooks_json = codex_hooks_dir / "hooks.json"
-        self._install_codex_hooks_json(codex_hooks_json, codex_hooks_dir, session_ctx_dst, force=force)
+        if self._install_codex_hooks_json(codex_hooks_json, codex_hooks_dir, session_ctx_dst, force=force_hooks) == "written":
+            fixed.append("codex_hooks_json")
+
         for git_hook in ("pre-push", "commit-msg"):
             src = source_root / "hooks" / git_hook
-            if src.exists():
-                dst = hooks_dir / git_hook
-                self._install_file(src, dst, force)
+            dst = hooks_dir / git_hook
+            if src.exists() and (not check_diff or not dst.exists() or dst.read_bytes() != src.read_bytes()):
+                self._install_file(src, dst, force=force_hooks)
                 dst.chmod(0o755)
-        subprocess.run(["git", "-C", str(root), "config", "--local", "core.hooksPath", str(hooks_dir)], check=True)
+                if f"git_hook:{git_hook}" not in fixed:
+                    fixed.append(f"git_hook:{git_hook}")
+
+        current = subprocess.run(
+            ["git", "-C", str(root), "config", "--local", "--get", "core.hooksPath"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        if current != str(hooks_dir):
+            subprocess.run(["git", "-C", str(root), "config", "--local", "core.hooksPath", str(hooks_dir)], check=True)
+            fixed.append("core.hooksPath")
+
         ignore_path = root / ".gitignore"
         existing = ignore_path.read_text() if ignore_path.exists() else ""
         lines = existing.splitlines()
-        added = []
+        added: List[str] = []
         for entry in ("PROGRESS.md", ".agent-baton/", ".agent-baton.md"):
             if entry not in lines:
                 added.append(entry)
@@ -3106,13 +3184,40 @@ class Store:
         if added:
             ig_mode = (ignore_path.stat().st_mode & 0o777) if ignore_path.exists() else 0o644
             atomic_write(ignore_path, "\n".join(lines).rstrip() + "\n", mode=ig_mode)
+            fixed.append(".gitignore")
+
+        # 若投影文件已被误跟踪，从索引移除（保留工作区文件）
+        for rel in BATON_META_PATHS:
+            ls_res = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "--", rel],
+                capture_output=True, text=True,
+            )
+            if ls_res.returncode == 0 and ls_res.stdout.strip():
+                subprocess.run(
+                    ["git", "-C", str(root), "rm", "--cached", "-r", "--ignore-unmatch", "--", rel],
+                    capture_output=True,
+                )
+                if "untracked_meta" not in fixed:
+                    fixed.append("untracked_meta")
+
+        return {
+            "hooks_dir": hooks_dir,
+            "codex_hooks_dir": codex_hooks_dir,
+            "codex_hooks_json": codex_hooks_json,
+            "gitignore_added": added,
+            "fixed": fixed,
+        }
+
+    def install_project(self, project: pathlib.Path, source_root: pathlib.Path, force: bool = False) -> Dict[str, Any]:
+        root = self.project_root(project)
+        res = self._sync_project_hooks_and_gitignore(root, source_root, force_hooks=force, check_diff=False)
         return {
             "scope": "project",
             "project": str(root),
-            "hooks_path": str(hooks_dir),
-            "codex_hooks_path": str(codex_hooks_dir),
-            "codex_hooks_config": str(codex_hooks_json),
-            "gitignore_added": added,
+            "hooks_path": str(res["hooks_dir"]),
+            "codex_hooks_path": str(res["codex_hooks_dir"]),
+            "codex_hooks_config": str(res["codex_hooks_json"]),
+            "gitignore_added": res["gitignore_added"],
         }
 
     def _timeline_fingerprint(self, project: Optional[pathlib.Path]) -> str:
@@ -3269,9 +3374,26 @@ class Store:
             return False
 
     def security_report(self) -> Dict[str, Any]:
-        issues = []
+        issues: List[str] = []
         paths = [self.workbench_path, self.projects_path, self.root / "index.sqlite3"]
         secret_scan_paths: List[pathlib.Path] = [self.workbench_path]
+        hook_paths: List[tuple[pathlib.Path, bool]] = []  # (path, require_exec)
+
+        home = pathlib.Path.home()
+        for cfg in (home / ".codex" / "hooks.json", home / ".gemini" / "config" / "hooks.json"):
+            if cfg.exists() or cfg.is_symlink():
+                hook_paths.append((cfg, False))
+        user_ctx = self.root / "hooks" / "session-context.sh"
+        if user_ctx.exists() or user_ctx.is_symlink():
+            hook_paths.append((user_ctx, True))
+        user_codex_dir = self.root / "hooks" / "codex"
+        if user_codex_dir.is_dir():
+            for p in sorted(user_codex_dir.iterdir()):
+                if p.suffix == ".sh":
+                    hook_paths.append((p, True))
+                elif p.is_file() or p.is_symlink():
+                    hook_paths.append((p, False))
+
         for project in self.registered_projects():
             ev_p = project / ".agent-baton" / "events.jsonl"
             paths.append(ev_p)
@@ -3291,6 +3413,59 @@ class Store:
                     paths.append(child)
                     if not child.is_symlink() and child.is_file() and child.name in ("HANDOFF.md", "bundle.json", "transcript.jsonl"):
                         secret_scan_paths.append(child)
+
+            # Hook paths in project
+            hp_res = subprocess.run(
+                ["git", "-C", str(project), "config", "--local", "--get", "core.hooksPath"],
+                capture_output=True, text=True,
+            )
+            hp_val = hp_res.stdout.strip() if hp_res.returncode == 0 else ""
+            if hp_val:
+                hp_dir = pathlib.Path(hp_val).expanduser()
+                if not hp_dir.is_absolute():
+                    hp_dir = project / hp_dir
+                if hp_dir.is_symlink():
+                    issues.append(f"unexpected symlink on hook path: {hp_dir}")
+                elif not hp_dir.exists():
+                    issues.append(f"missing core.hooksPath directory: {hp_dir}")
+                else:
+                    for hname in ("pre-push", "commit-msg"):
+                        hp_script = hp_dir / hname
+                        if hp_script.exists() or hp_script.is_symlink():
+                            hook_paths.append((hp_script, True))
+            for gh in ("pre-push", "commit-msg"):
+                gh_p = project / ".git" / "hooks" / gh
+                if gh_p.exists() or gh_p.is_symlink():
+                    hook_paths.append((gh_p, True))
+            proj_hooks = project / ".agent-baton" / "hooks"
+            if proj_hooks.exists():
+                for hname in ("pre-push", "commit-msg", "session-context.sh"):
+                    hp = proj_hooks / hname
+                    if hp.exists() or hp.is_symlink():
+                        hook_paths.append((hp, True))
+                codex_sub = proj_hooks / "codex"
+                if codex_sub.is_dir():
+                    for cp in sorted(codex_sub.iterdir()):
+                        if cp.suffix == ".sh":
+                            hook_paths.append((cp, True))
+                        elif cp.is_file() or cp.is_symlink():
+                            hook_paths.append((cp, False))
+
+            # Suspected secret files tracked or unignored in project worktree
+            ls_res = subprocess.run(
+                ["git", "-C", str(project), "ls-files", "--cached", "--others", "--exclude-standard"],
+                capture_output=True, text=True,
+            )
+            if ls_res.returncode == 0:
+                for rel in ls_res.stdout.splitlines():
+                    rel_s = rel.strip()
+                    if not rel_s or _is_baton_meta(rel_s):
+                        continue
+                    if any(w.search(rel_s) for w in SENSITIVE_WHITELIST_PATTERNS):
+                        continue
+                    if any(pat.search(rel_s) for pat in SECRET_WORKTREE_PATTERNS):
+                        issues.append(f"suspected secret file in project: {project / rel_s}")
+
         for path in paths:
             if path.is_symlink():
                 issues.append(f"unexpected symlink: {path}")
@@ -3300,6 +3475,24 @@ class Store:
             mode = path.stat().st_mode & 0o777
             if mode & 0o077:
                 issues.append(f"loose permissions on {path}: {oct(mode)}")
+
+        seen_hooks: set[str] = set()
+        for hpath, require_exec in hook_paths:
+            key = str(hpath.parent.resolve() / hpath.name) if hpath.parent.exists() else str(hpath)
+            if key in seen_hooks:
+                continue
+            seen_hooks.add(key)
+            if hpath.is_symlink():
+                issues.append(f"unexpected symlink on hook path: {hpath}")
+                continue
+            if not hpath.exists():
+                continue
+            mode = hpath.stat().st_mode & 0o777
+            if mode & 0o022:
+                issues.append(f"writable hook permissions on {hpath}: {oct(mode)}")
+            if require_exec and hpath.is_file() and not os.access(hpath, os.X_OK):
+                issues.append(f"non-executable hook script: {hpath}")
+
         for spath in secret_scan_paths:
             if not spath.exists() or not spath.is_file():
                 continue
@@ -3314,10 +3507,8 @@ class Store:
         return {"issues": issues}
 
     def doctor_fix(self, project: pathlib.Path, source_root: Optional[pathlib.Path] = None) -> List[str]:
-        root = self.project_root(project)
         src_root = source_root or pathlib.Path(__file__).resolve().parents[1]
-        hooks_dir = root / ".agent-baton" / "hooks"
-        fixed = []
+        fixed: List[str] = []
         cli_target = pathlib.Path.home() / ".local" / "bin" / "baton"
         cli_src = src_root / "bin" / "baton"
         if cli_src.exists() and (not cli_target.exists() or (cli_target.is_symlink() and cli_target.resolve() != cli_src.resolve())):
@@ -3326,51 +3517,12 @@ class Store:
             cli_target.parent.mkdir(parents=True, exist_ok=True)
             cli_target.symlink_to(cli_src)
             fixed.append("cli_symlink")
-        codex_hooks_dir = hooks_dir / "codex"
-        for chook in self._codex_hook_sources(src_root):
-            cdst = codex_hooks_dir / chook.name
-            if not cdst.exists() or cdst.read_bytes() != chook.read_bytes():
-                self._install_file(chook, cdst, force=True)
-                if chook.suffix == ".sh":
-                    cdst.chmod(0o755)
-                if "codex_hooks" not in fixed:
-                    fixed.append("codex_hooks")
-        session_ctx_src = src_root / "hooks" / "session-context.sh"
-        session_ctx_dst = hooks_dir / "session-context.sh"
-        if session_ctx_src.exists() and (not session_ctx_dst.exists() or session_ctx_dst.read_bytes() != session_ctx_src.read_bytes()):
-            self._install_file(session_ctx_src, session_ctx_dst, force=True)
-            session_ctx_dst.chmod(0o755)
-            fixed.append("session_context_hook")
-        codex_hooks_json = codex_hooks_dir / "hooks.json"
-        if self._install_codex_hooks_json(codex_hooks_json, codex_hooks_dir, session_ctx_dst, force=True) == "written":
-            fixed.append("codex_hooks_json")
-        for git_hook in ("pre-push", "commit-msg"):
-            src = src_root / "hooks" / git_hook
-            dst = hooks_dir / git_hook
-            if src.exists() and (not dst.exists() or dst.read_bytes() != src.read_bytes()):
-                self._install_file(src, dst, force=True)
-                dst.chmod(0o755)
-                if f"git_hook:{git_hook}" not in fixed:
-                    fixed.append(f"git_hook:{git_hook}")
-        current = subprocess.run(
-            ["git", "-C", str(root), "config", "--local", "--get", "core.hooksPath"],
-            capture_output=True, text=True,
-        ).stdout.strip()
-        if current != str(hooks_dir):
-            subprocess.run(["git", "-C", str(root), "config", "--local", "core.hooksPath", str(hooks_dir)], check=True)
-            fixed.append("core.hooksPath")
-        ignore_path = root / ".gitignore"
-        existing = ignore_path.read_text() if ignore_path.exists() else ""
-        lines = existing.splitlines()
-        added = []
-        for entry in ("PROGRESS.md", ".agent-baton/", ".agent-baton.md"):
-            if entry not in lines:
-                added.append(entry)
-                lines.append(entry)
-        if added:
-            ig_mode = (ignore_path.stat().st_mode & 0o777) if ignore_path.exists() else 0o644
-            atomic_write(ignore_path, "\n".join(lines).rstrip() + "\n", mode=ig_mode)
-            fixed.append(".gitignore")
+        try:
+            root = self.project_root(project)
+        except (ValueError, FileNotFoundError):
+            return fixed
+        res = self._sync_project_hooks_and_gitignore(root, src_root, force_hooks=True, check_diff=True)
+        fixed.extend(res["fixed"])
         return fixed
 
     def doctor(self) -> List[str]:
@@ -3660,6 +3812,7 @@ class Store:
         open_issues: List[Dict[str, Any]],
         risks: Optional[List[str]],
         rollback: Optional[str],
+        compat: Optional[str] = None,
     ) -> List[str]:
         lines = ["", "## 5. 风险、回滚与待办", ""]
         clean_risks = [risk.strip() for risk in (risks or []) if risk and risk.strip()]
@@ -3668,6 +3821,7 @@ class Store:
             lines.extend(f"  - {risk}" for risk in clean_risks)
         else:
             lines.append("  - 未提供风险说明。")
+        lines.append(f"- 兼容：{(compat or '').strip() or '未提供兼容性说明。'}")
         lines.append(f"- 回滚：{(rollback or '').strip() or 'git revert <release-sha>。'}")
         lines.append("- 待办：")
         if open_issues:
@@ -3686,22 +3840,14 @@ class Store:
         groups: Dict[str, List[tuple[str, str]]] = {}
         for st, path in non_meta:
             lp = path.lower()
-            if "apps/extension" in lp or lp.endswith("manifest.json"):
-                grp = "Extension 插件端 (`apps/extension/`)"
-            elif "internal/webui" in lp or lp.startswith("webui/") or lp.startswith("static/"):
-                grp = "WebUI 前端与多语言 (`internal/webui/`)"
-            elif "internal/api" in lp or lp.startswith("api/"):
-                grp = "后端 API 与路由处理 (`internal/api/`)"
-            elif "internal/scheduler" in lp or "internal/domain" in lp or "scheduler" in lp or "engine" in lp or lp.endswith("types.go"):
-                grp = "后端核心与调度引擎 (`internal/scheduler/`, `internal/domain/`)"
-            elif "docker" in lp or lp.startswith("deploy") or lp.startswith("infra"):
-                grp = "容器化与部署配置 (`Dockerfile`, `docker-compose`)"
-            elif lp.startswith("docs/") or (lp.endswith(".md") and not lp.endswith("progress.md")):
+            if lp.startswith("docs/") or (lp.endswith(".md") and not lp.endswith("progress.md")):
                 grp = "项目说明与技术文档 (`docs/`)"
-            elif lp in (".gitignore", ".dockerignore") or ".github" in lp:
-                grp = "工程配置与安全规则"
+            elif lp.startswith("tests/") or pathlib.PurePosixPath(lp).name.startswith("test_"):
+                grp = "测试与验证 (`tests/`)"
+            elif lp in (".gitignore", ".dockerignore", "pytest.ini") or ".github" in lp or lp.endswith((".toml", ".yaml", ".yml")):
+                grp = "工程配置与规则"
             else:
-                grp = "其他业务组件"
+                grp = "核心实现与脚本"
             groups.setdefault(grp, []).append((st, path))
 
         lines: List[str] = []
@@ -3711,43 +3857,10 @@ class Store:
             idx += 1
             sub_items: List[str] = []
             for st, path in file_list:
-                fname = pathlib.PurePosixPath(path).name
-                lp = path.lower()
-                # 调用方给了这个文件的说明就用它。下面那串按文件名硬编码的规则只认得
-                # local-monitor 的布局，换个仓库全部落到「更新 `路径`」的报菜名兜底。
                 note = (file_notes or {}).get(path)
                 if note:
                     verb = {"A": "新增", "D": "删除", "R": "重命名"}.get(st, "修改")
                     sub_items.append(f"{verb} `{path}`（{note}）")
-                    continue
-                if fname == "background.js":
-                    sub_items.append("重构 background.js 插件后台通信与跨页面消息调度")
-                elif fname == "content.js":
-                    sub_items.append("优化 content.js 页面内容抓取与元素选择器逻辑")
-                elif fname in ("popup.js", "popup.html", "popup.css"):
-                    sub_items.append(f"优化 {fname} 插件弹窗面板与交互样式")
-                elif fname in ("monitors.html", "_monitor_form.html", "drawer.html"):
-                    sub_items.append(f"升级 {fname} 监控管理与抽屉表单视图")
-                elif fname in ("zh.json", "en.json", "i18n.js"):
-                    sub_items.append(f"完善 {fname} 中英文多语言词条文案")
-                elif fname == "app.css":
-                    sub_items.append("统一 app.css 全局界面样式与排版布局")
-                elif fname in ("format.js", "format.test.mjs", "store.js"):
-                    sub_items.append(f"优化 {fname} 数据处理与状态管理，补充验证")
-                elif fname == "handlers_monitors.go":
-                    sub_items.append("新增/优化 handlers_monitors.go 监控项后端接口")
-                elif fname == "router.go":
-                    sub_items.append("注册 router.go 监控项路由规则")
-                elif fname == "engine.go":
-                    sub_items.append("调整 engine.go 调度引擎核心与执行周期")
-                elif fname == "engine_test.go":
-                    sub_items.append("补充 engine_test.go 调度引擎单元测试")
-                elif fname in ("Dockerfile", "docker-compose.yml", ".dockerignore"):
-                    sub_items.append(f"配置 {fname} 容器化构建与编排")
-                elif lp.startswith("docs/"):
-                    sub_items.append(f"更新 {fname} 技术与部署文档")
-                elif fname == ".gitignore":
-                    sub_items.append("完善 .gitignore 敏感文件与本地状态忽略规则")
                 else:
                     action_name = "新增" if st == "A" else ("删除" if st == "D" else "更新")
                     sub_items.append(f"{action_name} `{path}`")
@@ -3781,10 +3894,9 @@ class Store:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
         if scope == "all" and release_notes:
-            s3_bad = re.compile(r"(hooks/|tests/|lib/|bin/|PROTOCOL\.md|(?<![a-zA-Z0-9_])pytest(?![a-zA-Z0-9_]))")
             for rn in release_notes:
-                if rn and s3_bad.search(rn):
-                    raise ValueError("第 3 段（官网/用户端发布日志）不得包含内部路径或测试词（hooks/、tests/、lib/、bin/、PROTOCOL.md、pytest）")
+                if rn:
+                    validate_release_note(rn)
         effective_squash = bool(squash) and not bool(no_squash)
         project = self.project_root(project)
         self.write_project_view(project)
@@ -3813,12 +3925,6 @@ class Store:
             GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
         )
 
-        # scope="projection"(定时器)只提交 baton 自己生成的投影,绝不代人提交源码。
-        # 做法是把暂存动作导向一个临时索引:先从 HEAD 读一份树,再只把投影路径加进去。
-        # 这样下游的敏感文件过滤、密钥扫描、diff --cached 全都照旧走索引,
-        # 而人真正的暂存区一个字节都不动 —— 用 git add + commit 则会把人已经
-        # 暂存好的源码一并带走,等于换个形式重演"半成品被自动提交"。
-        temp_index = None
         pre_staged: List[str] = []
         pre_index_tree: Optional[str] = None
         orig_head_before_squash: Optional[str] = None
@@ -3839,9 +3945,9 @@ class Store:
                                             capture_output=True, text=True, env=git_env, timeout=timeout)
             pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
             pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
-            # 当执行全量发版推送 (scope="all" 且 push=True) 时，自动将本地累积的未推送 WIP 快照提交
-            # 压缩 (Soft Reset) 回上游基线，确保最终只生成一个高标准的五段式发版 Commit
-            if push and effective_squash:
+            # 当显式指定 --squash 时，将本地累积的未推送 WIP 快照提交压缩 (Soft Reset) 回上游基线，
+            # 确保最终只生成一个五段式发版 Commit（无论 push=True 还是 --no-push）。
+            if effective_squash:
                 head_before = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
                                              capture_output=True, text=True, env=git_env, timeout=timeout)
                 saved_head = head_before.stdout.strip() if head_before.returncode == 0 else None
@@ -3894,17 +4000,13 @@ class Store:
                                 orig_head_before_squash = saved_head
             subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, env=git_env, timeout=timeout)
 
-        try:
-            return self._git_sync_staged(
-                project, git_env, result, scope=scope, tool=tool, summary=summary,
-                issues=issues, push=push, timeout=timeout, status=status, branch=branch,
-                root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
-                pre_staged=pre_staged, pre_index_tree=pre_index_tree, orig_head=orig_head_before_squash,
-                verifications=verifications, risks=risks, rollback=rollback,
-            )
-        finally:
-            if temp_index is not None and temp_index.exists():
-                temp_index.unlink()
+        return self._git_sync_staged(
+            project, git_env, result, tool=tool, summary=summary,
+            issues=issues, push=push, timeout=timeout, status=status, branch=branch,
+            root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
+            pre_staged=pre_staged, pre_index_tree=pre_index_tree, orig_head=orig_head_before_squash,
+            verifications=verifications, risks=risks, rollback=rollback,
+        )
 
     def _git_sync_staged(
         self,
@@ -3912,7 +4014,6 @@ class Store:
         git_env: Dict[str, str],
         result: Dict[str, Any],
         *,
-        scope: str,
         tool: str,
         summary: Optional[str],
         issues: Optional[List[Dict[str, str]]],
@@ -3950,17 +4051,11 @@ class Store:
 
         staged_check = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"], capture_output=True, env=git_env, timeout=timeout)
         has_staged_changes = (staged_check.returncode != 0)
-        if not has_staged_changes and scope != "projection" and any([root_causes, release_notes, file_notes, verifications, risks, rollback]):
+        if not has_staged_changes and any([root_causes, release_notes, file_notes, verifications, risks, rollback]):
             result["note"] = "no staged changes to commit; 5-section release metadata was not written (pass --squash to consolidate unpushed WIP commits)"
 
         if has_staged_changes:
             change_info = self._extract_git_changes(project, git_env, timeout=timeout)
-
-            # Prevent spam commits when ONLY PROGRESS.md changed during auto sync
-            is_auto_sync = (scope == "projection")
-            if change_info["is_progress_only"] and is_auto_sync:
-                subprocess.run(["git", "-C", str(project), "reset", "HEAD", "PROGRESS.md"], capture_output=True, env=git_env, timeout=timeout)
-                return result
 
             open_issues = status.get("open_issues", [])
             resolved_in_args = [i for i in (issues or []) if i.get("status") == "resolved"]
@@ -3968,67 +4063,31 @@ class Store:
             tag = "[TODO]" if has_todos else "[DONE]"
 
             top_scopes = change_info["top_scopes"]
-            scope_str = ", ".join(top_scopes[:3])
-            file_count = len(change_info["non_meta_files"]) or len(change_info["all_files"])
-
-            if is_auto_sync:
-                # 范围既然只有投影,标题就该如实说是投影同步 —— 旧模板一律打
-                # wip/[TODO],把测试完备的成品也标成半成品,语义是反的。
-                subject = "chore(baton): 同步进度投影"
-            else:
-                clean_summary = (summary or "").strip() or "Update project state"
-                if re.match(r"^[a-zA-Z]+(\([^\)]+\))?:", clean_summary):
-                    if "[DONE]" not in clean_summary and "[TODO]" not in clean_summary:
-                        subject = f"{clean_summary} {tag}"
-                    else:
-                        subject = clean_summary
+            clean_summary = (summary or "").strip() or "Update project state"
+            if re.match(r"^[a-zA-Z]+(\([^\)]+\))?:", clean_summary):
+                if "[DONE]" not in clean_summary and "[TODO]" not in clean_summary:
+                    subject = f"{clean_summary} {tag}"
                 else:
-                    primary_scope = top_scopes[0] if top_scopes else "core"
-                    if "[DONE]" not in clean_summary and "[TODO]" not in clean_summary:
-                        subject = f"feat({primary_scope}): {clean_summary} {tag}"
-                    else:
-                        subject = f"feat({primary_scope}): {clean_summary}"
+                    subject = clean_summary
+            else:
+                primary_scope = top_scopes[0] if top_scopes else "core"
+                if "[DONE]" not in clean_summary and "[TODO]" not in clean_summary:
+                    subject = f"feat({primary_scope}): {clean_summary} {tag}"
+                else:
+                    subject = f"feat({primary_scope}): {clean_summary}"
 
             body_lines = [subject]
-            if is_auto_sync:
-                body_lines.extend([
-                    "",
-                    f"Timestamp: {now_utc()}",
-                    "",
-                    "## 1. 变更摘要",
-                    "",
-                    "- 本地 BATON 进度投影刷新，不进入 Git 提交。",
-                    "",
-                    "## 2. 根因与决策",
-                    "",
-                    "- 不适用：自动同步生成的是本地投影。",
-                    "",
-                    "## 3. 官网/用户端发布日志",
-                    "",
-                    "- 不适用：自动同步没有用户可见变更。",
-                    "",
-                    "## 4. 实现与验证",
-                    "",
-                    "- 不适用：自动同步没有提交源码。",
-                    "",
-                    "## 5. 风险、回滚与待办",
-                    "",
-                    "- 风险：无。",
-                    "- 回滚：无需回滚本地投影。",
-                    "- 待办：无待办。",
-                ])
-            else:
-                body_lines.extend(self._format_change_summary(clean_summary, change_info))
-                body_lines.extend(self._format_root_causes(root_causes))
-                body_lines.extend(self._format_release_notes(release_notes))
-                body_lines.extend(self._format_implementation_and_verification(change_info, file_notes, verifications))
-                todo_issues = list(open_issues)
-                for resolved in resolved_in_args:
-                    todo_issues.append({
-                        "id": resolved.get("id"),
-                        "text": f"已完成：{resolved.get('text')} {tag}",
-                    })
-                body_lines.extend(self._format_risk_rollback_todos(todo_issues, risks, rollback))
+            body_lines.extend(self._format_change_summary(clean_summary, change_info))
+            body_lines.extend(self._format_root_causes(root_causes))
+            body_lines.extend(self._format_release_notes(release_notes))
+            body_lines.extend(self._format_implementation_and_verification(change_info, file_notes, verifications))
+            todo_issues = list(open_issues)
+            for resolved in resolved_in_args:
+                todo_issues.append({
+                    "id": resolved.get("id"),
+                    "text": f"已完成：{resolved.get('text')} {tag}",
+                })
+            body_lines.extend(self._format_risk_rollback_todos(todo_issues, risks, rollback))
 
             commit_msg = "\n".join(body_lines).strip("\n") + "\n"
 
@@ -4056,44 +4115,8 @@ class Store:
                 result["push_error"] = "cannot push: detached HEAD or unknown branch"
                 return result
 
-            if scope == "projection":
-                # git push 推的是整条分支,不只刚生成的投影提交。上游落后时,
-                # 定时器会把用户自己的未推送源码一起推上远端 —— 前面所有
-                # 「不代人提交源码」的克制在最后一步破防。投影推送只有在
-                # upstream..HEAD 的整段 delta(标题+文件)都是 baton 投影时才放行,
-                # 否则抑制并把用户提交留在本地。
-                upstream = None
-                up_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
-                                        capture_output=True, text=True, env=git_env, timeout=timeout)
-                if up_res.returncode == 0:
-                    upstream = up_res.stdout.strip()
-                if upstream:
-                    delta = subprocess.run(["git", "-C", str(project), "diff", "--name-only", f"{upstream}..HEAD"],
-                                           capture_output=True, text=True, env=git_env, timeout=timeout)
-                    files_ok = delta.returncode == 0 and all(
-                        _is_baton_meta(f.strip()) for f in delta.stdout.splitlines() if f.strip())
-                    subj_res = subprocess.run(["git", "-C", str(project), "log", f"{upstream}..HEAD", "--pretty=format:%s"],
-                                              capture_output=True, text=True, env=git_env, timeout=timeout)
-                    subjects = [s.strip() for s in subj_res.stdout.splitlines() if s.strip()]
-                    if not subjects:
-                        # upstream..HEAD 为空:本地没有未推送内容,无事可推,
-                        # 不该报「被抑制」。
-                        return result
-                    subj_ok = subj_res.returncode == 0 and all(
-                        re.match(r"^chore\(baton\):", s) for s in subjects)
-                    if not (files_ok and subj_ok):
-                        result["push_skipped"] = ("projection push suppressed: upstream..HEAD contains non-projection commits"
-                                                  " (user work stays local)")
-                        return result
-                elif result["committed"]:
-                    result["push_skipped"] = "projection push suppressed: no upstream yet; initial branch push belongs to the user"
-                    return result
-
             # If nothing was committed, check if local has unpushed commits
             if not result["committed"]:
-                if scope == "projection":
-                    # 投影本轮没有提交(且上面已校验):无事可推。
-                    return result
                 ahead_check = subprocess.run(
                     ["git", "-C", str(project), "log", "@{u}..HEAD", "--oneline"],
                     capture_output=True,

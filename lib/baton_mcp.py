@@ -5,7 +5,7 @@ import sys
 import urllib.parse
 from typing import Any, Dict, Optional
 
-import baton_core as hc
+import baton_core
 
 PROTOCOL_VERSION = "2026-07-28"
 SERVER_NAME = "agent-baton"
@@ -13,31 +13,31 @@ SERVER_VERSION = "2.4.0"
 
 TOOLS = [
     {"name": "status", "description": "Get project status", "inputSchema": {
-        "type": "object", "properties": {"project": {"type": "string"}}, "required": ["project"]}},
+        "type": "object", "properties": {"project": {"type": "string", "description": "Project path (default: current directory)"}}}},
     {"name": "start", "description": "Register a work lease", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "tool": {"type": "string"},
                        "summary": {"type": "string"}, "files": {"type": "array", "items": {"type": "string"}},
                        "session": {"type": "string"},
                        "intent": {"type": "string", "enum": ["read", "write", "delete", "generate"]}},
-        "required": ["project", "tool", "summary"]}},
+        "required": ["tool", "summary"]}},
     {"name": "heartbeat", "description": "Renew a lease", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "tool": {"type": "string"},
                        "session": {"type": "string"}, "summary": {"type": "string"}},
-        "required": ["project", "tool", "session"]}},
+        "required": ["tool", "session"]}},
     {"name": "finish", "description": "Close a lease", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "tool": {"type": "string"},
                        "session": {"type": "string"}, "summary": {"type": "string"},
                        "issues": {"type": "array", "items": {"type": "object"}}},
-        "required": ["project", "tool", "session", "summary"]}},
+        "required": ["tool", "session", "summary"]}},
     {"name": "checkpoint", "description": "Create a local WIP commit", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "tool": {"type": "string"},
                        "summary": {"type": "string"}, "session": {"type": "string"},
                        "files": {"type": "array", "items": {"type": "string"}}},
-        "required": ["project", "tool", "summary"]}},
+        "required": ["tool", "summary"]}},
     {"name": "remember", "description": "Store a durable memory", "inputSchema": {
         "type": "object",
         "properties": {"tool": {"type": "string"}, "key": {"type": "string"},
@@ -68,14 +68,13 @@ TOOLS = [
         "properties": {"project": {"type": "string"}, "limit": {"type": "integer"},
                        "include_private": {"type": "boolean"}}}},
     {"name": "checkpoints", "description": "List pending local WIP checkpoints", "inputSchema": {
-        "type": "object", "properties": {"project": {"type": "string"}}, "required": ["project"]}},
+        "type": "object", "properties": {"project": {"type": "string"}}}},
     {"name": "rollback", "description": "Roll back local unpushed WIP checkpoints", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "steps": {"type": "integer"},
                        "sha": {"type": "string"}, "tool": {"type": "string"},
                        "session": {"type": "string"}, "force": {"type": "boolean"},
-                       "files": {"type": "array", "items": {"type": "string"}}},
-        "required": ["project"]}},
+                       "files": {"type": "array", "items": {"type": "string"}}}}},
     {"name": "doctor", "description": "Run health or security audit", "inputSchema": {
         "type": "object", "properties": {"security": {"type": "boolean"}}}},
     {"name": "handoff", "description": "Create a structured unbounded L0+L1+L2 handoff bundle", "inputSchema": {
@@ -106,7 +105,7 @@ TOOLS = [
             "rollback": {"type": "string"},
             "files": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["project", "tool", "summary"]}},
+        "required": ["tool", "summary"]}},
     {"name": "pickup", "description": "List or accept pending handoffs (supports cross-account same-tool pickup)", "inputSchema": {
         "type": "object",
         "properties": {
@@ -119,7 +118,7 @@ TOOLS = [
             "handoff_id": {"type": "string"},
             "workstream": {"type": "string"},
         },
-        "required": ["project", "tool"]}},
+        "required": ["tool"]}},
     {"name": "sessions", "description": "List recent local sessions across all 9 supported AI tools (read-only)", "inputSchema": {
         "type": "object",
         "properties": {
@@ -137,6 +136,7 @@ TOOLS = [
             "session": {"type": "string"},
             "workstream": {"type": "string"},
             "handoff_id": {"type": "string"},
+            "allow_same_tool": {"type": "boolean"},
             "rescue": {"type": "boolean"},
             "from_tool": {"type": "string"},
             "from_session": {"type": "string"},
@@ -146,7 +146,7 @@ TOOLS = [
             "last_n": {"type": "integer"},
             "accept": {"type": "boolean"},
         },
-        "required": ["project", "tool"]}},
+        "required": ["tool"]}},
     {"name": "transcript", "description": "Query full lossless transcript stored inside a handoff bundle", "inputSchema": {
         "type": "object",
         "properties": {
@@ -158,7 +158,7 @@ TOOLS = [
             "user_only": {"type": "boolean"},
             "failures_only": {"type": "boolean"},
         },
-        "required": ["project", "handoff_id"]}},
+        "required": ["handoff_id"]}},
 ]
 
 RESOURCES = [
@@ -181,10 +181,6 @@ PROMPT_TEXT = {
     "pre-release": "Run the full test suite, diff check, then use `baton sync-git` with five-section release inputs.",
     "handoff-template": "Create a lossless L0+L1+L2 handoff with `baton handoff --project <dir> --tool <tool> --account <acct> --summary <text> --goal <goal> --breakpoint <file:line> --decision <dead-end-or-choice> --next <step> --verification <cmd> --constraint <rule> --rollback <anchor>`. If switching abruptly after quota exhaustion, run `baton resume <dir> --tool <new-tool> --rescue` in the new session.",
 }
-
-
-def _text_result(value: Any) -> Dict[str, Any]:
-    return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, indent=2)}]}
 
 
 def _tool_result(value: Any) -> Dict[str, Any]:
@@ -238,170 +234,231 @@ def _parse_turn_range(turn_arg: Any) -> Optional[tuple[int, int]]:
     return (n, n)
 
 
-def _call_tool(name: str, arguments: Dict[str, Any], store: hc.Store) -> Dict[str, Any]:
+def _opt_project(arguments: Dict[str, Any]) -> Optional[pathlib.Path]:
+    return pathlib.Path(arguments["project"]) if arguments.get("project") else None
+
+
+def _handle_status(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.project_status(project)
+
+
+def _handle_start(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.start(
+        project, arguments["tool"], arguments["summary"],
+        arguments.get("files", []), arguments.get("session"),
+        intent=arguments.get("intent") or "write",
+    )
+
+
+def _handle_heartbeat(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.heartbeat(project, arguments["tool"], arguments["session"], arguments.get("summary", ""))
+
+
+def _handle_finish(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.finish(
+        project, arguments["tool"], arguments["summary"], arguments["session"],
+        issues=arguments.get("issues"),
+    )
+
+
+def _handle_checkpoint(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.checkpoint(
+        project, arguments["tool"], arguments["summary"],
+        arguments.get("session"), files=arguments.get("files"),
+    )
+
+
+def _handle_remember(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    return store.remember(
+        arguments["tool"], arguments["key"], arguments["category"], arguments["text"],
+        _opt_project(arguments),
+        files=arguments.get("files"),
+        status=arguments.get("status") or "active",
+        verified=_parse_bool(arguments.get("verified"), False),
+        private=_parse_bool(arguments.get("private"), False),
+        scope=arguments.get("scope"),
+        source_session=arguments.get("source_session"),
+        confidence=arguments.get("confidence"),
+        expires_at=arguments.get("expires_at"),
+        superseded_by=arguments.get("superseded_by"),
+    )
+
+
+def _handle_recall(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    limit_v = _parse_int(arguments.get("limit"), 20, "limit", min_value=1)
+    top_k_v = _parse_int(arguments.get("top_k"), None, "top_k", min_value=1)
+    return store.recall(
+        arguments.get("query", ""),
+        _opt_project(arguments),
+        arguments.get("category"),
+        limit_v if limit_v is not None else 20,
+        top_k=top_k_v,
+        include_private=_parse_bool(arguments.get("include_private"), False),
+    )
+
+
+def _handle_why(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    return store.why(
+        arguments["key"],
+        include_private=_parse_bool(arguments.get("include_private"), False),
+        project=_opt_project(arguments),
+    )
+
+
+def _handle_timeline(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    limit_v = _parse_int(arguments.get("limit"), 50, "limit", min_value=1)
+    return store.timeline(
+        project=_opt_project(arguments),
+        limit=limit_v if limit_v is not None else 50,
+        include_private=_parse_bool(arguments.get("include_private"), False),
+    )
+
+
+def _handle_checkpoints(store: baton_core.Store, _arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.list_checkpoints(project)
+
+
+def _handle_rollback(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    steps_v = _parse_int(arguments.get("steps"), 1, "steps", min_value=1)
+    return store.rollback(
+        project,
+        steps=steps_v if steps_v is not None else 1,
+        sha=arguments.get("sha"),
+        tool=arguments.get("tool") or "agent",
+        session_id=arguments.get("session"),
+        force=_parse_bool(arguments.get("force"), False),
+        files=arguments.get("files"),
+    )
+
+
+def _handle_doctor(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    if _parse_bool(arguments.get("security"), False):
+        return store.security_report()
+    return {"problems": store.doctor()}
+
+
+def _handle_handoff(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    attach_tr = (not _parse_bool(arguments.get("no_transcript"), False)) and _parse_bool(arguments.get("attach_transcript"), True)
+    return store.handoff(
+        project,
+        arguments["tool"],
+        arguments["summary"],
+        to_tool=arguments.get("to") or "any",
+        context=arguments.get("context") or "",
+        session_id=arguments.get("session"),
+        files=arguments.get("files"),
+        account=arguments.get("account"),
+        workstream=arguments.get("workstream") or "default",
+        from_session=arguments.get("from_session"),
+        attach_transcript=attach_tr,
+        budget=arguments.get("budget") or "standard",
+        since_compact=_parse_bool(arguments.get("since_compact"), False),
+        before_user=_parse_int(arguments.get("before_user"), None, "before_user", min_value=1),
+        last_n=_parse_int(arguments.get("last_n"), None, "last_n", min_value=1),
+        goal=arguments.get("goal"),
+        completed=arguments.get("completed"),
+        breakpoint=arguments.get("breakpoint"),
+        decisions=arguments.get("decisions"),
+        next_steps=arguments.get("next_steps"),
+        verification=arguments.get("verification"),
+        constraints=arguments.get("constraints"),
+        rollback=arguments.get("rollback"),
+    )
+
+
+def _handle_pickup(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.pickup(
+        project,
+        arguments["tool"],
+        accept=_parse_bool(arguments.get("accept"), False),
+        session_id=arguments.get("session"),
+        account=arguments.get("account"),
+        allow_same_tool=_parse_bool(arguments.get("allow_same_tool"), False),
+        handoff_id=arguments.get("handoff_id"),
+        workstream=arguments.get("workstream"),
+    )
+
+
+def _handle_sessions(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    limit_v = _parse_int(arguments.get("limit"), 20, "limit", min_value=1)
+    return store.list_local_sessions(
+        project,
+        tools=arguments.get("tools"),
+        all_projects=_parse_bool(arguments.get("all_projects"), False),
+        limit=limit_v if limit_v is not None else 20,
+    )
+
+
+def _handle_resume(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.resume(
+        project,
+        arguments["tool"],
+        account=arguments.get("account"),
+        session_id=arguments.get("session"),
+        workstream=arguments.get("workstream"),
+        handoff_id=arguments.get("handoff_id"),
+        rescue=_parse_bool(arguments.get("rescue"), False),
+        from_tool=arguments.get("from_tool"),
+        from_session=arguments.get("from_session"),
+        budget=arguments.get("budget") or "standard",
+        since_compact=_parse_bool(arguments.get("since_compact"), False),
+        before_user=_parse_int(arguments.get("before_user"), None, "before_user", min_value=1),
+        last_n=_parse_int(arguments.get("last_n"), None, "last_n", min_value=1),
+        accept=_parse_bool(arguments.get("accept"), True),
+        allow_same_tool=_parse_bool(arguments.get("allow_same_tool"), False),
+    )
+
+
+def _handle_transcript(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    turn_range = _parse_turn_range(arguments.get("turn"))
+    tail_v = _parse_int(arguments.get("tail"), None, "tail", min_value=1)
+    return store.transcript_query(
+        project,
+        arguments["handoff_id"],
+        search=arguments.get("search"),
+        turn_range=turn_range,
+        tail=tail_v,
+        user_only=_parse_bool(arguments.get("user_only"), False),
+        failures_only=_parse_bool(arguments.get("failures_only"), False),
+    )
+
+
+_TOOL_HANDLERS = {
+    "status": _handle_status,
+    "start": _handle_start,
+    "heartbeat": _handle_heartbeat,
+    "finish": _handle_finish,
+    "checkpoint": _handle_checkpoint,
+    "remember": _handle_remember,
+    "recall": _handle_recall,
+    "why": _handle_why,
+    "timeline": _handle_timeline,
+    "checkpoints": _handle_checkpoints,
+    "rollback": _handle_rollback,
+    "doctor": _handle_doctor,
+    "handoff": _handle_handoff,
+    "pickup": _handle_pickup,
+    "sessions": _handle_sessions,
+    "resume": _handle_resume,
+    "transcript": _handle_transcript,
+}
+
+
+def _call_tool(name: str, arguments: Dict[str, Any], store: baton_core.Store) -> Dict[str, Any]:
     if not isinstance(arguments, dict):
         return _tool_error(ValueError("tool arguments must be an object"))
+    handler = _TOOL_HANDLERS.get(name)
+    if handler is None:
+        return _tool_error(ValueError(f"Unknown tool: {name}"))
     try:
         raw_proj = arguments.get("project")
         project = pathlib.Path(raw_proj if raw_proj is not None else ".")
-        if name == "status":
-            return _tool_result(store.project_status(project))
-        if name == "start":
-            return _tool_result(store.start(
-                project, arguments["tool"], arguments["summary"],
-                arguments.get("files", []), arguments.get("session"),
-                intent=arguments.get("intent") or "write",
-            ))
-        if name == "heartbeat":
-            return _tool_result(store.heartbeat(project, arguments["tool"], arguments["session"], arguments.get("summary", "")))
-        if name == "finish":
-            return _tool_result(store.finish(
-                project, arguments["tool"], arguments["summary"], arguments["session"],
-                issues=arguments.get("issues"),
-            ))
-        if name == "checkpoint":
-            return _tool_result(store.checkpoint(
-                project, arguments["tool"], arguments["summary"],
-                arguments.get("session"), files=arguments.get("files"),
-            ))
-        if name == "remember":
-            event = store.remember(
-                arguments["tool"], arguments["key"], arguments["category"], arguments["text"],
-                pathlib.Path(arguments["project"]) if arguments.get("project") else None,
-                files=arguments.get("files"),
-                status=arguments.get("status") or "active",
-                verified=_parse_bool(arguments.get("verified"), False),
-                private=_parse_bool(arguments.get("private"), False),
-                scope=arguments.get("scope"),
-                source_session=arguments.get("source_session"),
-                confidence=arguments.get("confidence"),
-                expires_at=arguments.get("expires_at"),
-                superseded_by=arguments.get("superseded_by"),
-            )
-            return _tool_result(event)
-        if name == "recall":
-            limit_v = _parse_int(arguments.get("limit"), 20, "limit", min_value=1)
-            top_k_v = _parse_int(arguments.get("top_k"), None, "top_k", min_value=1)
-            return _tool_result(store.recall(
-                arguments.get("query", ""),
-                pathlib.Path(arguments["project"]) if arguments.get("project") else None,
-                arguments.get("category"),
-                limit_v if limit_v is not None else 20,
-                top_k=top_k_v,
-                include_private=_parse_bool(arguments.get("include_private"), False),
-            ))
-        if name == "why":
-            return _tool_result(store.why(
-                arguments["key"],
-                include_private=_parse_bool(arguments.get("include_private"), False),
-                project=pathlib.Path(arguments["project"]) if arguments.get("project") else None,
-            ))
-        if name == "timeline":
-            limit_v = _parse_int(arguments.get("limit"), 50, "limit", min_value=1)
-            return _tool_result(store.timeline(
-                project=pathlib.Path(arguments["project"]) if arguments.get("project") else None,
-                limit=limit_v if limit_v is not None else 50,
-                include_private=_parse_bool(arguments.get("include_private"), False),
-            ))
-        if name == "checkpoints":
-            return _tool_result(store.list_checkpoints(project))
-        if name == "rollback":
-            steps_v = _parse_int(arguments.get("steps"), 1, "steps", min_value=1)
-            return _tool_result(store.rollback(
-                project,
-                steps=steps_v if steps_v is not None else 1,
-                sha=arguments.get("sha"),
-                tool=arguments.get("tool") or "agent",
-                session_id=arguments.get("session"),
-                force=_parse_bool(arguments.get("force"), False),
-                files=arguments.get("files"),
-            ))
-        if name == "doctor":
-            if _parse_bool(arguments.get("security"), False):
-                return _tool_result(store.security_report())
-            return _tool_result({"problems": store.doctor()})
-        if name == "handoff":
-            attach_tr = (not _parse_bool(arguments.get("no_transcript"), False)) and _parse_bool(arguments.get("attach_transcript"), True)
-            return _tool_result(store.handoff(
-                project,
-                arguments["tool"],
-                arguments["summary"],
-                to_tool=arguments.get("to") or "any",
-                context=arguments.get("context") or "",
-                session_id=arguments.get("session"),
-                files=arguments.get("files"),
-                account=arguments.get("account"),
-                workstream=arguments.get("workstream") or "default",
-                from_session=arguments.get("from_session"),
-                attach_transcript=attach_tr,
-                budget=arguments.get("budget") or "standard",
-                since_compact=_parse_bool(arguments.get("since_compact"), False),
-                before_user=_parse_int(arguments.get("before_user"), None, "before_user", min_value=1),
-                last_n=_parse_int(arguments.get("last_n"), None, "last_n", min_value=1),
-                goal=arguments.get("goal"),
-                completed=arguments.get("completed"),
-                breakpoint=arguments.get("breakpoint"),
-                decisions=arguments.get("decisions"),
-                next_steps=arguments.get("next_steps"),
-                verification=arguments.get("verification"),
-                constraints=arguments.get("constraints"),
-                rollback=arguments.get("rollback"),
-            ))
-        if name == "pickup":
-            accept_val = _parse_bool(arguments.get("accept"), False)
-            return _tool_result(store.pickup(
-                project,
-                arguments["tool"],
-                accept=accept_val,
-                session_id=arguments.get("session"),
-                account=arguments.get("account"),
-                allow_same_tool=_parse_bool(arguments.get("allow_same_tool"), False),
-                handoff_id=arguments.get("handoff_id"),
-                workstream=arguments.get("workstream"),
-            ))
-        if name == "sessions":
-            limit_v = _parse_int(arguments.get("limit"), 20, "limit", min_value=1)
-            return _tool_result(store.list_local_sessions(
-                project,
-                tools=arguments.get("tools"),
-                all_projects=_parse_bool(arguments.get("all_projects"), False),
-                limit=limit_v if limit_v is not None else 20,
-            ))
-        if name == "resume":
-            return _tool_result(store.resume(
-                project,
-                arguments["tool"],
-                account=arguments.get("account"),
-                session_id=arguments.get("session"),
-                workstream=arguments.get("workstream") or "default",
-                handoff_id=arguments.get("handoff_id"),
-                rescue=_parse_bool(arguments.get("rescue"), False),
-                from_tool=arguments.get("from_tool"),
-                from_session=arguments.get("from_session"),
-                budget=arguments.get("budget") or "standard",
-                since_compact=_parse_bool(arguments.get("since_compact"), False),
-                before_user=_parse_int(arguments.get("before_user"), None, "before_user", min_value=1),
-                last_n=_parse_int(arguments.get("last_n"), None, "last_n", min_value=1),
-                accept=_parse_bool(arguments.get("accept"), True),
-            ))
-        if name == "transcript":
-            turn_range = _parse_turn_range(arguments.get("turn"))
-            tail_v = _parse_int(arguments.get("tail"), None, "tail", min_value=1)
-            return _tool_result(store.transcript_query(
-                project,
-                arguments["handoff_id"],
-                search=arguments.get("search"),
-                turn_range=turn_range,
-                tail=tail_v,
-                user_only=_parse_bool(arguments.get("user_only"), False),
-                failures_only=_parse_bool(arguments.get("failures_only"), False),
-            ))
-        return _tool_error(ValueError(f"Unknown tool: {name}"))
+        return _tool_result(handler(store, arguments, project))
     except Exception as exc:
         return _tool_error(exc)
 
 
-def _read_resource(uri: str, store: hc.Store) -> Dict[str, Any]:
+def _read_resource(uri: str, store: baton_core.Store) -> Dict[str, Any]:
     parsed = urllib.parse.urlparse(uri)
     base_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme else uri
     qs = urllib.parse.parse_qs(parsed.query)
@@ -440,17 +497,28 @@ def _read_resource(uri: str, store: hc.Store) -> Dict[str, Any]:
                 all_issues.append(dict(iss, project=str(proj)))
         payload = {"issues": all_issues}
     elif base_uri == "baton://handoffs":
-        pending_rows = []
+        handoff_rows = []
         for proj in store.registered_projects():
-            st = store.project_status(proj)
-            for h in st.get("pending_handoffs", []):
-                item = dict(h, project=str(proj))
+            for h in store.list_handoffs(proj, limit=20):
+                item = {
+                    "project": str(proj),
+                    "handoff_id": h.get("handoff_id"),
+                    "status": h.get("status", "pending"),
+                    "mode": h.get("mode", "handoff"),
+                    "workstream": h.get("workstream", "default"),
+                    "tool": h.get("tool"),
+                    "to_tool": h.get("to_tool"),
+                    "summary": h.get("summary", ""),
+                    "ts": h.get("ts", ""),
+                    "accepted_by": h.get("accepted_by", ""),
+                    "accepted_at": h.get("accepted_at", ""),
+                }
                 if h.get("bundle_path"):
-                    md = store._resolve_bundle_file(proj, str(h["bundle_path"]), "HANDOFF.md")
+                    md = store.resolve_bundle_file(proj, str(h["bundle_path"]), "HANDOFF.md")
                     if md and md.exists():
                         item["handoff_md_path"] = str(md)
-                pending_rows.append(item)
-        payload = pending_rows
+                handoff_rows.append(item)
+        payload = handoff_rows
     else:
         raise ValueError(f"Unknown resource: {uri}")
     return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, ensure_ascii=False, default=str)}]}
@@ -464,7 +532,7 @@ def _error(request_id: Any, code: int, message: str) -> Dict[str, Any]:
     }
 
 
-def handle_request(request: Any, store: hc.Store) -> Optional[Dict[str, Any]]:
+def handle_request(request: Any, store: baton_core.Store) -> Optional[Dict[str, Any]]:
     if not isinstance(request, dict):
         return _error(None, -32600, "Invalid Request: JSON-RPC message must be an object")
     request_id = request.get("id")
@@ -535,9 +603,9 @@ def handle_request(request: Any, store: hc.Store) -> Optional[Dict[str, Any]]:
     return _error(request_id, -32601, f"Method not found: {method}")
 
 
-def _store_from_env() -> hc.Store:
+def _store_from_env() -> baton_core.Store:
     root = pathlib.Path(os.environ.get("AGENT_BATON_HOME", pathlib.Path.home() / ".agent-baton"))
-    return hc.Store(root)
+    return baton_core.Store(root)
 
 
 def serve_stdin() -> int:

@@ -29,7 +29,7 @@
 ### P0 MCP 化接入
 
 - 提供本地 stdio MCP server `baton-mcp`。
-- Tools 暴露：`start`、`heartbeat`、`finish`、`checkpoint`、`remember`、`recall`、`handoff`、`pickup`、`status`。
+- Tools 暴露：`start`、`heartbeat`、`finish`、`checkpoint`、`checkpoints`、`rollback`、`remember`、`recall`、`why`、`timeline`、`doctor`、`handoff`、`pickup`、`sessions`、`resume`、`transcript`、`status`。
 - Resources 暴露：`baton://status`、`baton://leases`、`baton://memories`、`baton://checkpoints`、`baton://issues`。
 - Prompts 暴露：`session-start`、`pre-release`、`handoff-template`。
 - MCP 层只封装现有 `Store` 能力，不复制业务逻辑。

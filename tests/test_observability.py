@@ -108,6 +108,38 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual(rg2.returncode, 0, rg2.stderr)
         self.assertIsInstance(json.loads(rg2.stdout), list)
 
+    def test_doctor_security_checks_hooks_and_project_secret_files(self):
+        hook_dir = self.repo / ".agent-baton" / "hooks"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        bad_hook = hook_dir / "pre-push"
+        bad_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        bad_hook.chmod(0o666)  # writable + non-executable
+        subprocess.run(["git", "-C", str(self.repo), "config", "--local", "core.hooksPath", str(hook_dir)], check=True)
+        (self.repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (self.repo / ".env.prod.example").write_text("SECRET=example\n", encoding="utf-8")
+        docs_dir = self.repo / "docs"
+        docs_dir.mkdir(exist_ok=True)
+        (docs_dir / "credentials.md").write_text("# Docs\n", encoding="utf-8")
+
+        env = dict(self.env, HOME=str(self.home))
+        r = subprocess.run([str(BATON), "doctor", "--security", "--json"], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        issues = json.loads(r.stdout)["issues"]
+        self.assertTrue(any("pre-push" in iss for iss in issues), issues)
+        self.assertTrue(any(iss.endswith("/.env") for iss in issues), issues)
+        self.assertFalse(any(".env.prod.example" in iss for iss in issues), issues)
+        self.assertFalse(any("credentials.md" in iss for iss in issues), issues)
+
+    def test_doctor_fix_repairs_cli_symlink_outside_git_repo(self):
+        non_git = self.home / "outside_dir"
+        non_git.mkdir()
+        env = dict(self.env, HOME=str(self.home))
+        r = subprocess.run([str(BATON), "doctor", "--fix", "--json"], cwd=non_git, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertIn("cli_symlink", data["fixed"])
+        self.assertTrue((self.home / ".local" / "bin" / "baton").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

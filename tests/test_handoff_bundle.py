@@ -440,6 +440,30 @@ class HandoffBundleCoreTests(unittest.TestCase):
         self.assertIn("默认当前目录", handoff_md)
         self.assertNotIn("--project .", handoff_md)
 
+    def test_resume_blocks_same_session_self_claim_and_finds_named_workstream(self):
+        ho = self.store.handoff(
+            self.project, tool="claude", summary="named stream work",
+            session_id="s-same", account="acct-a", workstream="named-ws",
+            attach_transcript=False,
+        )
+        # Same session_id must NOT be able to self-claim via resume()
+        blocked = self.store.resume(
+            self.project, tool="claude", session_id="s-same", account="acct-a",
+            workstream="named-ws",
+        )
+        self.assertEqual(blocked["status"], "no_pending_handoff")
+
+        # CLI `baton resume` without `--workstream` still finds and claims named workstreams
+        cli_env = dict(os.environ, AGENT_BATON_HOME=str(self.home / ".agent-baton"), BATON_TEST="1")
+        r_cli = subprocess.run(
+            [str(ROOT / "bin" / "baton"), "resume", "--tool", "claude", "--account", "acct-b", "--session", "s-other", "--json"],
+            cwd=self.project, capture_output=True, text=True, env=cli_env,
+        )
+        self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+        res_data = json.loads(r_cli.stdout)
+        self.assertEqual(res_data["status"], "resumed")
+        self.assertEqual(res_data["handoff"]["handoff_id"], ho["handoff_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

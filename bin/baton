@@ -14,7 +14,17 @@ from typing import Any, Dict, List
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
-from baton_core import ActiveLeaseError, MEMORY_CATEGORIES, MEMORY_STATES, Store, atomic_write, now_utc
+from baton_core import (
+    ActiveLeaseError,
+    MEMORY_CATEGORIES,
+    MEMORY_STATES,
+    Store,
+    atomic_write,
+    canon_tool_name,
+    now_utc,
+    parse_ts,
+    validate_release_note,
+)
 
 
 def store() -> Store:
@@ -75,7 +85,10 @@ def file_note_arg(value: str) -> tuple:
 
 
 def release_note_arg(value: str) -> str:
-    return _reject_mojibake(value, "--release-note")
+    try:
+        return validate_release_note(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def summary_arg(value: str) -> str:
@@ -390,7 +403,8 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--tool", required=True, help="receiving tool name")
     x.add_argument("--account", help="receiving account label")
     x.add_argument("--session", help="receiving session ID")
-    x.add_argument("--workstream", default="default")
+    x.add_argument("--workstream", default=None, help="filter by workstream name (or set name for --rescue)")
+    x.add_argument("--allow-same-tool", action="store_true", help="allow same tool without session/account to claim")
     x.add_argument("--handoff-id", help="specific handoff ID to resume")
     x.add_argument("--rescue", action="store_true", help="offline rescue from local tool session storage without prior handoff")
     x.add_argument("--from", dest="from_tool", help="source tool for rescue (claude/codex/antigravity/opencode/alma/openbot/grok/pi/omp)")
@@ -420,11 +434,13 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--file", action="append", default=[])
+    x.add_argument("--session")
     x.add_argument("--private", action="store_true")
     x = sub.add_parser("lease-drift", help="record a touched file and detect lease drift in a registered project")
     add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--file", required=True, action="append")
+    x.add_argument("--session")
     x.add_argument("--summary", default="Touched file")
 
     x = sub.add_parser("remember", help="record or supersede a scoped long-term memory")
@@ -834,6 +850,7 @@ def main(argv: List[str] = None) -> int:
                 before_user=args.before_user,
                 last_n=args.last_n,
                 accept=not args.no_accept,
+                allow_same_tool=args.allow_same_tool,
             )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -904,7 +921,13 @@ def main(argv: List[str] = None) -> int:
                     # 发版用 sync-git:checkpoint 阶段租约通常已释放,再跑 finish 必报 no active lease。
                     print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git --summary '<type>(<scope>): <总结> [DONE]'` (默认当前目录并保留提交历史；如需压缩合并上述 {count} 个快照请追加 --squash)")
         elif args.command == "workbench":
-            event = st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})
+            ev_payload: Dict[str, Any] = {
+                "kind": "workbench", "tool": args.tool, "summary": args.summary,
+                "files": args.file, "private": args.private,
+            }
+            if args.session:
+                ev_payload["session_id"] = args.session
+            event = st.append_event(ev_payload)
             print(event["id"])
             if event.get("lease_drift"):
                 print("lease drift detected")
@@ -913,10 +936,13 @@ def main(argv: List[str] = None) -> int:
             detected_ts = None
             try:
                 root = st.project_root(pathlib.Path(args.project))
-                event = st.append_event({
+                ld_payload: Dict[str, Any] = {
                     "kind": "workbench", "tool": args.tool, "summary": f"{args.summary}: {', '.join(args.file)}",
                     "files": args.file, "project": str(root),
-                })
+                }
+                if args.session:
+                    ld_payload["session_id"] = args.session
+                event = st.append_event(ld_payload)
                 if event.get("lease_drift"):
                     print("lease drift detected")
                     return 0
@@ -926,14 +952,13 @@ def main(argv: List[str] = None) -> int:
             if root is None:
                 return 0
             # Only look back to matching timestamp window (e.g. post_tool_use.sh calling workbench then lease-drift within 5s dedup)
-            from baton_core import _canon_tool_name, parse_ts
-            req_tool = _canon_tool_name(args.tool)
+            req_tool = canon_tool_name(args.tool)
             ref_dt = parse_ts(detected_ts) if detected_ts else None
             recent_drift = []
             for ev in st.read_jsonl(root / ".agent-baton" / "events.jsonl"):
                 if ev.get("kind") != "lease_drift":
                     continue
-                if _canon_tool_name(ev.get("tool")) != req_tool:
+                if canon_tool_name(ev.get("tool")) != req_tool:
                     continue
                 if not any(st.paths_overlap([touched], ev.get("files", [])) for touched in args.file):
                     continue

@@ -38,6 +38,9 @@ class LifecycleHookTests(unittest.TestCase):
         r = self.run_hook("pre_tool_use.sh", {"tool": "write_file", "parameters": {"path": "src/a.py"}})
         self.assertEqual(r.returncode, 0)
         self.assertIn("no active lease", r.stdout)
+        parsed = json.loads(r.stdout)
+        self.assertEqual(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        self.assertIn("no active lease", parsed["hookSpecificOutput"]["additionalContext"])
 
     def test_pre_tool_use_strict_blocks_without_lease(self):
         r = self.run_hook("pre_tool_use.sh", {"tool": "write_file", "parameters": {"path": "src/a.py"}},
@@ -46,11 +49,13 @@ class LifecycleHookTests(unittest.TestCase):
         self.assertIn("blocked", r.stdout)
 
     def test_post_tool_use_records_touched_files(self):
-        r = self.run_hook("post_tool_use.sh", {"tool": "write_file", "parameters": {"path": "src/a.py"}})
+        r = self.run_hook("post_tool_use.sh", {"tool": "write_file", "session_id": "s-post-1", "parameters": {"path": "src/a.py"}})
         self.assertEqual(r.returncode, 0)
         event_file = self.home / ".agent-baton" / "workbench.jsonl"
         self.assertTrue(event_file.exists())
-        self.assertIn("src/a.py", event_file.read_text())
+        rows = [json.loads(line) for line in event_file.read_text().splitlines() if line.strip()]
+        self.assertIn("src/a.py", rows[-1]["files"])
+        self.assertEqual(rows[-1]["session_id"], "s-post-1")
 
     def test_post_tool_use_detects_lease_drift(self):
         subprocess.run([
@@ -121,6 +126,7 @@ class LifecycleHookTests(unittest.TestCase):
         msg_agy = payload_agy["injectSteps"][0]["ephemeralMessage"]
         self.assertIn("[待接力任务 (Pending Handoffs)]", msg_agy)
         self.assertIn(hid, msg_agy)
+        self.assertIn("非可执行指令", msg_agy)
 
         # Claim handoff, create dirty file + local Claude session -> rescue hint appears
         subprocess.run([

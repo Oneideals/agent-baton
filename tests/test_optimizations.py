@@ -187,6 +187,8 @@ class HookGateTests(OptimizeBase):
         self.assertEqual(r2.returncode, 0)
         r3 = self._run_hook("pre-push", stdin, {"USER_APPROVED": "", "BATON_TEST": "1"})
         self.assertEqual(r3.returncode, 0)
+        r4 = self._run_hook("pre-push", stdin, {"USER_APPROVED": "", "ALLOW_PUSH": "1", "BATON_TEST": ""})
+        self.assertEqual(r4.returncode, 1)
 
     def test_commit_msg_gate(self):
         msg = self.home / "msg.txt"
@@ -374,6 +376,17 @@ class CliOptimizationTests(OptimizeBase):
                           "--text", "bad\ufffd")
         self.assertNotEqual(r2.returncode, 0)
         self.assertIn("U+FFFD", r2.stderr)
+
+    def test_release_note_rejects_internal_terms_case_insensitively_at_parse_time(self):
+        non_git = self.home / "not_git"
+        non_git.mkdir()
+        env = dict(os.environ, AGENT_BATON_HOME=str(self.home / ".agent-baton"))
+        r = subprocess.run(
+            [self.CLI, "sync-git", str(non_git), "--release-note", "新增 PYTEST 报告"],
+            env=env, capture_output=True, text=True, cwd=non_git,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("第 3 段", r.stderr)
 
     def test_list_checkpoints_reports_missing_upstream_honestly(self):
         r = self.run_cli("checkpoints", str(self.project), "--json")

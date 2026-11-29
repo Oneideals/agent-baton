@@ -863,6 +863,37 @@ class CoreTests(unittest.TestCase):
         self.assertIn("fact from org_a", summaries)
         self.assertIn("fact from org_b", summaries)
 
+    def test_git_sync_squash_with_no_push_still_squashes(self):
+        self.store.register_project(self.project)
+        remote_dir = self.home / "remote_nopush_sq.git"
+        subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=self.project, check=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.project, check=True)
+
+        (self.project / "f1.py").write_text("a = 1\n")
+        self.store.checkpoint(self.project, tool="codex", summary="wip 1")
+        (self.project / "f2.py").write_text("b = 2\n")
+        self.store.checkpoint(self.project, tool="codex", summary="wip 2")
+
+        res = self.store.git_sync(self.project, tool="codex", summary="feat: local squash [DONE]", push=False, squash=True)
+        self.assertTrue(res["committed"])
+        self.assertFalse(res["pushed"])
+        commits = subprocess.check_output(["git", "log", "--oneline"], cwd=self.project, text=True).splitlines()
+        self.assertEqual(len(commits), 2)
+        self.assertIn("feat: local squash [DONE]", commits[0])
+
+    def test_install_project_untracks_preexisting_projection_files(self):
+        self.store.register_project(self.project)
+        (self.project / "PROGRESS.md").write_text("tracked projection\n")
+        subprocess.run(["git", "add", "PROGRESS.md"], cwd=self.project, check=True)
+        subprocess.run(["git", "commit", "-qm", "mistakenly track progress"], cwd=self.project, check=True)
+
+        self.store.install_project(self.project, pathlib.Path(__file__).resolve().parents[1])
+        tracked = subprocess.check_output(["git", "ls-files", "--", "PROGRESS.md"], cwd=self.project, text=True).strip()
+        self.assertEqual(tracked, "")
+        self.assertTrue((self.project / "PROGRESS.md").exists())
+        self.assertIn("PROGRESS.md", (self.project / ".gitignore").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

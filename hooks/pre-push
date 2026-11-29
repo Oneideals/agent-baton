@@ -33,9 +33,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not --remotes 2>/dev/null || true)
   fi
 
-  # If there are real code commits being pushed, require USER_APPROVED=1 or ALLOW_PUSH=1
+  # If there are real code commits being pushed, require USER_APPROVED=1
   if [ -n "$NON_PROJECTION_COMMITS" ]; then
-    if [ "$USER_APPROVED" != "1" ] && [ "$ALLOW_PUSH" != "1" ]; then
+    if [ "$USER_APPROVED" != "1" ]; then
       echo ""
       echo "🚫 [PUSH REJECTED] 防抢跑物理安全门禁已生效！"
       echo "---------------------------------------------------------------"

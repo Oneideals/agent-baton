@@ -136,6 +136,7 @@ class CommitBodyTests(unittest.TestCase):
             rollback="git revert <release-sha>",
         )
         section_5 = body.split("## 5. 风险、回滚与待办", 1)[1]
+        self.assertIn("- 兼容：", section_5)
         self.assertIn("待办：无待办。", section_5)
         self.assertIn("旧脚本需要更新提交模板", section_5)
         self.assertIn("git revert <release-sha>", section_5)
