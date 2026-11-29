@@ -112,6 +112,15 @@ def turn_range_arg(value: str) -> tuple:
     return (n, n)
 
 
+def add_project_arg(x, name: str = "--project") -> None:
+    """统一项目路径参数与帮助说明，避免在帮助和提示中依赖易忽略的 `.`。"""
+    help_text = "project path (default: current directory)"
+    if name.startswith("-"):
+        x.add_argument(name, default=".", help=help_text)
+    else:
+        x.add_argument(name, nargs="?", default=".", help=help_text)
+
+
 def add_commit_body_args(x) -> None:
     """五段式第 2、3、4、5 段的语义入参。"""
     x.add_argument("--root-cause", action="append", default=[], type=root_cause_arg,
@@ -231,16 +240,16 @@ def main(argv: List[str] = None) -> int:
     sub = p.add_subparsers(dest="command", required=True)
 
     x = sub.add_parser("init", help="explicitly register a Git project; does not modify the worktree")
-    x.add_argument("path", nargs="?", default=".")
+    add_project_arg(x, "path")
 
     x = sub.add_parser("unregister", help="remove a registered Git project from baton")
-    x.add_argument("path", nargs="?", default=".")
+    add_project_arg(x, "path")
 
     x = sub.add_parser("prune", help="prune non-existent and duplicate project registrations")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("install-hooks", help="install git hooks (pre-push, commit-msg) or register antigravity hook")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--antigravity", action="store_true", help="register baton hook into ~/.gemini/config/hooks.json")
     x.add_argument("--git", action="store_true", help="install pre-push and commit-msg into target git repo")
     x.add_argument("--hooks-dir", help="显式指定钩子安装目录(用于接管全局 core.hooksPath 指向的共享目录;原文件自动备份为 *.pre-baton.bak)")
@@ -252,11 +261,11 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--force", action="store_true", help="replace existing files after creating .bak backups")
 
     x = sub.add_parser("status")
-    x.add_argument("path", nargs="?", default=".")
+    add_project_arg(x, "path")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("start")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--file", action="append", default=[])
@@ -264,7 +273,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--intent", choices=["read", "write", "delete", "generate"], default="write")
 
     x = sub.add_parser("finish")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--session", required=True)
@@ -275,7 +284,7 @@ def main(argv: List[str] = None) -> int:
     add_commit_body_args(x)
 
     x = sub.add_parser("heartbeat")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--session", required=True)
     # 默认空串:心跳只续期。旧默认 "active" 会把 start 时登记的任务摘要
@@ -283,20 +292,20 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--summary", default="", type=summary_arg)
 
     x = sub.add_parser("abort")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--session", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
 
     x = sub.add_parser("resolve")
     x.add_argument("issue_id")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--text", required=True, type=text_arg)
     x.add_argument("--session")
 
     x = sub.add_parser("sync-git", help="commit and push; --all refreshes local baton projections only")
-    x.add_argument("path", nargs="?", default=".")
+    add_project_arg(x, "path")
     x.add_argument("--tool", default="agent")
     x.add_argument("--summary", default="sync project progress", type=summary_arg)
     x.add_argument("--all", action="store_true", help="refresh all registered projects' local projections only; no commit or push")
@@ -307,7 +316,7 @@ def main(argv: List[str] = None) -> int:
     add_commit_body_args(x)
 
     x = sub.add_parser("checkpoint", help="create a local WIP snapshot commit for safe rollback without pushing")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--session")
@@ -316,7 +325,7 @@ def main(argv: List[str] = None) -> int:
 
     x = sub.add_parser("rollback", help="safely roll back local unpushed WIP checkpoint(s)")
     x.add_argument("steps", nargs="?", type=int, default=1, help="number of checkpoint steps to roll back (default 1)")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--commit", dest="sha", help="specific commit SHA to roll back to")
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
@@ -325,7 +334,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("lease-break", help="forcefully break/clear active leases for a project")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
     x.add_argument("-f", "--force", action="store_true", help="force break all active leases even if multiple exist")
@@ -333,14 +342,14 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("sessions", help="list recent local sessions across supported AI tools (read-only)")
-    x.add_argument("project", nargs="?", default=".")
+    add_project_arg(x, "project")
     x.add_argument("--tool", action="append", default=[], help="filter by tool slug (repeatable; default: all 9 tools)")
     x.add_argument("--all-projects", action="store_true", help="list sessions across all directories")
     x.add_argument("--limit", type=positive_int_arg, default=20)
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("handoff", help="create a structured unbounded handoff bundle for another agent/account")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--to", dest="to_tool", help="target agent/tool (default: any)")
@@ -366,7 +375,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("pickup", help="inspect or accept pending handoff envelopes")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--accept", action="store_true", help="accept and claim the pending handoff")
     x.add_argument("--session")
@@ -377,7 +386,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("resume", help="claim pending handoff or offline-rescue an abrupt session from local tool stores")
-    x.add_argument("project", nargs="?", default=".")
+    add_project_arg(x, "project")
     x.add_argument("--tool", required=True, help="receiving tool name")
     x.add_argument("--account", help="receiving account label")
     x.add_argument("--session", help="receiving session ID")
@@ -395,7 +404,7 @@ def main(argv: List[str] = None) -> int:
 
     x = sub.add_parser("transcript", help="query full lossless transcript stored inside a handoff bundle")
     x.add_argument("handoff_id")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--search", help="case-insensitive substring search")
     x.add_argument("--turn", type=turn_range_arg, help="turn range, e.g. 5..15 or 10")
     x.add_argument("--tail", type=positive_int_arg, help="return only last N matching turns")
@@ -404,7 +413,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("checkpoints", help="list all unpushed local WIP checkpoints pending release")
-    x.add_argument("project", nargs="?", default=".")
+    add_project_arg(x, "project")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("workbench")
@@ -413,7 +422,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--private", action="store_true")
     x = sub.add_parser("lease-drift", help="record a touched file and detect lease drift in a registered project")
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
     x.add_argument("--tool", required=True)
     x.add_argument("--file", required=True, action="append")
     x.add_argument("--summary", default="Touched file")
@@ -479,7 +488,7 @@ def main(argv: List[str] = None) -> int:
 
     x = sub.add_parser("index", help="manage the disposable SQLite index")
     x.add_argument("action", choices=["rebuild"])
-    x.add_argument("--project", default=".")
+    add_project_arg(x)
 
     sub.add_parser("overview")
     x = sub.add_parser("doctor")
@@ -490,7 +499,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--retain", type=int, default=500)
     x.add_argument("--project-keep-days", type=int, default=7, help="archive heartbeats older than N days in every registered project (0 = off)")
     x = sub.add_parser("migrate")
-    x.add_argument("path", nargs="?", default=".")
+    add_project_arg(x, "path")
 
     args = p.parse_args(argv)
     st = store()
@@ -808,7 +817,7 @@ def main(argv: List[str] = None) -> int:
                         if env.get("files"):
                             print(f"   Files:   {', '.join(env.get('files'))}")
                     if not args.accept:
-                        print("\n💡 提示：运行 `baton resume . --tool <tool>` 或 `baton pickup --tool <tool> --accept` 接力认领该任务")
+                        print("\n💡 提示：运行 `baton resume --tool <tool>` 或 `baton pickup --tool <tool> --accept` 接力认领该任务（默认当前目录，跨目录可追加项目路径）")
         elif args.command == "resume":
             res = st.resume(
                 pathlib.Path(args.project),
@@ -893,7 +902,7 @@ def main(argv: List[str] = None) -> int:
                         print("   - 撤销最近 N 轮: `baton rollback <N>` (例如: `baton rollback 2`)")
                     print("🚀 正式发版推送指令：")
                     # 发版用 sync-git:checkpoint 阶段租约通常已释放,再跑 finish 必报 no active lease。
-                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git . --summary '<type>(<scope>): <总结> [DONE]'` (默认保留提交历史；如需压缩合并上述 {count} 个快照请追加 --squash)")
+                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git --summary '<type>(<scope>): <总结> [DONE]'` (默认当前目录并保留提交历史；如需压缩合并上述 {count} 个快照请追加 --squash)")
         elif args.command == "workbench":
             event = st.append_event({"kind": "workbench", "tool": args.tool, "summary": args.summary, "files": args.file, "private": args.private})
             print(event["id"])

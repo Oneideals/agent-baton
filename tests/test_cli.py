@@ -33,8 +33,8 @@ class CliTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_cli(self, *args):
-        return subprocess.run([str(CLI), *args], env=self.env, capture_output=True, text=True)
+    def run_cli(self, *args, cwd=None):
+        return subprocess.run([str(CLI), *args], cwd=cwd, env=self.env, capture_output=True, text=True)
 
     def test_sync_git_help_shows_new_five_section_inputs(self):
         r = self.run_cli("sync-git", "--help")
@@ -225,6 +225,66 @@ class CliTests(unittest.TestCase):
         ])
         self.assertEqual(data["chain"][0]["scope"], "project")
         self.assertEqual(data["chain"][1]["source_session"], "session-2")
+
+    def test_cli_project_defaults_work_without_dot_and_remain_dot_compatible(self):
+        self.run_cli("init", str(self.repo))
+        sub = self.repo / "sub"
+        sub.mkdir()
+
+        # status and sessions omit `.` cleanly from a subdirectory and match explicit `.`
+        st_no_dot = json.loads(self.run_cli("status", "--json", cwd=sub).stdout)
+        st_dot = json.loads(self.run_cli("status", ".", "--json", cwd=sub).stdout)
+        self.assertEqual(st_no_dot["project"], st_dot["project"])
+
+        r_sess_no_dot = self.run_cli("sessions", "--json", cwd=sub)
+        r_sess_dot = self.run_cli("sessions", ".", "--json", cwd=sub)
+        self.assertEqual(r_sess_no_dot.returncode, 0, r_sess_no_dot.stderr)
+        self.assertEqual(r_sess_dot.returncode, 0, r_sess_dot.stderr)
+        self.assertEqual(json.loads(r_sess_no_dot.stdout), json.loads(r_sess_dot.stdout))
+
+        # checkpoints hint omits bare `.`
+        remote_dir = self.home / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(remote_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=self.repo, check=True, capture_output=True)
+        branch = subprocess.run(["git", "branch", "--show-current"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip() or "master"
+        subprocess.run(["git", "push", "-u", "origin", branch], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "a").write_text("changed\n")
+        r_cp_mk = self.run_cli("checkpoint", "--tool", "claude", "--summary", "cp1", cwd=self.repo)
+        self.assertEqual(r_cp_mk.returncode, 0, r_cp_mk.stderr)
+        r_cp = self.run_cli("checkpoints", cwd=sub)
+        self.assertEqual(r_cp.returncode, 0, r_cp.stderr)
+        self.assertIn("cp1", r_cp.stdout)
+        self.assertIn("baton sync-git --summary", r_cp.stdout)
+        self.assertNotIn("baton sync-git .", r_cp.stdout)
+
+        # pickup hint omits bare `.`
+        r_ho = self.run_cli("handoff", "--tool", "claude", "--to", "codex", "--summary", "next work", cwd=self.repo)
+        self.assertEqual(r_ho.returncode, 0, r_ho.stderr)
+        r_pu = self.run_cli("pickup", "--tool", "codex", cwd=sub)
+        self.assertEqual(r_pu.returncode, 0, r_pu.stderr)
+        self.assertIn("next work", r_pu.stdout)
+        self.assertIn("baton resume --tool", r_pu.stdout)
+        self.assertNotIn("baton resume .", r_pu.stdout)
+
+    def test_cli_help_documents_current_directory_default_only_where_applicable(self):
+        cwd_default_cmds = (
+            "init", "unregister", "install-hooks", "status", "start", "finish",
+            "heartbeat", "abort", "resolve", "sync-git", "checkpoint", "rollback",
+            "lease-break", "sessions", "handoff", "pickup", "resume", "transcript",
+            "checkpoints", "lease-drift", "index", "migrate",
+        )
+        for cmd in cwd_default_cmds:
+            with self.subTest(cmd=cmd):
+                r = self.run_cli(cmd, "--help")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("default: current directory", r.stdout)
+
+        non_cwd_cmds = ("log", "remember", "recall", "why", "timeline")
+        for cmd in non_cwd_cmds:
+            with self.subTest(cmd=cmd):
+                r = self.run_cli(cmd, "--help")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("default: current directory", r.stdout)
 
 
 if __name__ == "__main__":

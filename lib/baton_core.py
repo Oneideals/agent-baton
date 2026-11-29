@@ -434,7 +434,7 @@ class Store:
                 summ = h.get("summary", "")
                 lines.append(f"- `[{mode}]` `{hid}` ({frm}{acct} -> {to}, ws=`{ws}`): {summ}")
                 if h.get("bundle_path"):
-                    lines.append(f"  - Brief: `{h['bundle_path']}/HANDOFF.md` | Claim: `baton resume . --tool <your-tool> --handoff-id {hid}`")
+                    lines.append(f"  - Brief: `{h['bundle_path']}/HANDOFF.md` | Claim: `baton resume --tool <your-tool> --handoff-id {hid}`")
 
         lines.extend([
             "",
@@ -453,10 +453,10 @@ class Store:
             "",
             "## 💡 Handoff Instructions for Next Agent",
             "",
-            "1. Before making changes, register your task: `baton start --project . --tool <tool-name> --summary \"<task-description>\"`",
+            "1. Before making changes, register your task: `baton start --tool <tool-name> --summary \"<task-description>\"` (project path defaults to current directory)",
             "2. Review the `[TODO]` items above and implement the required features/fixes.",
             "3. Each work turn: `baton checkpoint` for a local snapshot (never push on your own), then release the lease with `baton finish`.",
-            "4. Release to remote ONLY after the user explicitly validates: `USER_APPROVED=1 baton sync-git . --tool <tool-name> --summary \"<...> [DONE]\"`",
+            "4. Release to remote ONLY after the user explicitly validates: `USER_APPROVED=1 baton sync-git --tool <tool-name> --summary \"<...> [DONE]\"`",
             "",
         ])
 
@@ -1186,10 +1186,12 @@ class Store:
         lines.extend([
             "## 6. 零遗漏原文溯源命令",
             "",
-            f"- 关键词检索：`baton transcript {handoff_id} --project . --search '<关键词>'`",
-            f"- 只看用户指令：`baton transcript {handoff_id} --project . --user-only`",
-            f"- 只看失败记录：`baton transcript {handoff_id} --project . --failures`",
-            f"- 查看指定轮次：`baton transcript {handoff_id} --project . --turn 1..20`",
+            "（以下 `--project` 参数省略时默认当前目录；若在其他目录下执行，请追加 `--project <项目路径>`）",
+            "",
+            f"- 关键词检索：`baton transcript {handoff_id} --search '<关键词>'`",
+            f"- 只看用户指令：`baton transcript {handoff_id} --user-only`",
+            f"- 只看失败记录：`baton transcript {handoff_id} --failures`",
+            f"- 查看指定轮次：`baton transcript {handoff_id} --turn 1..20`",
             "",
         ])
         return "\n".join(lines)

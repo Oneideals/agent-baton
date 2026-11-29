@@ -145,8 +145,10 @@ it triggers the same Hermes job only when the checkpoint is behind.
 
 ## Commands
 
-- `baton init <project>`: explicitly register a project without modifying its worktree.
-- `baton status <project>`: current verified Git state, leases (with `[stale: process gone]` markers), recently expired leases, and open issues.
+Project path parameters (`[project]`, `[path]`, `--project <path>`) default to the current working directory when omitted (explicit paths and `.` remain supported).
+
+- `baton init [project]`: explicitly register a project without modifying its worktree.
+- `baton status [project]`: current verified Git state, leases (with `[stale: process gone]` markers), recently expired leases, and open issues.
 - `baton log [project] [--kind K]`: read-only recent event stream (newest first).
 - `baton lease-break --stale`: clear only leases whose registering process is gone — the sanctioned way to clean crash leftovers.
 - `baton remember ...`: append or supersede a keyed long-term memory.

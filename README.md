@@ -69,28 +69,28 @@ baton recall npm
 
 ## 4. 命令参考
 
+> **默认路径约定**：以下项目级命令的项目路径参数（`[项目路径]` / `[--project <路径>]`）省略时默认使用当前目录；需要操作其他目录时再显式传入路径即可。
+
 ### 项目作业
 
 ```bash
-baton init <project>                     # 显式注册 Git 项目，不改工作树
-baton unregister [project]               # 注销已注册的 Git 项目
-baton prune                              # 清理已失效或重复的注册项目
-baton install-hooks [--git] [--antigravity] # 安装 Git 门禁或注册 Antigravity Hook
-baton status <project>                   # 查活跃租约、未决问题、git 事实
-baton start --project P --tool T --session S --summary '...' --file F [--file F2 ...]
-baton checkpoint --project P --tool T --summary '...' [--session S]  # 本地快照（防后悔，秒回退，不推送）
-baton checkpoints [project]                                          # 列出所有待发版的未推送本地快照与回退指令
-baton rollback [steps] [--commit <sha>] [--file F] [-f/--force]      # 回退快照（支持 --file 精准局部回滚特定文件）
-baton heartbeat --project P --tool T --session S
-baton finish --project P --tool T --session S --summary '...'         # 收尾并释放租约（不碰 git;发版见 sync-git）
-baton sync-git [project]                  # 显式发版:默认保留每次提交并推送（人主动发起）
-baton sync-git [project] --squash         # 显式把所有 WIP 快照压缩成一个发版提交
-baton abort --project P --tool T --session S --summary '<中断原因>'
-baton lease-break [--session S] [-f/--force] [--stale]              # --stale 只清登记进程已消失的死租约
-baton status <project>                    # 输出中 [stale: process gone] 标记进程已消失的租约
-baton resolve <issue-id> --project P --tool T --text '<如何解决的>'
-baton sync-git [project]                     # 显式单项目:保留提交历史并推送(人主动发起)
-baton sync-git --all [--no-push]             # 批量:只刷新本地投影,不提交、不推送投影
+baton init [项目路径]                     # 显式注册 Git 项目，不改工作树
+baton unregister [项目路径]               # 注销已注册的 Git 项目
+baton prune                               # 清理已失效或重复的注册项目
+baton install-hooks [--project 路径] [--git] [--antigravity] # 安装 Git 门禁或注册 Antigravity Hook
+baton status [项目路径]                   # 查活跃租约、未决问题、git 事实；[stale: process gone] 标记死租约
+baton start [--project 路径] --tool T --session S --summary '...' --file F [--file F2 ...]
+baton checkpoint [--project 路径] --tool T --summary '...' [--session S]  # 本地快照（防后悔，秒回退，不推送）
+baton checkpoints [项目路径]                                              # 列出所有待发版的未推送本地快照与回退指令
+baton rollback [steps] [--project 路径] [--commit <sha>] [--file F] [-f/--force]  # 回退快照（支持 --file 精准局部回滚特定文件）
+baton heartbeat [--project 路径] --tool T --session S
+baton finish [--project 路径] --tool T --session S --summary '...'         # 收尾并释放租约（不碰 git;发版见 sync-git）
+baton sync-git [项目路径]                  # 显式发版:默认保留每次提交并推送（人主动发起）
+baton sync-git [项目路径] --squash         # 显式把所有 WIP 快照压缩成一个发版提交
+baton sync-git --all [--no-push]           # 批量:只刷新本地投影,不提交、不推送投影
+baton abort [--project 路径] --tool T --session S --summary '<中断原因>'
+baton lease-break [--project 路径] [--session S] [-f/--force] [--stale]   # --stale 只清登记进程已消失的死租约
+baton resolve <issue-id> [--project 路径] --tool T --text '<如何解决的>'
 ```
 
 ### 跨工具 / 跨账号零遗漏交接与离线救援 (Handoff, Resume & Rescue)
@@ -98,11 +98,11 @@ baton sync-git --all [--no-push]             # 批量:只刷新本地投影,不�
 支持 9 工具只读本地会话发现（`claude` / `codex` / `antigravity` / `opencode` / `alma` / `openbot` / `grok` / `pi` / `omp`），三层无截断交接包（L2 意图 + L1 事实 + L0 高信噪比原始对话蒸馏 + 完整可检索 `transcript.jsonl`），以及同工具跨账号原子租约过户与多跳工作流增量 Delta：
 
 ```bash
-# 1. 只读发现当前项目在 9 个工具里的近期本地会话
-baton sessions . [--tool claude] [--all-projects] [--limit 20] [--json]
+# 1. 只读发现当前项目在 9 个工具里的近期本地会话（跨项目查其它目录可传 [项目路径] 或 --all-projects）
+baton sessions [--tool claude] [--all-projects] [--limit 20] [--json]
 
 # 2. 计划内换账号/换工具前，导出无截断交接包 (.agent-baton/handoffs/<id>/)
-baton handoff --project . --tool claude --account acct-a --session s-a \
+baton handoff --tool claude --account acct-a --session s-a \
   --to any --workstream pay-refactor --summary 'JWT 验签重构' \
   --goal '完成验签并兼容旧 webhook' --breakpoint 'src/jwt.py:40 签名格式不匹配' \
   --decision '放弃同步阻塞重试，改用指数退避' --next '修复 timestamp drift 并补单测' \
@@ -110,15 +110,15 @@ baton handoff --project . --tool claude --account acct-a --session s-a \
   --rollback 'baton rollback' --file src/jwt.py
 
 # 3. 切到新账号（支持同工具不同 --account/--session）或新工具，一键认领并载入完整交接上下文
-baton resume . --tool claude --account acct-b --session s-b [--workstream pay-refactor]
+baton resume --tool claude --account acct-b --session s-b [--workstream pay-refactor]
 
 # 4. 账号额度突然耗尽、来不及执行 handoff 时：直接离线救援最近本地会话（严格只读）
-baton resume . --tool codex --session cx-new --rescue [--from claude] [--from-session <id>]
+baton resume --tool codex --session cx-new --rescue [--from claude] [--from-session <id>]
 
 # 5. 按需检索交接包里的完整原始对话（不污染初始上下文窗口）
-baton transcript <handoff-id> --project . --search 'webhook'
-baton transcript <handoff-id> --project . --failures
-baton transcript <handoff-id> --project . --turn 5..15
+baton transcript <handoff-id> --search 'webhook'
+baton transcript <handoff-id> --failures
+baton transcript <handoff-id> --turn 5..15
 
 # 6. 传统查看/认领接口（完全向后兼容，新增 --account / --allow-same-tool / --handoff-id / --workstream）
 baton pickup --tool codex                  # 查看待接力信封

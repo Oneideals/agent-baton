@@ -421,6 +421,25 @@ class HandoffBundleCoreTests(unittest.TestCase):
         prev_delta = self.store.resume(self.project, "codex", workstream="delta-ws", accept=False)
         self.assertIn("iss-same-sec", [i["id"] for i in prev_delta["delta"]["issues"]])
 
+    def test_generated_markdown_omits_bare_dot_commands(self):
+        ho = self.store.handoff(
+            self.project, tool="claude", summary="omit dot test",
+            to_tool="codex", attach_transcript=False,
+        )
+        hid = ho["handoff_id"]
+        progress_md = (self.project / "PROGRESS.md").read_text(encoding="utf-8")
+        self.assertIn(f"baton resume --tool <your-tool> --handoff-id {hid}", progress_md)
+        self.assertIn('baton start --tool <tool-name> --summary "<task-description>"', progress_md)
+        self.assertIn("USER_APPROVED=1 baton sync-git --tool <tool-name>", progress_md)
+        self.assertNotIn("baton resume .", progress_md)
+        self.assertNotIn("baton start --project .", progress_md)
+        self.assertNotIn("baton sync-git .", progress_md)
+
+        handoff_md = pathlib.Path(ho["handoff_md_path"]).read_text(encoding="utf-8")
+        self.assertIn(f"baton transcript {hid} --search '<关键词>'", handoff_md)
+        self.assertIn("默认当前目录", handoff_md)
+        self.assertNotIn("--project .", handoff_md)
+
 
 if __name__ == "__main__":
     unittest.main()
