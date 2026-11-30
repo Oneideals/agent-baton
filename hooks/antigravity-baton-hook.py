@@ -6,14 +6,85 @@ containing baton lease status and active long-term memories.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import pathlib
 import shlex
 import subprocess
 import sys
+import tempfile
 
 BATON = os.environ.get("BATON_BIN") or os.path.expanduser("~/.local/bin/baton")
+
+
+def _extract_session_id(payload: dict) -> str:
+    for key in ("conversationId", "conversation_id", "sessionId", "session_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _write_stop_anchor(cwd: str, payload: dict) -> None:
+    try:
+        res = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return
+        root = res.stdout.strip()
+        head = subprocess.run(
+            ["git", "-C", root, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        branch = subprocess.run(
+            ["git", "-C", root, "branch", "--show-current"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        st = subprocess.run(
+            ["git", "-C", root, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        dirty = sum(
+            1 for ln in st.splitlines()
+            if len(ln) > 3 and not any(
+                p == m or p.startswith(m + "/")
+                for p in (ln[3:].split(" -> ")[-1].rstrip("/"),)
+                for m in ("PROGRESS.md", ".agent-baton", ".agent-baton.md")
+            )
+        )
+        anchor_dir = pathlib.Path(root) / ".agent-baton"
+        anchor_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(anchor_dir, 0o700)
+        except OSError:
+            pass
+        anchor = {
+            "tool": "antigravity",
+            "event": str(payload.get("hookEventName") or payload.get("event") or "stop"),
+            "ts": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "session_id": _extract_session_id(payload),
+            "branch": branch,
+            "git_head": head,
+            "head": head,
+            "dirty_count": dirty,
+        }
+        target = anchor_dir / "last-anchor.json"
+        fd, tmp = tempfile.mkstemp(prefix=".last-anchor-", suffix=".tmp", dir=str(anchor_dir))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(anchor, ensure_ascii=False, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except Exception:
+        pass
 
 
 def main() -> None:
@@ -25,6 +96,14 @@ def main() -> None:
             payload = json.loads(raw_input)
         except Exception:
             pass
+
+    workspaces = payload.get("workspacePaths", [])
+    cwd = workspaces[0] if workspaces else str(payload.get("cwd") or os.getcwd())
+    hook_event = str(payload.get("hookEventName") or payload.get("event") or "").strip().lower()
+    if "--stop" in sys.argv[1:] or hook_event in ("stop", "sessionend", "session_end"):
+        _write_stop_anchor(cwd, payload)
+        print(json.dumps({"injectSteps": []}))
+        return
 
     # On subsequent turns, inject a lightweight reminder to prevent attention drift across multi-turn sessions
     raw_inv = payload.get("invocationNum", 1)
@@ -41,8 +120,7 @@ def main() -> None:
         print(json.dumps({"injectSteps": [{"ephemeralMessage": reminder}]}, ensure_ascii=False))
         return
 
-    workspaces = payload.get("workspacePaths", [])
-    cwd = workspaces[0] if workspaces else os.getcwd()
+    cur_sid = _extract_session_id(payload)
 
     if not os.path.exists(BATON) or not os.access(BATON, os.X_OK):
         print(json.dumps({"injectSteps": []}))
@@ -101,7 +179,7 @@ def main() -> None:
                 pending_items = json.loads(pu_res.stdout)
                 if isinstance(pending_items, list) and pending_items:
                     lines = ["[待接力任务 (Pending Handoffs)]"]
-                    for h in pending_items[:3]:
+                    for h in reversed(pending_items[-3:]):
                         hid = h.get("handoff_id", "")
                         src = h.get("tool", "")
                         acct = f"/{h['from_account']}" if h.get("from_account") else ""
@@ -109,7 +187,9 @@ def main() -> None:
                         lines.append(f"- [{str(h.get('mode', 'handoff')).upper()}] {hid} ({src}{acct} -> {h.get('to_tool', 'any')}, ws={ws}): {h.get('summary', '')}")
                         if h.get("handoff_md_path"):
                             lines.append(f"  Brief: {h['handoff_md_path']}")
-                        lines.append(f"  接力命令: baton resume {shlex.quote(str(root))} --tool antigravity --handoff-id {shlex.quote(str(hid))}")
+                        same_flag = " --allow-same-tool" if (src == "antigravity" and (not cur_sid or not str(h.get("session_id") or "").strip())) else ""
+                        sess_flag = (f" --session {shlex.quote(cur_sid)}" if cur_sid else "") + same_flag
+                        lines.append(f"  接力命令: baton resume {shlex.quote(str(root))} --tool antigravity{sess_flag} --handoff-id {shlex.quote(str(hid))}")
                     body_parts.append("\n".join(lines) + "\n")
                     pending_added = True
         except Exception:
@@ -121,9 +201,11 @@ def main() -> None:
             expired = status_json.get("expired_leases") or []
             if dirty or leases or expired:
                 try:
-                    import datetime as _dt
+                    sess_cmd = [BATON, "sessions", root, "--limit", "10", "--json"]
+                    if cur_sid:
+                        sess_cmd.extend(["--exclude-session", cur_sid])
                     sess_res = subprocess.run(
-                        [BATON, "sessions", root, "--limit", "5", "--json"],
+                        sess_cmd,
                         capture_output=True,
                         text=True,
                         timeout=4,
@@ -146,11 +228,16 @@ def main() -> None:
                                 except Exception:
                                     pass
                         if recent:
-                            top = recent[0]
+                            non_boot = [
+                                item for item in recent
+                                if not str(item.get("title") or "").strip().lower().startswith(("/baton-resume", "baton resume"))
+                            ]
+                            top = (non_boot or recent)[0]
+                            sess_flag = f" --session {shlex.quote(cur_sid)}" if cur_sid else ""
                             body_parts.append(
                                 "[离线救援提示 (Offline Rescue)]\n"
                                 f"检测到未提交改动或未闭/刚过期租约且存在近 24 小时本地会话 [{top.get('tool')}] {top.get('session_id')} ({top.get('updated_at', '')})。\n"
-                                f"如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool antigravity --rescue\n"
+                                f"如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool antigravity{sess_flag} --auto\n"
                             )
                 except Exception:
                     pass
@@ -171,7 +258,7 @@ def main() -> None:
 
         rule = (
             "【Baton 协作与交付硬性约定】\n"
-            "1. 动手改代码前登记租约: `baton start --project <root> --tool antigravity --session <session-id> --summary '<任务>' --file <path1> <path2>`\n"
+            "1. 动手改代码前登记租约: `baton start --project <root> --tool antigravity --session <session-id> --summary '<任务>' --file <path1> <path2>`（`<session-id>` 可直接取自上下文 `Artifact Directory Path` 中的 `brain/<conversation-id>` UUID）\n"
             "2. 每轮代码修改完成时: 执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'` 打本地快照，并释放租约 `baton finish --project <root> ...`（严禁擅自 --push）\n"
             "3. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA、修改摘要与快捷回退指令（如 `baton rollback` 或指定 SHA），方便用户随时撤销！\n"
             "4. 用户若指示回退: 执行 `baton rollback [steps]` 或 `baton rollback --commit <sha>` 精准恢复\n"

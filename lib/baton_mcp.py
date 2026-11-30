@@ -124,6 +124,7 @@ TOOLS = [
         "properties": {
             "project": {"type": "string"},
             "tools": {"type": "array", "items": {"type": "string"}},
+            "exclude_sessions": {"type": "array", "items": {"type": "string"}},
             "all_projects": {"type": "boolean"},
             "limit": {"type": "integer"},
         }}},
@@ -138,6 +139,7 @@ TOOLS = [
             "handoff_id": {"type": "string"},
             "allow_same_tool": {"type": "boolean"},
             "rescue": {"type": "boolean"},
+            "auto_rescue": {"type": "boolean"},
             "from_tool": {"type": "string"},
             "from_session": {"type": "string"},
             "budget": {"type": "string", "enum": ["minimal", "standard", "verbose", "full"]},
@@ -147,6 +149,15 @@ TOOLS = [
             "accept": {"type": "boolean"},
         },
         "required": ["tool"]}},
+    {"name": "handoff_dismiss", "description": "Dismiss stale pending handoffs or unclaimed rescue envelopes", "inputSchema": {
+        "type": "object",
+        "properties": {
+            "project": {"type": "string"},
+            "handoff_id": {"type": "string"},
+            "stale_rescue_only": {"type": "boolean"},
+            "tool": {"type": "string"},
+            "session": {"type": "string"},
+        }}},
     {"name": "transcript", "description": "Query full lossless transcript stored inside a handoff bundle", "inputSchema": {
         "type": "object",
         "properties": {
@@ -386,6 +397,17 @@ def _handle_sessions(store: baton_core.Store, arguments: Dict[str, Any], project
         tools=arguments.get("tools"),
         all_projects=_parse_bool(arguments.get("all_projects"), False),
         limit=limit_v if limit_v is not None else 20,
+        exclude_sessions=arguments.get("exclude_sessions") or (),
+    )
+
+
+def _handle_handoff_dismiss(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.dismiss_handoff(
+        project,
+        handoff_id=arguments.get("handoff_id"),
+        stale_rescue_only=_parse_bool(arguments.get("stale_rescue_only"), False),
+        tool=arguments.get("tool") or "agent",
+        session_id=arguments.get("session") or "",
     )
 
 
@@ -398,6 +420,7 @@ def _handle_resume(store: baton_core.Store, arguments: Dict[str, Any], project: 
         workstream=arguments.get("workstream"),
         handoff_id=arguments.get("handoff_id"),
         rescue=_parse_bool(arguments.get("rescue"), False),
+        auto_rescue=_parse_bool(arguments.get("auto_rescue"), False),
         from_tool=arguments.get("from_tool"),
         from_session=arguments.get("from_session"),
         budget=arguments.get("budget") or "standard",
@@ -440,6 +463,7 @@ _TOOL_HANDLERS = {
     "pickup": _handle_pickup,
     "sessions": _handle_sessions,
     "resume": _handle_resume,
+    "handoff_dismiss": _handle_handoff_dismiss,
     "transcript": _handle_transcript,
 }
 

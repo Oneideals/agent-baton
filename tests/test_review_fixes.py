@@ -416,6 +416,48 @@ class CliEdgeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("broken", r.stdout)
 
+    def test_cli_start_uses_ephemeral_pid_and_survives_stale_break(self):
+        repo = self.home / "repo-ephemeral"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        self.assertEqual(self.run_cli("init", str(repo)).returncode, 0)
+
+        r_start = self.run_cli(
+            "start", "--project", str(repo), "--tool", "claude",
+            "--summary", "cli ephemeral task", "--file", "a.py", "--session", "s-cli-ephemeral",
+        )
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+
+        r_json = self.run_cli("status", str(repo), "--json")
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+        st = json.loads(r_json.stdout)
+        self.assertEqual(len(st["active_leases"]), 1)
+        self.assertIs(st["active_leases"][0].get("pid_ephemeral"), True)
+        self.assertIsNone(st["active_leases"][0].get("pid_alive"))
+
+        r_human = self.run_cli("status", str(repo))
+        self.assertEqual(r_human.returncode, 0, r_human.stderr)
+        self.assertNotIn("stale: process gone", r_human.stdout)
+
+        # Transient CLI leases must NOT be wiped by `lease-break --stale`
+        r_break = self.run_cli("lease-break", "--project", str(repo), "--stale", "--json")
+        self.assertEqual(r_break.returncode, 0, r_break.stderr)
+        break_res = json.loads(r_break.stdout)
+        self.assertFalse(break_res["broken"])
+        self.assertEqual(break_res["cleared_sessions"], [])
+
+        # Explicit `--pid` retains liveness tracking and IS broken when dead
+        r_dead = self.run_cli(
+            "start", "--project", str(repo), "--tool", "codex",
+            "--summary", "dead daemon pid", "--file", "b.py", "--session", "s-dead-pid", "--pid", "999999",
+        )
+        self.assertEqual(r_dead.returncode, 0, r_dead.stderr)
+        r_break2 = self.run_cli("lease-break", "--project", str(repo), "--stale", "--json")
+        self.assertEqual(r_break2.returncode, 0, r_break2.stderr)
+        break_res2 = json.loads(r_break2.stdout)
+        self.assertTrue(break_res2["broken"])
+        self.assertEqual(break_res2["cleared_sessions"], ["s-dead-pid"])
+
 
 class PathsOverlapTests(unittest.TestCase):
     def test_case_insensitive_overlap(self):

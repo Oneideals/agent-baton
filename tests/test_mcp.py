@@ -299,6 +299,74 @@ class McpSurfaceTests(unittest.TestCase):
         self.assertFalse(ok_tr["result"]["isError"])
         self.assertEqual(len(json.loads(ok_tr["result"]["content"][0]["text"])), 1)
 
+    def test_mcp_auto_rescue_exclude_sessions_and_handoff_dismiss(self):
+        tools = bm.handle_request({"jsonrpc": "2.0", "id": 40, "method": "tools/list"}, self.store)
+        tool_names = [tool["name"] for tool in tools["result"]["tools"]]
+        self.assertIn("handoff_dismiss", tool_names)
+
+        env_patch = {
+            "CLAUDE_CONFIG_DIR": str(self.home / "iso_cc"),
+            "CODEX_HOME": str(self.home / "iso_cx"),
+            "ANTIGRAVITY_HOME": str(self.home / "iso_agy"),
+            "OPENCODE_DATA_HOME": str(self.home / "iso_oc"),
+            "ALMA_DATA_DIR": str(self.home / "iso_alma"),
+            "OPENBOT_DATA_DIR": str(self.home / "iso_ob"),
+            "GROK_HOME": str(self.home / "iso_grok"),
+            "PI_HOME": str(self.home / "iso_pi"),
+            "OMP_HOME": str(self.home / "iso_omp"),
+        }
+        old_env = {k: os.environ.get(k) for k in env_patch}
+        os.environ.update(env_patch)
+        try:
+            cc_proj = pathlib.Path(env_patch["CLAUDE_CONFIG_DIR"]) / "projects" / "-repo"
+            cc_proj.mkdir(parents=True)
+            (cc_proj / "cc-mcp-1.jsonl").write_text(
+                json.dumps({
+                    "type": "user", "sessionId": "cc-mcp-1", "cwd": str(self.project.resolve()),
+                    "timestamp": "2026-11-30T10:00:00Z",
+                    "message": {"role": "user", "content": "MCP auto rescue work"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            s_res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                "params": {"name": "sessions", "arguments": {
+                    "project": str(self.project), "exclude_sessions": ["cc-mcp-1"],
+                }},
+            }, self.store)
+            self.assertFalse(s_res["result"]["isError"])
+            self.assertEqual(json.loads(s_res["result"]["content"][0]["text"]), [])
+
+            r_res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                "params": {"name": "resume", "arguments": {
+                    "project": str(self.project), "tool": "codex", "session": "cx-mcp-1", "auto_rescue": "true",
+                }},
+            }, self.store)
+            self.assertFalse(r_res["result"]["isError"])
+            r_payload = json.loads(r_res["result"]["content"][0]["text"])
+            self.assertEqual(r_payload["status"], "rescued")
+            self.assertEqual(r_payload["handoff"]["session_id"], "cc-mcp-1")
+
+            ho = self.store.handoff(
+                self.project, tool="claude", summary="mcp dismiss target", session_id="cc-mcp-2", attach_transcript=False
+            )
+            d_res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+                "params": {"name": "handoff_dismiss", "arguments": {
+                    "project": str(self.project), "handoff_id": ho["handoff_id"], "tool": "codex", "session": "cx-mcp-1",
+                }},
+            }, self.store)
+            self.assertFalse(d_res["result"]["isError"])
+            self.assertEqual(json.loads(d_res["result"]["content"][0]["text"])["dismissed"], [ho["handoff_id"]])
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,7 +40,7 @@ if not isinstance(items, list) or not items:
     sys.exit(0)
 tool_arg = sys.argv[1]
 lines = []
-for h in items[:3]:
+for h in reversed(items[-3:]):
     hid = h.get("handoff_id", "")
     src = h.get("tool", "")
     acct = ("/" + h["from_account"]) if h.get("from_account") else ""
@@ -50,10 +50,11 @@ for h in items[:3]:
     summary = h.get("summary", "")
     md = h.get("handoff_md_path", "")
     proj = h.get("project", ".")
+    same_flag = " --allow-same-tool" if src == tool_arg else ""
     lines.append(f"- [{mode}] {hid} ({src}{acct} -> {to_t}, ws={ws}): {summary}")
     if md:
         lines.append(f"  Brief: {md}")
-    lines.append(f"  接力命令: baton resume {shlex.quote(str(proj))} --tool {shlex.quote(str(tool_arg))} --handoff-id {shlex.quote(str(hid))}")
+    lines.append(f"  接力命令: baton resume {shlex.quote(str(proj))} --tool {shlex.quote(str(tool_arg))}{same_flag} --handoff-id {shlex.quote(str(hid))}")
 print("\n".join(lines))
 ' "$TOOL" 2>/dev/null || true)"
 
@@ -90,11 +91,15 @@ for item in sess:
     except Exception:
         pass
 if recent:
-    top = recent[0]
+    non_boot = [
+        item for item in recent
+        if not str(item.get("title") or "").strip().lower().startswith(("/baton-resume", "baton resume"))
+    ]
+    top = (non_boot or recent)[0]
     t_tool = top.get("tool", "")
     t_sid = top.get("session_id", "")
     t_ts = top.get("updated_at", "")
-    print(f"检测到未提交改动或未闭/刚过期租约且存在近 24 小时本地会话 [{t_tool}] {t_sid} ({t_ts})。\n如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool {shlex.quote(str(tool))} --rescue")
+    print(f"检测到未提交改动或未闭/刚过期租约且存在近 24 小时本地会话 [{t_tool}] {t_sid} ({t_ts})。\n如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool {shlex.quote(str(tool))} --auto")
 ' 2>/dev/null || true)"
   fi
 

@@ -768,6 +768,164 @@ class NineToolsAdaptersTests(unittest.TestCase):
             else:
                 os.environ["OPENCODE_DATA_HOME"] = old_oc
 
+    def test_antigravity_brain_logs_lossless_claude_pasted_title_and_user_spine_clamp(self):
+        root = self.root / "ag-cc"
+        proj = (root / "proj").resolve()
+        proj.mkdir(parents=True)
+        ag_dir = root / "ag"
+        ag_dir.mkdir(parents=True)
+        cc_dir = root / "cc"
+        cc_proj = cc_dir / "projects" / "-proj"
+        cc_proj.mkdir(parents=True)
+
+        # Antigravity DB with empty conversations_fts + lossless brain logs + brain artifact
+        con = sqlite3.connect(ag_dir / "conversation_summaries.db")
+        con.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id TEXT, title TEXT, preview TEXT, step_count INT, last_modified_time TEXT, workspace_uris TEXT, raw_summary BLOB)"
+        )
+        con.execute("CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INT, user_body TEXT, agent_body TEXT)")
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("ag-brain-1", "Brain Session", "preview", 7, "2026-11-30T10:00:00Z", json.dumps([f"file://{proj}"]), b""),
+        )
+        con.commit()
+        con.close()
+
+        brain_dir = ag_dir / "brain" / "ag-brain-1"
+        logs_dir = brain_dir / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        (brain_dir / "implementation_plan.md").write_text("# Plan\nFix login callback\n", encoding="utf-8")
+        (brain_dir / "implementation_plan.md.metadata.json").write_text(
+            json.dumps({"summary": "认证超时根因与修复计划"}), encoding="utf-8"
+        )
+        app_path = str(proj / "app.py")
+        brain_rows = [
+            {
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "created_at": "2026-11-30T09:50:00Z",
+                "content": "<USER_REQUEST>\n修复登录回调超时并跑单测\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 1, "source": "SYSTEM", "type": "CHECKPOINT",
+                "created_at": "2026-11-30T09:52:00Z",
+                "content": "Compaction completed at step 1",
+            },
+            {
+                "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-30T09:53:00Z",
+                "thinking": "internal thoughts omitted",
+                "content": "准备修改 app.py 并运行 pytest",
+                "tool_calls": [
+                    {"name": "replace_file_content", "args": {"TargetFile": {"stringValue": app_path}}},
+                    {"name": "run_command", "args": {"CommandLine": {"stringValue": "pytest -q"}}},
+                ],
+            },
+            {
+                "step_index": 3, "source": "TOOL", "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-11-30T09:54:00Z", "content": "File updated",
+            },
+            {
+                "step_index": 4, "source": "TOOL", "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-11-30T09:55:00Z",
+                "content": "Tool is running as a background task with task id: bg-1",
+            },
+            {
+                "step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-11-30T09:56:00Z",
+                "content": 'Task id "bg-1" finished with result:\nCommand exited with code 1\nAssertionError: token expired',
+            },
+            {
+                "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-30T09:57:00Z",
+                "content": "正在读取失败细节",
+                "tool_calls": [{"name": "read_file", "args": {"Path": {"stringValue": app_path}}}],
+            },
+        ]
+        (logs_dir / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in brain_rows) + "\n",
+            encoding="utf-8",
+        )
+
+        # Claude pasted_content + bootstrap /baton-resume
+        (cc_proj / "cc-paste-1.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cc-paste-1", "cwd": str(proj),
+                "timestamp": "2026-11-30T09:58:00Z",
+                "message": {
+                    "role": "user",
+                    "content": "\n\n<pasted_content id=\"c439\">一大段无关剪贴板内容\n第二行</pasted_content id=\"c439\">\n请修复支付验签问题",
+                },
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        (cc_proj / "cc-boot-1.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cc-boot-1", "cwd": str(proj),
+                "timestamp": "2026-11-30T09:59:00Z",
+                "message": {"role": "user", "content": "/baton-resume"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        old_ag = os.environ.get("ANTIGRAVITY_HOME")
+        old_cc = os.environ.get("CLAUDE_CONFIG_DIR")
+        os.environ["ANTIGRAVITY_HOME"] = str(ag_dir)
+        os.environ["CLAUDE_CONFIG_DIR"] = str(cc_dir)
+        try:
+            tr_ag = bt.load_transcript("antigravity", "ag-brain-1", proj)
+            self.assertIsNotNone(tr_ag)
+            self.assertEqual(tr_ag.loss.omitted_reasoning_blocks, 1)
+            self.assertEqual(tr_ag.loss.dangling_tool_calls, 1)
+            self.assertTrue(any(t.is_compaction for t in tr_ag.turns))
+            user_turns = [t for t in tr_ag.turns if t.role == "user"]
+            self.assertEqual(len(user_turns), 1)
+            self.assertEqual(user_turns[0].text, "修复登录回调超时并跑单测")
+            tcalls = [tc for t in tr_ag.turns for tc in t.tool_calls]
+            self.assertEqual(tcalls[0].status, "ok")
+            self.assertIn(app_path, tcalls[0].files)
+            self.assertEqual(tcalls[1].status, "error")
+            self.assertEqual(tcalls[1].exit_code, 1)
+            self.assertEqual(tcalls[2].status, "dangling")
+            self.assertEqual(
+                tr_ag.metadata.get("brain_artifacts"),
+                [{"file": "implementation_plan.md", "summary": "认证超时根因与修复计划"}],
+            )
+            self.assertFalse(any("no FTS" in w for w in tr_ag.loss.warnings))
+
+            # Claude title skips <pasted_content id="...">...</pasted_content id="...">
+            cc_list = bt.discover_sessions(proj, tools=["claude"], limit=10)
+            by_id = {s.session_id: s for s in cc_list}
+            self.assertEqual(by_id["cc-paste-1"].title, "请修复支付验签问题")
+            self.assertFalse(bt.is_bootstrap_resume_session(by_id["cc-paste-1"], proj))
+            self.assertTrue(bt.is_bootstrap_resume_session(by_id["cc-boot-1"], proj))
+            filtered = bt.discover_sessions(proj, tools=["claude"], limit=10, exclude_sessions=["cc-paste-1"])
+            self.assertEqual([s.session_id for s in filtered], ["cc-boot-1"])
+        finally:
+            if old_ag is None:
+                os.environ.pop("ANTIGRAVITY_HOME", None)
+            else:
+                os.environ["ANTIGRAVITY_HOME"] = old_ag
+            if old_cc is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = old_cc
+
+        # distill_transcript keeps user_spine count exact while clamping huge user turns unless budget=='full'
+        huge_turns = [
+            bt.CanonicalTurn(turn=1, role="user", ts="2026-11-30T10:00:00Z", tool_source="claude", text="U" * 5000),
+            bt.CanonicalTurn(turn=2, role="user", ts="2026-11-30T10:01:00Z", tool_source="claude", text="second request"),
+        ]
+        tr_huge = bt.CanonicalTranscript(
+            tool="claude", session_id="cc-huge", cwd=str(proj), source_path="/tmp/h.jsonl", turns=huge_turns
+        )
+        d_std = bt.distill_transcript(tr_huge, budget="standard")
+        d_full = bt.distill_transcript(tr_huge, budget="full")
+        self.assertEqual(len(d_std["user_spine"]), 2)
+        self.assertLess(len(d_std["user_spine"][0]["text"]), 1400)
+        self.assertIn("truncated in brief", d_std["user_spine"][0]["text"])
+        self.assertEqual(len(d_full["user_spine"][0]["text"]), 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

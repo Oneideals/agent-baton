@@ -464,6 +464,130 @@ class HandoffBundleCoreTests(unittest.TestCase):
         self.assertEqual(res_data["status"], "resumed")
         self.assertEqual(res_data["handoff"]["handoff_id"], ho["handoff_id"])
 
+    def test_memory_summary_brain_artifacts_and_bounded_handoff_md(self):
+        import sqlite3
+
+        self.store.remember(
+            tool="codex", key="jwt-rule", category="lesson",
+            text="Never bypass JWT aud verification", project=self.project,
+        )
+        ag_dir = pathlib.Path(self.env_patch["ANTIGRAVITY_HOME"])
+        ag_dir.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(ag_dir / "conversation_summaries.db")
+        con.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id TEXT, title TEXT, preview TEXT, step_count INT, last_modified_time TEXT, workspace_uris TEXT, raw_summary BLOB)"
+        )
+        con.execute("CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INT, user_body TEXT, agent_body TEXT)")
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("ag-big-1", "Big Antigravity", "preview", 90, "2026-11-30T10:00:00Z", json.dumps([f"file://{self.project}"]), b""),
+        )
+        con.commit()
+        con.close()
+
+        brain_dir = ag_dir / "brain" / "ag-big-1"
+        logs_dir = brain_dir / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        (brain_dir / "walkthrough.md").write_text("# Done\nAuth verified\n", encoding="utf-8")
+        (brain_dir / "walkthrough.md.metadata.json").write_text(
+            json.dumps({"summary": "登录超时修复与回归验证报告"}), encoding="utf-8"
+        )
+        rows = []
+        for i in range(45):
+            rows.append({
+                "step_index": i * 3, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "created_at": f"2026-11-30T10:{i:02d}:00Z",
+                "content": f"<USER_REQUEST>\n需求 {i}: " + ("X" * 2000) + "\n</USER_REQUEST>",
+            })
+            rows.append({
+                "step_index": i * 3 + 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "created_at": f"2026-11-30T10:{i:02d}:10Z", "content": "running",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}],
+            })
+            rows.append({
+                "step_index": i * 3 + 2, "source": "TOOL", "type": "GENERIC", "status": "ERROR",
+                "created_at": f"2026-11-30T10:{i:02d}:20Z", "content": f"exit_code: 1 failure #{i} " + ("E" * 900),
+            })
+        (logs_dir / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8"
+        )
+
+        res = self.store.resume(
+            self.project, tool="codex", rescue=True,
+            from_tool="antigravity", from_session="ag-big-1", budget="standard", accept=True,
+        )
+        self.assertEqual(res["status"], "rescued")
+        md = res["brief_markdown"]
+        self.assertIn("Never bypass JWT aud verification", md)
+        self.assertNotIn("`jwt-rule`: None", md)
+        self.assertIn("brain_artifacts", md)
+        self.assertIn("登录超时修复与回归验证报告", md)
+        self.assertIn("省略中间 5 条", md)
+        self.assertIn("失败记录共 45 条，简报展示最近 25 条", md)
+        self.assertLess(len(md), 120000)
+
+    def test_rescue_preview_zero_pollution_and_auto_rescue_and_dismiss(self):
+        self._seed_claude_session("cc-live-1")
+        # Seed a newer bootstrap `/baton-resume` session which must NOT shadow cc-live-1
+        cc_dir = pathlib.Path(self.env_patch["CLAUDE_CONFIG_DIR"]) / "projects" / "-repo"
+        (cc_dir / "cc-boot-shell.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cc-boot-shell", "cwd": str(self.project),
+                "timestamp": "2026-11-27T12:00:00Z",
+                "message": {"role": "user", "content": "/baton-resume"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. rescue + accept=False must leave ZERO events or handoff bundles on disk
+        handoffs_dir = self.project / ".agent-baton" / "handoffs"
+        ev_path = self.project / ".agent-baton" / "events.jsonl"
+        before_events = ev_path.read_text(encoding="utf-8") if ev_path.exists() else ""
+        preview = self.store.resume(
+            self.project, tool="claude", session_id="cc-boot-shell", rescue=True, accept=False,
+        )
+        self.assertEqual(preview["status"], "rescue_preview")
+        self.assertEqual(preview["handoff"]["session_id"], "cc-live-1")
+        after_events = ev_path.read_text(encoding="utf-8") if ev_path.exists() else ""
+        self.assertEqual(before_events, after_events)
+        self.assertEqual(self.store.pickup(self.project, "codex", accept=False), [])
+        self.assertFalse(handoffs_dir.exists() and any(handoffs_dir.iterdir()))
+
+        # 2. auto_rescue=True with obsolete pending rescue handoff skips stale envelope,
+        # rescues cc-live-1, and auto-dismisses the superseded mode=="rescue" pending handoff
+        stale_rescue = self.store.handoff(
+            self.project, tool="claude", summary="old rescue",
+            to_tool="codex", session_id="cc-live-1", mode="rescue", attach_transcript=False,
+        )
+        lines = [json.loads(ln) for ln in ev_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for obj in lines:
+            if obj.get("handoff_id") == stale_rescue["handoff_id"]:
+                obj["ts"] = "2026-11-27T08:00:00Z"
+        ev_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+
+        auto_res = self.store.resume(
+            self.project, tool="codex", session_id="cx-res-1", auto_rescue=True,
+        )
+        self.assertEqual(auto_res["status"], "rescued")
+        self.assertEqual(auto_res["handoff"]["mode"], "rescue")
+        self.assertEqual(auto_res["handoff"]["session_id"], "cc-live-1")
+        self.assertEqual(self.store.pickup(self.project, "codex", accept=False), [])
+
+        # 3. dismiss_handoff(stale_rescue_only=True) clears only rescue handoffs, keeping graceful pending handoffs
+        graceful = self.store.handoff(
+            self.project, tool="claude", summary="graceful keep", to_tool="any",
+            session_id="cc-grace", attach_transcript=False,
+        )
+        rescue_pending = self.store.handoff(
+            self.project, tool="claude", summary="rescue drop", to_tool="any",
+            session_id="cc-drop", mode="rescue", attach_transcript=False,
+        )
+        dis = self.store.dismiss_handoff(self.project, stale_rescue_only=True, tool="codex", session_id="cx-res-1")
+        self.assertEqual(dis["dismissed"], [rescue_pending["handoff_id"]])
+        remaining = self.store.pickup(self.project, "codex", accept=False)
+        self.assertEqual([r["handoff_id"] for r in remaining], [graceful["handoff_id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

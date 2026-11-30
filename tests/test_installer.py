@@ -116,6 +116,44 @@ class InstallerTests(unittest.TestCase):
         data = json.loads((codex_dir / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("SessionStart", data["hooks"])
 
+    def test_install_user_with_skills_links_into_agents_and_detected_tools(self):
+        (self.home / ".claude").mkdir(parents=True, exist_ok=True)
+        (self.home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+        r = self.run_cli("install", "--user", "--skills")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for base in (
+            self.home / ".agents" / "skills",
+            self.home / ".claude" / "skills",
+            self.home / ".codex" / "skills",
+            self.home / ".gemini" / "antigravity-cli" / "skills",
+        ):
+            for skill in ("baton-handoff", "baton-resume"):
+                link = base / skill
+                self.assertTrue(link.is_symlink(), f"missing skill symlink {link}")
+                self.assertTrue((link / "SKILL.md").is_file(), f"missing SKILL.md via {link}")
+        self.assertFalse((self.home / ".gemini" / "config" / "skills").exists())
+
+        # Re-running is idempotent
+        r2 = self.run_cli("install", "--user", "--skills")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    def test_install_project_with_skills_and_overwrite_guard(self):
+        conflict = self.repo / ".agents" / "skills" / "baton-handoff"
+        conflict.mkdir(parents=True)
+        (conflict / "SKILL.md").write_text("custom\n", encoding="utf-8")
+
+        denied = self.run_cli("install", "--project", "--skills")
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("refusing to overwrite", denied.stderr)
+
+        forced = self.run_cli("install", "--project", "--skills", "--force")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        payload = json.loads(forced.stdout)
+        self.assertEqual(len(payload["skills"]), 2)
+        self.assertTrue((self.repo / ".agents" / "skills" / "baton-handoff").is_symlink())
+        self.assertTrue((self.repo / ".agents" / "skills" / "baton-resume").is_symlink())
+        self.assertTrue((self.repo / ".agents" / "skills" / "baton-handoff.bak").is_dir())
+
 
 class AgentsRouterTests(unittest.TestCase):
     def test_agents_template_is_a_compact_router(self):
@@ -131,6 +169,14 @@ class AgentsRouterTests(unittest.TestCase):
             path = ROOT / "docs" / "runbooks" / name
             self.assertTrue(path.exists(), f"missing {path}")
             self.assertTrue(len(path.read_text(encoding="utf-8")) > 100)
+
+    def test_slash_skills_exist_and_avoid_handoff_collision(self):
+        for name in ("baton-handoff", "baton-resume"):
+            skill_md = ROOT / "template" / "skills" / name / "SKILL.md"
+            self.assertTrue(skill_md.is_file(), f"missing {skill_md}")
+            text = skill_md.read_text(encoding="utf-8")
+            self.assertIn(f"name: {name}", text)
+            self.assertIn("description: Use when", text)
 
 
 if __name__ == "__main__":

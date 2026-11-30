@@ -270,7 +270,7 @@ class CliTests(unittest.TestCase):
         cwd_default_cmds = (
             "init", "unregister", "install-hooks", "status", "start", "finish",
             "heartbeat", "abort", "resolve", "sync-git", "checkpoint", "rollback",
-            "lease-break", "sessions", "handoff", "pickup", "resume", "transcript",
+            "lease-break", "sessions", "handoff", "handoff-dismiss", "pickup", "resume", "transcript",
             "checkpoints", "lease-drift", "index", "migrate",
         )
         for cmd in cwd_default_cmds:
@@ -285,6 +285,64 @@ class CliTests(unittest.TestCase):
                 r = self.run_cli(cmd, "--help")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertNotIn("default: current directory", r.stdout)
+
+    def test_cli_sessions_exclude_resume_auto_and_handoff_dismiss(self):
+        iso_env = dict(
+            self.env,
+            BATON_TEST="1",
+            CLAUDE_CONFIG_DIR=str(self.home / "iso_cc"),
+            CODEX_HOME=str(self.home / "iso_cx"),
+            ANTIGRAVITY_HOME=str(self.home / "iso_agy"),
+            OPENCODE_DATA_HOME=str(self.home / "iso_oc"),
+            ALMA_DATA_DIR=str(self.home / "iso_alma"),
+            OPENBOT_DATA_DIR=str(self.home / "iso_ob"),
+            GROK_HOME=str(self.home / "iso_grok"),
+            PI_HOME=str(self.home / "iso_pi"),
+            OMP_HOME=str(self.home / "iso_omp"),
+        )
+        cc_proj = self.home / "iso_cc" / "projects" / "-repo"
+        cc_proj.mkdir(parents=True)
+        (cc_proj / "cc-cli-1.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cc-cli-1", "cwd": str(self.repo.resolve()),
+                "timestamp": "2026-11-30T10:00:00Z",
+                "message": {"role": "user", "content": "修复 CLI 会话过滤与自动救援"},
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        subprocess.run([str(CLI), "init", str(self.repo)], env=iso_env, capture_output=True, text=True, check=True)
+        r_ex = subprocess.run(
+            [str(CLI), "sessions", str(self.repo), "--exclude-session", "cc-cli-1", "--json"],
+            env=iso_env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(r_ex.stdout), [])
+
+        r_auto = subprocess.run(
+            [str(CLI), "resume", str(self.repo), "--tool", "codex", "--session", "cx-cli-1", "--auto", "--json"],
+            env=iso_env, capture_output=True, text=True, check=True,
+        )
+        res_auto = json.loads(r_auto.stdout)
+        self.assertEqual(res_auto["status"], "rescued")
+        self.assertEqual(res_auto["handoff"]["session_id"], "cc-cli-1")
+
+        # handoff-dismiss clears pending handoff by id
+        r_ho = subprocess.run(
+            [str(CLI), "handoff", "--project", str(self.repo), "--tool", "claude", "--session", "cc-cli-2",
+             "--summary", "dismiss me", "--no-transcript", "--json"],
+            env=iso_env, capture_output=True, text=True, check=True,
+        )
+        hid = json.loads(r_ho.stdout)["handoff_id"]
+        r_dis = subprocess.run(
+            [str(CLI), "handoff-dismiss", hid, "--project", str(self.repo), "--json"],
+            env=iso_env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(r_dis.stdout)["dismissed"], [hid])
+        r_pu = subprocess.run(
+            [str(CLI), "pickup", "--project", str(self.repo), "--tool", "codex", "--json"],
+            env=iso_env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(r_pu.stdout), [])
 
 
 if __name__ == "__main__":

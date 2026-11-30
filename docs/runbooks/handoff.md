@@ -35,14 +35,31 @@ Supports lossless, zero-omission context handoff across **9 local AI tools** (`c
 
 If the previous account hit its quota limit mid-task and could not run `baton handoff`:
 
-1. Inspect local sessions discovered read-only across all 9 tools:
+1. One-shot resume/rescue in the same directory (automatically claims the newest valid pending handoff, or skips obsolete rescue relics and falls back to read-only offline rescue excluding `--session <new-sid>`):
    ```bash
-   baton sessions <root>
+   baton resume <root> --tool <new-tool> --account <new-acct> --session <new-sid> --auto
    ```
-2. Rescue and claim immediately in the new account or tool:
+2. Or inspect and target explicitly:
    ```bash
+   baton sessions <root> --exclude-session <new-sid>
    baton resume <root> --tool <new-tool> --account <new-acct> --session <new-sid> --rescue [--from <source-tool>] [--from-session <id>]
    ```
-   - Strictly read-only against local tool stores (`sqlite3` `mode=ro` with temp snapshot fallback for WAL locks).
-   - Generates a `[MODE: RESCUE]` bundle with 100% user spine, all failed/dangling tool calls, Git working-tree facts, and explicit Loss Accounting.
+   - Strictly read-only against local tool stores (`sqlite3` `mode=ro` with temp snapshot fallback for WAL locks; Antigravity reads real-time `brain/<id>/.system_generated/logs/transcript.jsonl` directly).
+   - `--no-accept` previews stay purely in memory and never pollute `pending-handoffs`; use `baton handoff-dismiss --stale-rescue` if cleaning up older pending rescues.
+   - Generates a `[MODE: RESCUE]` bundle with bounded L0 user spine & failures in `HANDOFF.md`, lossless full turns in `transcript.jsonl`, Git working-tree facts, and explicit Loss Accounting.
+
+## 4. Slash Command Skills (`/baton-handoff` & `/baton-resume`)
+
+Bundled cross-agent skill templates live under `template/skills/` (named `baton-handoff` and `baton-resume` to avoid colliding with unrelated `handoff` chat skills):
+
+- Install globally for supported local tools (`.agents/skills`, Claude Code, Codex, Antigravity):
+  ```bash
+  baton install --user --skills
+  ```
+- Or install into a single repository (`.agents/skills`):
+  ```bash
+  baton install --project --skills
+  ```
+- On hosts managed by Skills Manager, import `template/skills/baton-handoff` and `template/skills/baton-resume` via `skills-manager-cli` so deployment state stays tracked.
+- If the previous session already hit 0% quota and cannot invoke `/baton-handoff`, start a new session in the next account/tool and invoke `/baton-resume` (or run `baton resume --tool <tool> --rescue` in a terminal).
 

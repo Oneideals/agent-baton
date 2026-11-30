@@ -48,10 +48,38 @@ TOOL_ALIASES: Dict[str, str] = {
 MAX_JSONL_LINE_BYTES = 2 * 1024 * 1024  # 2 MiB per line guard against OOM
 
 BUDGET_PRESETS: Dict[str, Dict[str, int]] = {
-    "minimal": {"recent_turns": 4, "max_turn_chars": 800, "max_failure_chars": 600},
-    "standard": {"recent_turns": 12, "max_turn_chars": 2400, "max_failure_chars": 1600},
-    "verbose": {"recent_turns": 24, "max_turn_chars": 6000, "max_failure_chars": 3200},
-    "full": {"recent_turns": 200, "max_turn_chars": 200000, "max_failure_chars": 20000},
+    "minimal": {
+        "recent_turns": 4,
+        "max_turn_chars": 800,
+        "max_failure_chars": 600,
+        "max_user_spine_items": 15,
+        "max_user_turn_chars": 500,
+        "max_failure_items": 10,
+    },
+    "standard": {
+        "recent_turns": 12,
+        "max_turn_chars": 2400,
+        "max_failure_chars": 1600,
+        "max_user_spine_items": 40,
+        "max_user_turn_chars": 1200,
+        "max_failure_items": 25,
+    },
+    "verbose": {
+        "recent_turns": 24,
+        "max_turn_chars": 6000,
+        "max_failure_chars": 3200,
+        "max_user_spine_items": 80,
+        "max_user_turn_chars": 3000,
+        "max_failure_items": 60,
+    },
+    "full": {
+        "recent_turns": 200,
+        "max_turn_chars": 200000,
+        "max_failure_chars": 20000,
+        "max_user_spine_items": 5000,
+        "max_user_turn_chars": 200000,
+        "max_failure_items": 500,
+    },
 }
 
 _PEM_RE = re.compile(
@@ -492,6 +520,31 @@ def iter_jsonl_safe(
             loss.warnings.append(f"unreadable file {path}: {exc}")
 
 
+def _unwrap_json_scalar_dict(args: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in args.items():
+        if isinstance(v, dict):
+            if isinstance(v.get("stringValue"), str):
+                out[k] = v["stringValue"]
+                continue
+            if "numberValue" in v:
+                out[k] = v["numberValue"]
+                continue
+            if isinstance(v.get("boolValue"), bool):
+                out[k] = v["boolValue"]
+                continue
+        if isinstance(v, str) and len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+            try:
+                parsed = json.loads(v)
+                if isinstance(parsed, str):
+                    out[k] = parsed
+                    continue
+            except Exception:
+                pass
+        out[k] = v
+    return out
+
+
 def _extract_files_from_args(args: Any) -> List[str]:
     files: List[str] = []
     if isinstance(args, str):
@@ -504,12 +557,17 @@ def _extract_files_from_args(args: Any) -> List[str]:
         except Exception:
             return list(dict.fromkeys(files))
     if isinstance(args, dict):
-        for k in ("file_path", "path", "file", "target", "target_file", "filename"):
-            v = args.get(k)
+        args = _unwrap_json_scalar_dict(args)
+        lowered = {str(k).casefold(): v for k, v in args.items()}
+        for k in (
+            "file_path", "filepath", "path", "file", "target",
+            "target_file", "targetfile", "target_path", "targetpath", "absolutepath", "filename",
+        ):
+            v = lowered.get(k)
             if isinstance(v, str) and v.strip():
                 files.append(v.strip())
-        for k in ("files", "paths"):
-            v = args.get(k)
+        for k in ("files", "paths", "targetfiles"):
+            v = lowered.get(k)
             if isinstance(v, list):
                 for item in v:
                     if isinstance(item, str) and item.strip():
@@ -530,11 +588,14 @@ def _summarize_tool_input(args: Any) -> str:
                     return redact_unbounded(f"apply_patch files={', '.join(pfiles[:5])}")[:300]
             return redact_unbounded(args)[:300]
     if isinstance(args, dict):
-        red_args = _redact_value(args)
-        for k in ("command", "cmd", "query", "pattern", "file_path", "path", "url"):
-            v = red_args.get(k)
-            if isinstance(v, str) and v.strip():
-                return redact_unbounded(f"{k}={v.strip()}")[:300]
+        red_args = _redact_value(_unwrap_json_scalar_dict(args))
+        lowered = {str(k).casefold(): (k, v) for k, v in red_args.items()}
+        for k in ("command", "commandline", "cmd", "query", "pattern", "file_path", "path", "url"):
+            hit = lowered.get(k)
+            if hit is not None:
+                orig_k, v = hit
+                if isinstance(v, str) and v.strip():
+                    return redact_unbounded(f"{orig_k}={v.strip()}")[:300]
         return redact_unbounded(json.dumps(red_args, ensure_ascii=False))[:300]
     return redact_unbounded(str(args))[:300] if args is not None else ""
 
@@ -543,7 +604,7 @@ def _flatten_text_blocks(content: Any, loss: Optional[LossAccounting] = None) ->
     if content is None:
         return ""
     if isinstance(content, str):
-        return content
+        return content.strip()
     if isinstance(content, list):
         parts: List[str] = []
         for item in content:
@@ -664,6 +725,22 @@ def _is_claude_subagent_file(fp: pathlib.Path, projects_dir: pathlib.Path) -> bo
     return "subagents" in rel_parts
 
 
+_CLAUDE_BOILERPLATE_BLOCK_RE = re.compile(
+    r"<(pasted_content|system-reminder|local-command-caveat|command-name|command-message|command-args)(?:\s+[^>]*)?>[\s\S]*?</\1(?:\s+[^>]*)?>",
+    re.I,
+)
+
+
+def _extract_claude_title(text: str) -> str:
+    cleaned = _CLAUDE_BOILERPLATE_BLOCK_RE.sub("", text or "")
+    for candidate in (cleaned, text or ""):
+        for raw in candidate.splitlines():
+            line = raw.strip()
+            if line:
+                return line[:140]
+    return ""
+
+
 def _discover_claude(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all_projects: bool) -> List[SessionDescriptor]:
     projects_dir = _claude_root() / "projects"
     if not projects_dir.exists():
@@ -694,8 +771,9 @@ def _discover_claude(project: pathlib.Path, worktrees: Sequence[pathlib.Path], a
             elif t == "user" and not title:
                 msg = _as_dict(obj.get("message"))
                 txt = _flatten_text_blocks(msg.get("content"))
-                if txt:
-                    title = txt.splitlines()[0][:140]
+                extracted = _extract_claude_title(txt)
+                if extracted:
+                    title = extracted
             if cwd and has_custom_title:
                 break
             if cwd and title and lines_scanned >= 100:
@@ -1628,64 +1706,232 @@ def _discover_antigravity(project: pathlib.Path, worktrees: Sequence[pathlib.Pat
     return out
 
 
+_AG_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", re.I)
+_AG_TASK_DONE_RE = re.compile(r'Task id "([^"]+)" (finished|was canceled) with result:\s*([\s\S]*?)(?:\nLog:|$)')
+_AG_TASK_RUN_RE = re.compile(r"task id:\s*([^\s\n]+)")
+
+
+def _extract_ag_user_text(raw: str) -> str:
+    txt = (raw or "").strip()
+    m = _AG_USER_REQ_RE.search(txt)
+    if m:
+        return m.group(1).strip()
+    return txt
+
+
+def _parse_antigravity_brain_logs(
+    brain_dir: pathlib.Path,
+    loss: LossAccounting,
+) -> Tuple[List[CanonicalTurn], str]:
+    logs_dir = brain_dir / ".system_generated" / "logs"
+    primary = logs_dir / "transcript.jsonl"
+    log_files: List[pathlib.Path] = []
+    if primary.is_file():
+        log_files = [primary]
+    else:
+        chunks_dir = logs_dir / "chunks" / "transcript"
+        if chunks_dir.is_dir():
+            log_files = sorted(p for p in chunks_dir.glob("*.jsonl") if p.is_file())
+    if not log_files:
+        return [], ""
+
+    turns: List[CanonicalTurn] = []
+    pending_calls: List[CanonicalToolCall] = []
+    bg_tasks: Dict[str, CanonicalToolCall] = {}
+
+    for lf in log_files:
+        for obj in iter_jsonl_safe(lf, loss):
+            src = str(obj.get("source") or "").upper()
+            otype = str(obj.get("type") or "").upper()
+            status = str(obj.get("status") or "").upper()
+            ts = normalize_timestamp(obj.get("created_at"))
+            content = str(obj.get("content") or "")
+            step_idx = obj.get("step_index", "")
+
+            if src in ("USER_EXPLICIT", "USER") or otype in ("USER_INPUT", "USER_MESSAGE"):
+                utext = _extract_ag_user_text(content)
+                if utext:
+                    turns.append(CanonicalTurn(turn=0, role="user", ts=ts, tool_source="antigravity", text=utext))
+                continue
+
+            if otype == "CHECKPOINT" and src == "SYSTEM":
+                if "compaction" in content.lower():
+                    turns.append(CanonicalTurn(
+                        turn=0, role="system", ts=ts, tool_source="antigravity",
+                        text="[compaction boundary]", is_compaction=True,
+                    ))
+                continue
+
+            if otype == "PLANNER_RESPONSE":
+                if obj.get("thinking"):
+                    loss.omitted_reasoning_blocks += 1
+                tcalls: List[CanonicalToolCall] = []
+                raw_tcs = obj.get("tool_calls") or []
+                if isinstance(raw_tcs, list):
+                    for idx, tc_raw in enumerate(raw_tcs):
+                        if not isinstance(tc_raw, dict):
+                            continue
+                        tname = str(tc_raw.get("name") or "")
+                        raw_args = tc_raw.get("args")
+                        if isinstance(raw_args, dict):
+                            raw_args = _unwrap_json_scalar_dict(raw_args)
+                        tc = CanonicalToolCall(
+                            id=f"ag-{step_idx}-{idx}",
+                            name=tname,
+                            input_summary=_summarize_tool_input(raw_args),
+                            files=_extract_files_from_args(raw_args),
+                            status="dangling",
+                        )
+                        tcalls.append(tc)
+                        pending_calls.append(tc)
+                turns.append(CanonicalTurn(
+                    turn=0, role="assistant", ts=ts, tool_source="antigravity",
+                    text=content.strip(), tool_calls=tcalls,
+                ))
+                continue
+
+            if otype == "GENERIC" and pending_calls:
+                tc = pending_calls.pop(0)
+                if status == "RUNNING":
+                    m_bg = _AG_TASK_RUN_RE.search(content)
+                    if m_bg:
+                        bg_tasks[m_bg.group(1)] = tc
+                        continue
+                is_err, code = _detect_shell_error(content, tc.name)
+                if status == "ERROR":
+                    is_err = True
+                if is_err:
+                    tc.status = "error"
+                    tc.exit_code = code
+                    tc.error_excerpt = _redact_excerpt(content)
+                else:
+                    tc.status = "ok"
+                continue
+
+            if otype == "SYSTEM_MESSAGE" and bg_tasks:
+                m_done = _AG_TASK_DONE_RE.search(content)
+                if m_done and m_done.group(1) in bg_tasks:
+                    tc = bg_tasks.pop(m_done.group(1))
+                    verb = m_done.group(2)
+                    body = m_done.group(3) or content
+                    is_err, code = _detect_shell_error(body, tc.name)
+                    if verb == "was canceled" or is_err:
+                        tc.status = "error"
+                        tc.exit_code = code
+                        tc.error_excerpt = _redact_excerpt(body)
+                    else:
+                        tc.status = "ok"
+
+    return turns, str(log_files[0])
+
+
+def _collect_antigravity_brain_artifacts(brain_dir: pathlib.Path) -> Tuple[List[str], List[Dict[str, str]]]:
+    if not brain_dir.exists() or not brain_dir.is_dir():
+        return [], []
+    brain_files = sorted(str(p.relative_to(brain_dir)) for p in brain_dir.rglob("*") if p.is_file())[:50]
+    artifacts: List[Dict[str, str]] = []
+    for md_path in sorted(brain_dir.glob("*.md"))[:15]:
+        if not md_path.is_file():
+            continue
+        summary = ""
+        meta_path = md_path.with_name(md_path.name + ".metadata.json")
+        if meta_path.is_file():
+            try:
+                m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(m_obj, dict) and isinstance(m_obj.get("summary"), str):
+                    summary = m_obj["summary"].strip()
+            except Exception:
+                pass
+        if not summary:
+            try:
+                lines = [ln.strip() for ln in md_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                summary = " | ".join(lines[:3])
+            except OSError:
+                summary = ""
+        artifacts.append({
+            "file": md_path.name,
+            "summary": redact_unbounded(summary)[:300],
+        })
+    return brain_files, artifacts
+
+
 def _load_antigravity(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
     root = _antigravity_root()
     db_path = root / "conversation_summaries.db"
-    if not db_path.exists():
-        return None
+    brain_dir = root / "brain" / session_ref
     loss = LossAccounting()
     turns: List[CanonicalTurn] = []
+    fts_turns: List[CanonicalTurn] = []
     cwd = ""
     title = session_ref
     updated = ""
     recap = ""
-    try:
-        with sqlite_readonly(db_path) as con:
-            if not _table_exists(con, "conversation_summaries"):
+    found_in_db = False
+
+    if db_path.exists():
+        try:
+            with sqlite_readonly(db_path) as con:
+                if _table_exists(con, "conversation_summaries"):
+                    meta = con.execute(
+                        "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, raw_summary "
+                        "FROM conversation_summaries WHERE conversation_id = ?",
+                        (session_ref,),
+                    ).fetchone()
+                    if meta:
+                        found_in_db = True
+                        cid, title_v, preview, lmt, uris_raw, raw_summary = meta
+                        uris = _parse_ag_workspace_uris(uris_raw)
+                        cwd = normalize_path(uris[0]) or "" if uris else ""
+                        title = str(title_v or preview or cid)
+                        updated = normalize_timestamp(lmt)
+                        if isinstance(raw_summary, (bytes, bytearray, memoryview)):
+                            recap = str(preview or "")
+                        else:
+                            recap = str(raw_summary or preview or "")
+                        if _table_exists(con, "conversations_fts"):
+                            chunks = con.execute(
+                                "SELECT chunk_index, user_body, agent_body FROM conversations_fts WHERE conversation_id = ? ORDER BY CAST(chunk_index AS INTEGER) ASC",
+                                (session_ref,),
+                            ).fetchall()
+                            for _, ub, ab in chunks:
+                                if ub and str(ub).strip():
+                                    fts_turns.append(CanonicalTurn(turn=0, role="user", ts=updated, tool_source="antigravity", text=str(ub).strip()))
+                                if ab and str(ab).strip():
+                                    fts_turns.append(CanonicalTurn(turn=0, role="assistant", ts=updated, tool_source="antigravity", text=str(ab).strip()))
+        except sqlite3.Error as exc:
+            loss.warnings.append(f"antigravity db read error: {exc}")
+            if not brain_dir.is_dir():
                 return None
-            meta = con.execute(
-                "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, raw_summary "
-                "FROM conversation_summaries WHERE conversation_id = ?",
-                (session_ref,),
-            ).fetchone()
-            if not meta:
-                return None
-            cid, title_v, preview, lmt, uris_raw, raw_summary = meta
-            uris = _parse_ag_workspace_uris(uris_raw)
-            cwd = normalize_path(uris[0]) or "" if uris else ""
-            title = str(title_v or preview or cid)
-            updated = normalize_timestamp(lmt)
-            if isinstance(raw_summary, (bytes, bytearray, memoryview)):
-                recap = str(preview or "")
-            else:
-                recap = str(raw_summary or preview or "")
-            if _table_exists(con, "conversations_fts"):
-                chunks = con.execute(
-                    "SELECT chunk_index, user_body, agent_body FROM conversations_fts WHERE conversation_id = ? ORDER BY CAST(chunk_index AS INTEGER) ASC",
-                    (session_ref,),
-                ).fetchall()
-                for _, ub, ab in chunks:
-                    if ub and str(ub).strip():
-                        turns.append(CanonicalTurn(turn=0, role="user", ts=updated, tool_source="antigravity", text=str(ub).strip()))
-                    if ab and str(ab).strip():
-                        turns.append(CanonicalTurn(turn=0, role="assistant", ts=updated, tool_source="antigravity", text=str(ab).strip()))
-    except sqlite3.Error as exc:
-        loss.warnings.append(f"antigravity db read error: {exc}")
+
+    brain_turns, brain_log_path = _parse_antigravity_brain_logs(brain_dir, loss)
+    if not found_in_db and not brain_turns:
         return None
 
-    if not turns:
-        loss.warnings.append("no FTS transcript chunks available in conversation_summaries.db; recovered summary/preview and brain artifacts only")
+    if brain_turns:
+        turns = brain_turns
+        if not updated:
+            updated = brain_turns[-1].ts or _file_mtime_iso(pathlib.Path(brain_log_path))
+        if not cwd and project is not None:
+            cwd = str(pathlib.Path(project).expanduser().resolve())
+        source_path = brain_log_path
+    else:
+        turns = fts_turns
+        source_path = str(db_path)
+        if not turns:
+            loss.warnings.append("no FTS transcript chunks available in conversation_summaries.db; recovered summary/preview and brain artifacts only")
 
-    brain_dir = root / "brain" / session_ref
-    brain_files: List[str] = []
-    if brain_dir.exists() and brain_dir.is_dir():
-        brain_files = sorted(str(p.relative_to(brain_dir)) for p in brain_dir.rglob("*") if p.is_file())[:50]
+    brain_files, brain_artifacts = _collect_antigravity_brain_artifacts(brain_dir)
+    meta_out: Dict[str, Any] = {}
+    if brain_files:
+        meta_out["brain_files"] = brain_files
+    if brain_artifacts:
+        meta_out["brain_artifacts"] = brain_artifacts
 
     return CanonicalTranscript(
-        tool="antigravity", session_id=session_ref, cwd=cwd, source_path=str(db_path),
+        tool="antigravity", session_id=session_ref, cwd=cwd, source_path=source_path,
         title=title, updated_at=updated, recap=recap,
         turns=_finalize_turns(turns, loss), loss=loss,
-        metadata={"brain_files": brain_files} if brain_files else {},
+        metadata=meta_out,
     )
 
 
@@ -2266,22 +2512,61 @@ ADAPTERS: Dict[str, Tuple[Callable[..., List[SessionDescriptor]], Callable[..., 
 assert set(ADAPTERS.keys()) == set(SUPPORTED_TOOLS), "Adapter registry must cover all SUPPORTED_TOOLS"
 
 
+_BOOTSTRAP_RESUME_RE = re.compile(r"^(?:/baton-resume\b|baton\s+resume\b)", re.I)
+_WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "write", "edit", "multiedit", "apply_patch", "notebookedit"})
+
+
+def is_bootstrap_resume_session(
+    desc: SessionDescriptor,
+    project_root: Optional[pathlib.Path] = None,
+) -> bool:
+    """Return True if a local session appears to be a newly-opened /baton-resume shell without real task edits."""
+    title_s = (desc.title or "").strip()
+    title_low = title_s.casefold()
+    title_looks_bootstrap = (
+        bool(_BOOTSTRAP_RESUME_RE.match(title_s))
+        or title_low.startswith("baton resume")
+        or title_s == desc.session_id
+    )
+    if desc.turn_count is not None and desc.turn_count > 120:
+        return False
+    if not title_looks_bootstrap and (desc.turn_count is None or desc.turn_count > 20):
+        return False
+    try:
+        tr = load_transcript(desc.tool, desc.session_id, project_root)
+    except Exception:
+        return title_looks_bootstrap
+    if tr is None:
+        return title_looks_bootstrap
+    if any(tc.name.casefold() in _WRITE_TOOL_NAMES for t in tr.turns for tc in t.tool_calls):
+        return False
+    user_turns = [t.text.strip() for t in tr.turns if t.role == "user" and t.text.strip()]
+    if not user_turns:
+        return title_looks_bootstrap
+    return len(user_turns) <= 2 and all(_BOOTSTRAP_RESUME_RE.match(u) for u in user_turns)
+
+
 def discover_sessions(
     project_root: pathlib.Path,
     tools: Optional[Sequence[str]] = None,
     all_projects: bool = False,
     limit: int = 20,
+    exclude_sessions: Sequence[str] = (),
 ) -> List[SessionDescriptor]:
     project_root = pathlib.Path(project_root).expanduser().resolve()
     worktrees = [] if all_projects else git_worktree_roots(project_root)
     selected = [canonical_tool_name(t) for t in tools] if tools else list(SUPPORTED_TOOLS)
     selected = [t for t in selected if t in ADAPTERS]
+    excluded = {str(s).strip() for s in (exclude_sessions or ()) if str(s).strip()}
 
     found: List[SessionDescriptor] = []
     for tool in selected:
         discover_fn, _ = ADAPTERS[tool]
         try:
-            found.extend(discover_fn(project_root, worktrees, all_projects))
+            for item in discover_fn(project_root, worktrees, all_projects):
+                if excluded and item.session_id in excluded:
+                    continue
+                found.append(item)
         except Exception:
             continue
 
@@ -2366,10 +2651,20 @@ def distill_transcript(
 
     for t in active:
         if t.role == "user" and t.text.strip():
+            u_text = redact_unbounded(t.text)
+            u_cap = cfg["max_user_turn_chars"]
+            if budget != "full" and len(u_text) > u_cap:
+                collapsed = _CLAUDE_BOILERPLATE_BLOCK_RE.sub(
+                    "[…pasted/system block omitted in brief; use `baton transcript` for full turn]\n",
+                    u_text,
+                ).strip()
+                if len(collapsed) > u_cap:
+                    collapsed = collapsed[:u_cap] + f"\n…[truncated in brief; use `baton transcript --user-only --turn {t.turn}` for full turn]"
+                u_text = collapsed
             user_spine.append({
                 "turn": t.turn,
                 "ts": t.ts,
-                "text": redact_unbounded(t.text),
+                "text": u_text,
             })
         for tc in t.tool_calls:
             for f in tc.files:

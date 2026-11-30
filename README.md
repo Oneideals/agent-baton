@@ -32,6 +32,9 @@ Baton 用三个机制对应这三件事：
 git clone https://github.com/Oneideals/agent-baton.git ~/.agent-baton
 ln -s ~/.agent-baton/bin/baton ~/.local/bin/baton
 baton doctor
+
+# 可选：一键安装用户级 CLI 软链、Codex hooks 及斜杠命令技能 (/baton-handoff, /baton-resume)
+baton install --user --skills
 ```
 
 需要 Python 3.11+ 与 git。`doctor` 会检查存储可写、锁可用、注册表可解析。
@@ -124,6 +127,8 @@ baton transcript <handoff-id> --turn 5..15
 baton pickup --tool codex                  # 查看待接力信封
 baton pickup --tool codex --accept         # 认领接力并载入上下文
 ```
+
+> **斜杠命令集成**：`template/skills/` 内置了 `/baton-handoff` 与 `/baton-resume` 两个跨工具技能模板（避开无关的 `handoff` 技能重名），可通过 `baton install --user --skills`（或项目级 `baton install --project --skills`）链接到各 Agent 全局/项目技能目录；旧会话额度彻底归零时，请在新账号/新工具会话里使用 `/baton-resume`（走 `--rescue`）或直接在终端运行 `baton resume --tool <工具> --rescue`。
 
 ### 非项目文件
 

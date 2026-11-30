@@ -301,6 +301,141 @@ class LifecycleHookTests(unittest.TestCase):
         self.assertNotEqual(r_cm.returncode, 0)
         self.assertIn("第 3 段", r_cm.stdout)
 
+    def test_antigravity_stop_anchor_and_bootstrap_rescue_filtering(self):
+        import sqlite3
+
+        baton_bin = str(ROOT / "bin" / "baton")
+        iso = {
+            "CLAUDE_CONFIG_DIR": str(self.home / "iso2_cc"),
+            "CODEX_HOME": str(self.home / "iso2_cx"),
+            "ANTIGRAVITY_HOME": str(self.home / "iso2_agy"),
+            "OPENCODE_DATA_HOME": str(self.home / "iso2_oc"),
+            "ALMA_DATA_DIR": str(self.home / "iso2_alma"),
+            "OPENBOT_DATA_DIR": str(self.home / "iso2_ob"),
+            "GROK_HOME": str(self.home / "iso2_grok"),
+            "PI_HOME": str(self.home / "iso2_pi"),
+            "OMP_HOME": str(self.home / "iso2_omp"),
+        }
+        hook_env = dict(self.env, BATON_BIN=baton_bin, CLAUDE_PROJECT_DIR=str(self.repo), **iso)
+
+        # 1. --stop writes .agent-baton/last-anchor.json with conversationId
+        r_stop = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "antigravity-baton-hook.py"), "--stop"],
+            input=json.dumps({
+                "workspacePaths": [str(self.repo)],
+                "conversationId": "ag-stop-1",
+                "hookEventName": "Stop",
+            }),
+            env=hook_env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+        anchor = json.loads((self.repo / ".agent-baton" / "last-anchor.json").read_text(encoding="utf-8"))
+        self.assertEqual(anchor["tool"], "antigravity")
+        self.assertEqual(anchor["session_id"], "ag-stop-1")
+
+        # Non-git dir does not create .agent-baton
+        non_git = self.home / "non_git_ag"
+        non_git.mkdir()
+        r_ng = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "antigravity-baton-hook.py"), "--stop"],
+            input=json.dumps({"cwd": str(non_git), "conversationId": "ag-ng"}),
+            env=hook_env, capture_output=True, text=True, cwd=non_git,
+        )
+        self.assertEqual(r_ng.returncode, 0, r_ng.stderr)
+        self.assertFalse((non_git / ".agent-baton").exists())
+
+        # 2. Same-tool pending handoff recommends --allow-same-tool when session unknown, and --session when known
+        subprocess.run([
+            baton_bin, "handoff", "--project", str(self.repo), "--tool", "antigravity",
+            "--to", "antigravity", "--session", "ag-src-1", "--summary", "AG pending",
+            "--no-transcript", "--json",
+        ], env=hook_env, capture_output=True, text=True, check=True)
+        r_pend_anon = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({
+                "invocationNum": 1,
+                "workspacePaths": [str(self.repo)],
+            }),
+            env=hook_env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r_pend_anon.returncode, 0, r_pend_anon.stderr)
+        msg_pend_anon = json.loads(r_pend_anon.stdout)["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("--allow-same-tool", msg_pend_anon)
+
+        r_pend = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({
+                "invocationNum": 1,
+                "workspacePaths": [str(self.repo)],
+                "conversationId": "ag-new-1",
+            }),
+            env=hook_env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r_pend.returncode, 0, r_pend.stderr)
+        msg_pend = json.loads(r_pend.stdout)["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("--session ag-new-1", msg_pend)
+
+        # Claim it, dirty the repo, seed a real AG session + newer bootstrap /baton-resume session
+        subprocess.run([
+            baton_bin, "resume", str(self.repo), "--tool", "antigravity",
+            "--session", "ag-new-1", "--allow-same-tool", "--json",
+        ], env=hook_env, capture_output=True, text=True, check=True)
+        (self.repo / "dirty_ag.py").write_text("x = 2\n", encoding="utf-8")
+
+        ag_dir = pathlib.Path(iso["ANTIGRAVITY_HOME"])
+        ag_dir.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(ag_dir / "conversation_summaries.db")
+        con.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id TEXT, title TEXT, preview TEXT, step_count INT, last_modified_time TEXT, workspace_uris TEXT, raw_summary BLOB)"
+        )
+        con.execute("CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INT, user_body TEXT, agent_body TEXT)")
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("ag-real-1", "修复支付超时", "real work", 10, "2026-11-30T10:00:00Z", json.dumps([f"file://{self.repo.resolve()}"]), b""),
+        )
+        con.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("ag-boot-curr", "/baton-resume", "boot", 1, "2026-11-30T11:00:00Z", json.dumps([f"file://{self.repo.resolve()}"]), b""),
+        )
+        con.commit()
+        con.close()
+        for cid, txt in (("ag-real-1", "修复支付超时"), ("ag-boot-curr", "/baton-resume")):
+            ldir = ag_dir / "brain" / cid / ".system_generated" / "logs"
+            ldir.mkdir(parents=True, exist_ok=True)
+            (ldir / "transcript.jsonl").write_text(
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": txt}) + "\n",
+                encoding="utf-8",
+            )
+
+        # 3. PreInvocation excludes conversationId + bootstrap shells and recommends --auto
+        r_res = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({
+                "invocationNum": 1,
+                "workspacePaths": [str(self.repo)],
+                "conversationId": "ag-boot-curr",
+            }),
+            env=hook_env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        msg_res = json.loads(r_res.stdout)["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("[离线救援提示 (Offline Rescue)]", msg_res)
+        self.assertIn("--auto", msg_res)
+        self.assertIn("[antigravity] ag-real-1", msg_res)
+        self.assertNotIn("[antigravity] ag-boot-curr", msg_res)
+        self.assertIn("--session ag-boot-curr", msg_res)
+
+        # 4. session-context.sh also filters bootstrap shells and recommends --auto
+        r_sh = subprocess.run(
+            ["sh", str(ROOT / "hooks" / "session-context.sh"), "claude"],
+            env=hook_env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+        ctx_sh = json.loads(r_sh.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("--auto", ctx_sh)
+        self.assertIn("ag-real-1", ctx_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

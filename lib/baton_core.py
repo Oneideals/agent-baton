@@ -26,7 +26,7 @@ except ImportError:
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
-EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup", "lease_drift"}
+EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup", "handoff_dismiss", "lease_drift"}
 ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
@@ -786,11 +786,17 @@ class Store:
         except OSError:
             return None
 
+    @classmethod
+    def _lease_pid_alive(cls, lease: Dict[str, Any]) -> Optional[bool]:
+        if lease.get("pid_ephemeral"):
+            return None
+        return cls._pid_alive(lease.get("pid"))
+
     def active_leases(self, project: pathlib.Path) -> List[Dict[str, Any]]:
         events = self.read_jsonl(pathlib.Path(project) / ".agent-baton" / "events.jsonl")
         leases = self._active_from_events(events)
         for lease in leases:
-            lease["pid_alive"] = self._pid_alive(lease.get("pid"))
+            lease["pid_alive"] = self._lease_pid_alive(lease)
         return leases
 
     def _detect_lease_drift_unlocked(
@@ -884,6 +890,9 @@ class Store:
         files: List[str],
         session_id: Optional[str] = None,
         intent: str = "write",
+        *,
+        pid: Optional[int] = None,
+        pid_ephemeral: bool = False,
     ) -> Dict[str, Any]:
         project = self.register_project(project)
         files = self.normalize_files(project, files)
@@ -898,7 +907,20 @@ class Store:
             if any(self.paths_overlap(files, x.get("files", [])) for x in active):
                 raise ActiveLeaseError("active baton lease overlaps requested files")
             canon_tool = _canon_tool_name(tool) or tool
-            event = self._event({"kind": "start", "tool": canon_tool, "summary": summary, "files": files, "session_id": session_id, "intent": intent, "base_head": self.git_facts(project).get("head"), "project": str(project), "pid": os.getpid()})
+            ev_payload: Dict[str, Any] = {
+                "kind": "start",
+                "tool": canon_tool,
+                "summary": summary,
+                "files": files,
+                "session_id": session_id,
+                "intent": intent,
+                "base_head": self.git_facts(project).get("head"),
+                "project": str(project),
+                "pid": pid if isinstance(pid, int) and pid > 0 else os.getpid(),
+            }
+            if pid_ephemeral:
+                ev_payload["pid_ephemeral"] = True
+            event = self._event(ev_payload)
             result = self._append_unlocked(path, event)
         try:
             self.write_project_view(project)
@@ -922,7 +944,7 @@ class Store:
                 # 「异常终止的租约」= 登记进程已不存在的租约。旧实现只有全清/指定
                 # 两条路,agent 崩溃留下的死锁会一直挡着同文件的 start,
                 # 直到有人手动 force —— 现在一条命令精准清掉。
-                active = [x for x in active if self._pid_alive(x.get("pid")) is False]
+                active = [x for x in active if self._lease_pid_alive(x) is False]
                 if not active:
                     return {"project": str(project), "broken": False, "cleared_sessions": [], "stale_only": True}
             if not active:
@@ -998,8 +1020,14 @@ class Store:
                     handoffs[hid]["accepted_at"] = e.get("ts")
                     handoffs[hid]["accepted_account"] = e.get("account", "")
                     handoffs[hid]["accepted_session"] = e.get("session_id", "")
+            elif e.get("kind") == "handoff_dismiss":
+                hid = e.get("handoff_id")
+                if hid and hid in handoffs and handoffs[hid].get("status") == "pending":
+                    handoffs[hid]["status"] = "dismissed"
+                    handoffs[hid]["dismissed_by"] = e.get("tool")
+                    handoffs[hid]["dismissed_at"] = e.get("ts")
         items = list(handoffs.values())
-        items.sort(key=lambda h: h.get("ts", ""))
+        items.sort(key=lambda h: (h.get("ts", ""), int(h.get("seq", 0) or 0)))
         return items
 
     def _collect_pending_handoffs_from_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1012,6 +1040,48 @@ class Store:
         pending = [h for h in items if h.get("status") == "pending"]
         recent = [h for h in reversed(items) if h.get("status") != "pending"][: max(0, limit - len(pending))]
         return pending + recent
+
+    def dismiss_handoff(
+        self,
+        project: pathlib.Path,
+        handoff_id: Optional[str] = None,
+        *,
+        stale_rescue_only: bool = False,
+        tool: str = "agent",
+        session_id: str = "",
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        project = self.project_root(project)
+        path = project / ".agent-baton" / "events.jsonl"
+        canon_tool = _canon_tool_name(tool) or tool or "agent"
+        with locked(self._lock_for(path)):
+            pending = self._collect_pending_handoffs_from_events(self.read_jsonl(path))
+            if handoff_id:
+                targets = [h for h in pending if h.get("handoff_id") == handoff_id]
+            elif stale_rescue_only:
+                targets = [h for h in pending if h.get("mode") == "rescue"]
+            else:
+                targets = pending
+            dismissed: List[str] = []
+            for h in targets:
+                hid = str(h.get("handoff_id") or "")
+                if not hid:
+                    continue
+                self._append_unlocked(path, self._event({
+                    "kind": "handoff_dismiss",
+                    "tool": canon_tool,
+                    "session_id": session_id or "",
+                    "handoff_id": hid,
+                    "summary": reason or f"Dismissed pending handoff {hid}",
+                    "project": str(project),
+                }))
+                dismissed.append(hid)
+        if dismissed:
+            try:
+                self.write_project_view(project)
+            except Exception:
+                pass
+        return {"project": str(project), "dismissed": dismissed}
 
     def _render_handoff_markdown(
         self,
@@ -1082,6 +1152,12 @@ class Store:
                 lines.append("- **源工具待办 (`todo`)**：")
                 for td in meta_d["todos"][:20]:
                     lines.append(f"  - [{td.get('status', '')}] {self._redact_unbounded(str(td.get('content', '')))}")
+                lines.append("")
+            if meta_d.get("brain_artifacts"):
+                lines.append("- **源会话 Brain 核心文档 (`brain_artifacts`)**：")
+                for ba in meta_d["brain_artifacts"][:10]:
+                    b_sum = self._redact_unbounded(str(ba.get("summary", ""))).strip()
+                    lines.append(f"  - `{self._redact_unbounded(str(ba.get('file', '')))}`: {b_sum}" if b_sum else f"  - `{self._redact_unbounded(str(ba.get('file', '')))}`")
                 lines.append("")
             if meta_d.get("brain_files"):
                 lines.append("- **源会话 Brain 产物 (`brain_files`)**：")
@@ -1172,7 +1248,10 @@ class Store:
             lines.append("")
             lines.append("- **相关长期记忆**：")
             for mem in memories[:8]:
-                lines.append(f"  - `[{mem.get('category')}] {mem.get('memory_key')}`: {mem.get('text')}")
+                m_text = self._redact_unbounded(str(mem.get("summary") or mem.get("text") or "")).strip()
+                if len(m_text) > 360:
+                    m_text = m_text[:360] + "…"
+                lines.append(f"  - `[{mem.get('category')}] {mem.get('memory_key')}`: {m_text or '(无摘要)'}")
 
         anchor = l1.get("last_anchor")
         if isinstance(anchor, dict) and anchor:
@@ -1185,6 +1264,8 @@ class Store:
             )
 
         if distilled:
+            budget_name = str(distilled.get("budget") or "standard")
+            b_cfg = _bt.BUDGET_PRESETS.get(budget_name, {}) if _bt is not None else {}
             touched = distilled.get("touched_files") or []
             if touched:
                 lines.extend(["", f"- **源会话操作过的文件**：{', '.join(f'`{f}`' for f in touched[:30])}"])
@@ -1192,15 +1273,39 @@ class Store:
             user_spine = distilled.get("user_spine") or []
             lines.extend(["", "## 3. 全部用户指令与中途纠偏 (L0 User Spine)", ""])
             if user_spine:
-                for u in user_spine:
-                    lines.append(f"- **[Turn {u['turn']} | {u.get('ts', '')}]** {u['text']}")
+                max_u_items = int(b_cfg.get("max_user_spine_items", 40)) if budget_name != "full" else len(user_spine)
+                max_u_chars = int(b_cfg.get("max_user_turn_chars", 1200)) if budget_name != "full" else 0
+                if len(user_spine) > max_u_items and max_u_items >= 6:
+                    head_u = user_spine[:5]
+                    tail_u = user_spine[-(max_u_items - 5):]
+                    omitted_u = len(user_spine) - len(head_u) - len(tail_u)
+                    shown_u = head_u + [None] + tail_u
+                else:
+                    omitted_u = 0
+                    shown_u = list(user_spine)
+                if omitted_u > 0:
+                    lines.append(f"> ℹ️ 用户指令共 {len(user_spine)} 条，简报展示首 5 条与末 {max_u_items - 5} 条（省略中间 {omitted_u} 条；完整原文请运行 `baton transcript {handoff_id} --user-only`）。")
+                    lines.append("")
+                for u in shown_u:
+                    if u is None:
+                        lines.append(f"- … *(已省略中间 {omitted_u} 条用户指令)*")
+                        continue
+                    utext = str(u.get("text") or "")
+                    if max_u_chars and len(utext) > max_u_chars:
+                        utext = utext[:max_u_chars] + f"\n  …[truncated in brief; `baton transcript {handoff_id} --turn {u['turn']}`]"
+                    lines.append(f"- **[Turn {u['turn']} | {u.get('ts', '')}]** {utext}")
             else:
                 lines.append("_无用户指令记录。_")
 
             failures = distilled.get("failures") or []
             lines.extend(["", "## 4. 失败记录与踩坑轨迹 (L0 Failures)", ""])
             if failures:
-                for fl in failures:
+                max_f_items = int(b_cfg.get("max_failure_items", 25)) if budget_name != "full" else len(failures)
+                shown_f = failures[-max_f_items:] if len(failures) > max_f_items else failures
+                if len(failures) > len(shown_f):
+                    lines.append(f"> ℹ️ 失败记录共 {len(failures)} 条，简报展示最近 {len(shown_f)} 条（全部失败请运行 `baton transcript {handoff_id} --failures`）。")
+                    lines.append("")
+                for fl in shown_f:
                     code_s = f" (exit={fl['exit_code']})" if fl.get("exit_code") is not None else ""
                     lines.append(f"- **[Turn {fl['turn']} | {fl.get('tool')} | {fl.get('status')}{code_s}]** `{fl.get('input', '')}`")
                     if fl.get("error"):
@@ -1283,6 +1388,7 @@ class Store:
         tools: Optional[List[str]] = None,
         all_projects: bool = False,
         limit: int = 20,
+        exclude_sessions: Sequence[str] = (),
     ) -> List[Dict[str, Any]]:
         if _bt is None:
             return []
@@ -1290,9 +1396,38 @@ class Store:
             root = self.project_root(project)
         except Exception:
             root = pathlib.Path(project).expanduser().resolve()
-        return [s.to_dict() for s in _bt.discover_sessions(root, tools=tools, all_projects=all_projects, limit=limit)]
+        return [
+            s.to_dict()
+            for s in _bt.discover_sessions(
+                root,
+                tools=tools,
+                all_projects=all_projects,
+                limit=limit,
+                exclude_sessions=exclude_sessions,
+            )
+        ]
 
-    def handoff(
+    def _rescue_candidates(
+        self,
+        project: pathlib.Path,
+        *,
+        tools: Optional[List[str]] = None,
+        exclude_sessions: Sequence[str] = (),
+        limit: int = 10,
+    ) -> List[Any]:
+        if _bt is None:
+            return []
+        cands = _bt.discover_sessions(
+            project,
+            tools=tools,
+            limit=max(20, limit * 2),
+            exclude_sessions=exclude_sessions,
+        )
+        non_boot = [c for c in cands if not _bt.is_bootstrap_resume_session(c, project)]
+        ordered = non_boot if non_boot else cands
+        return ordered[: max(1, limit)]
+
+    def _prepare_handoff_bundle(
         self,
         project: pathlib.Path,
         tool: str,
@@ -1373,6 +1508,7 @@ class Store:
                     missing_slots.append(k)
 
         context_full = self._redact_unbounded(context or "")
+        redacted_summary = self._redact_unbounded(summary)
         brief_md = self._render_handoff_markdown(
             handoff_id=hid,
             mode=mode,
@@ -1381,7 +1517,7 @@ class Store:
             account=acct,
             to_tool=target_tool,
             session_id=session_id or "",
-            summary=self._redact_unbounded(summary),
+            summary=redacted_summary,
             context_full=context_full,
             files=norm_files,
             l2=l2,
@@ -1389,6 +1525,95 @@ class Store:
             distilled=distilled,
             missing_slots=missing_slots,
         )
+        return {
+            "project": project,
+            "hid": hid,
+            "ws_name": ws_name,
+            "acct": acct,
+            "canon_src_tool": canon_src_tool,
+            "target_tool": target_tool,
+            "session_id": session_id or "",
+            "redacted_summary": redacted_summary,
+            "context_full": context_full,
+            "norm_files": norm_files,
+            "transcript_obj": transcript_obj,
+            "distilled": distilled,
+            "l1": l1,
+            "l2": l2,
+            "missing_slots": missing_slots,
+            "brief_md": brief_md,
+            "mode": mode,
+        }
+
+    def handoff(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        summary: str,
+        to_tool: Optional[str] = None,
+        context: Optional[str] = None,
+        session_id: Optional[str] = None,
+        files: Optional[List[str]] = None,
+        *,
+        account: Optional[str] = None,
+        workstream: str = "default",
+        from_session: Optional[str] = None,
+        attach_transcript: bool = True,
+        budget: str = "standard",
+        since_compact: bool = False,
+        before_user: Optional[int] = None,
+        last_n: Optional[int] = None,
+        goal: Optional[str] = None,
+        completed: Optional[List[str]] = None,
+        breakpoint: Optional[str] = None,
+        decisions: Optional[List[str]] = None,
+        next_steps: Optional[List[str]] = None,
+        verification: Optional[List[str]] = None,
+        constraints: Optional[List[str]] = None,
+        rollback: Optional[str] = None,
+        mode: str = "handoff",
+    ) -> Dict[str, Any]:
+        prep = self._prepare_handoff_bundle(
+            project,
+            tool,
+            summary,
+            to_tool=to_tool,
+            context=context,
+            session_id=session_id,
+            files=files,
+            account=account,
+            workstream=workstream,
+            from_session=from_session,
+            attach_transcript=attach_transcript,
+            budget=budget,
+            since_compact=since_compact,
+            before_user=before_user,
+            last_n=last_n,
+            goal=goal,
+            completed=completed,
+            breakpoint=breakpoint,
+            decisions=decisions,
+            next_steps=next_steps,
+            verification=verification,
+            constraints=constraints,
+            rollback=rollback,
+            mode=mode,
+        )
+        project = prep["project"]
+        hid = prep["hid"]
+        ws_name = prep["ws_name"]
+        acct = prep["acct"]
+        canon_src_tool = prep["canon_src_tool"]
+        target_tool = prep["target_tool"]
+        redacted_summary = prep["redacted_summary"]
+        context_full = prep["context_full"]
+        norm_files = prep["norm_files"]
+        transcript_obj = prep["transcript_obj"]
+        distilled = prep["distilled"]
+        l1 = prep["l1"]
+        l2 = prep["l2"]
+        missing_slots = prep["missing_slots"]
+        brief_md = prep["brief_md"]
 
         # Write full unbounded bundle under .agent-baton/handoffs/<hid>/ (0700 / 0600)
         handoffs_root = project / ".agent-baton" / "handoffs"
@@ -1679,6 +1904,8 @@ class Store:
         allow_same_tool: bool = False,
         handoff_id: Optional[str] = None,
         workstream: Optional[str] = None,
+        pid: Optional[int] = None,
+        pid_ephemeral: bool = False,
     ) -> List[Dict[str, Any]]:
         project = self.project_root(project)
         path = project / ".agent-baton" / "events.jsonl"
@@ -1760,7 +1987,7 @@ class Store:
                     "summary": f"Lease transferred via handoff {hid}",
                     "project": str(project),
                 }))
-                self._append_unlocked(path, self._event({
+                start_ev: Dict[str, Any] = {
                     "kind": "start",
                     "tool": req_tool,
                     "session_id": new_sid,
@@ -1769,8 +1996,11 @@ class Store:
                     "intent": source_active.get("intent", "write"),
                     "base_head": self.git_facts(project).get("head"),
                     "project": str(project),
-                    "pid": os.getpid(),
-                }))
+                    "pid": pid if isinstance(pid, int) and pid > 0 else os.getpid(),
+                }
+                if pid_ephemeral:
+                    start_ev["pid_ephemeral"] = True
+                self._append_unlocked(path, self._event(start_ev))
                 accepted_envelope["transferred_lease"] = {
                     "from_session": source_sid,
                     "to_session": new_sid,
@@ -1819,75 +2049,19 @@ class Store:
             return brief_md.replace(marker, delta_block + "\n" + marker, 1)
         return brief_md.rstrip("\n") + "\n" + delta_block + "\n"
 
-    def resume(
+    def _select_rescue_source(
         self,
         project: pathlib.Path,
-        tool: str,
         *,
-        account: Optional[str] = None,
-        session_id: Optional[str] = None,
-        workstream: Optional[str] = None,
-        handoff_id: Optional[str] = None,
-        rescue: bool = False,
-        from_tool: Optional[str] = None,
-        from_session: Optional[str] = None,
-        budget: str = "standard",
-        since_compact: bool = False,
-        before_user: Optional[int] = None,
-        last_n: Optional[int] = None,
-        accept: bool = True,
-        allow_same_tool: bool = False,
+        from_tool: Optional[str],
+        from_session: Optional[str],
+        exclude_session: Optional[str],
     ) -> Dict[str, Any]:
-        project = self.project_root(project)
-        if not rescue:
-            picked = self.pickup(
-                project,
-                tool,
-                accept=accept,
-                session_id=session_id,
-                account=account,
-                allow_same_tool=allow_same_tool,
-                handoff_id=handoff_id,
-                workstream=None if handoff_id else (workstream if workstream else None),
-            )
-            if picked:
-                env = picked[0]
-                if env.get("bundle_path") and not self._verify_bundle_checksum(project, env):
-                    raise ValueError(f"handoff bundle integrity check failed for {env.get('handoff_id')}")
-                brief_md = ""
-                md_path = self.resolve_bundle_file(project, env.get("bundle_path"), "HANDOFF.md")
-                if md_path is not None and md_path.exists() and md_path.is_file():
-                    brief_md = md_path.read_text(encoding="utf-8")
-                    env["handoff_md_path"] = str(md_path)
-                else:
-                    env.pop("handoff_md_path", None)
-                delta = env.get("delta") or {"workstream": env.get("workstream") or workstream or "default", "since_handoff_id": None, "entries": []}
-                brief_md = self._inject_delta_into_brief(brief_md, delta)
-                return {
-                    "status": "resumed" if accept else "pending_preview",
-                    "handoff": env,
-                    "handoff_md_path": env.get("handoff_md_path", ""),
-                    "brief_markdown": brief_md,
-                    "delta": delta,
-                }
-            # No pending handoff: surface rescue candidates from local 9 tools
-            cands = self.list_local_sessions(project, tools=[from_tool] if from_tool else None, limit=5)
-            return {
-                "status": "no_pending_handoff",
-                "handoff": None,
-                "rescue_candidates": cands,
-                "hint": (
-                    f"baton resume {project} --tool {tool} --rescue --from {cands[0]['tool']} --from-session {cands[0]['session_id']}"
-                    if cands else "No recent local sessions found for this project."
-                ),
-            }
-
-        # Offline Rescue mode: synthesize a rescue bundle directly from local tool storage
-        if _bt is None:
-            raise RuntimeError("baton_transcripts module unavailable")
-        target_tool = _canon_tool_name(tool) or tool
         src_tool = _bt.canonical_tool_name(from_tool) if from_tool else ""
         src_sid = (from_session or "").strip()
+        exclude_list = [exclude_session.strip()] if exclude_session and exclude_session.strip() else []
+        exclude_set = set(exclude_list)
+
         anchor_path = project / ".agent-baton" / "last-anchor.json"
         anchor: Dict[str, Any] = {}
         if anchor_path.exists():
@@ -1915,34 +2089,274 @@ class Store:
                         src_tool = t_name
                         break
             if not src_tool:
+                cands = self._rescue_candidates(project, exclude_sessions=exclude_list, limit=5)
                 return {
-                    "status": "rescue_not_found",
-                    "handoff": None,
-                    "rescue_candidates": [s.to_dict() for s in _bt.discover_sessions(project, limit=5)],
+                    "ok": False,
+                    "rescue_candidates": [s.to_dict() for s in cands],
                     "hint": f"Requested source session {src_sid!r} was not found across the 9 supported tools.",
                 }
-        elif not src_sid:
+            return {"ok": True, "src_tool": src_tool, "src_sid": src_sid}
+
+        if not src_sid:
+            cands = self._rescue_candidates(
+                project,
+                tools=[src_tool] if src_tool else None,
+                exclude_sessions=exclude_list,
+                limit=10,
+            )
+            best_cand = cands[0] if cands else None
+
             if anchor.get("tool") and anchor.get("session_id"):
                 cand_t = _bt.canonical_tool_name(str(anchor["tool"]))
-                if cand_t in _bt.ADAPTERS and (not src_tool or cand_t == src_tool):
-                    if _bt.load_transcript(cand_t, str(anchor["session_id"]), project) is not None:
+                anchor_sid = str(anchor["session_id"]).strip()
+                if (
+                    anchor_sid
+                    and anchor_sid not in exclude_set
+                    and cand_t in _bt.ADAPTERS
+                    and (not src_tool or cand_t == src_tool)
+                    and _bt.load_transcript(cand_t, anchor_sid, project) is not None
+                ):
+                    anchor_stale = False
+                    if best_cand is not None and best_cand.session_id != anchor_sid:
+                        anchor_cand = next((c for c in cands if c.session_id == anchor_sid and c.tool == cand_t), None)
+                        anchor_dt = parse_ts(str(anchor.get("ts") or "")) or (parse_ts(anchor_cand.updated_at) if anchor_cand else None)
+                        best_dt = parse_ts(best_cand.updated_at)
+                        if anchor_dt is not None and best_dt is not None and (best_dt - anchor_dt).total_seconds() > 60:
+                            anchor_stale = True
+                    if not anchor_stale:
                         src_tool = cand_t
-                        src_sid = str(anchor["session_id"])
+                        src_sid = anchor_sid
+
             if not src_tool or not src_sid:
-                cands = _bt.discover_sessions(project, tools=[src_tool] if src_tool else None, limit=5)
-                if not cands:
+                if best_cand is None:
                     return {
-                        "status": "rescue_not_found",
-                        "handoff": None,
+                        "ok": False,
                         "rescue_candidates": [],
                         "hint": "No local sessions found across the 9 supported tools for this project.",
                     }
-                chosen = cands[0]
-                src_tool = chosen.tool
-                src_sid = chosen.session_id
+                src_tool = best_cand.tool
+                src_sid = best_cand.session_id
+
+        return {"ok": True, "src_tool": src_tool, "src_sid": src_sid}
+
+    def resume(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        *,
+        account: Optional[str] = None,
+        session_id: Optional[str] = None,
+        workstream: Optional[str] = None,
+        handoff_id: Optional[str] = None,
+        rescue: bool = False,
+        auto_rescue: bool = False,
+        from_tool: Optional[str] = None,
+        from_session: Optional[str] = None,
+        budget: str = "standard",
+        since_compact: bool = False,
+        before_user: Optional[int] = None,
+        last_n: Optional[int] = None,
+        accept: bool = True,
+        allow_same_tool: bool = False,
+        pid: Optional[int] = None,
+        pid_ephemeral: bool = False,
+    ) -> Dict[str, Any]:
+        project = self.project_root(project)
+        exclude_self = [session_id.strip()] if session_id and session_id.strip() else []
+        if not rescue:
+            filter_ws = None if handoff_id else (workstream if workstream else None)
+            should_check_auto = auto_rescue and accept and not handoff_id
+            skip_obsolete_pending = False
+            chosen_handoff_id = handoff_id
+            if should_check_auto:
+                preview_items = self.pickup(
+                    project,
+                    tool,
+                    accept=False,
+                    session_id=session_id,
+                    account=account,
+                    allow_same_tool=allow_same_tool,
+                    handoff_id=handoff_id,
+                    workstream=filter_ws,
+                )
+                req_canon = _canon_tool_name(tool) or tool
+                claimable = [
+                    p for p in preview_items
+                    if (p.get("to_tool") in ("any", None) or _canon_tool_name(str(p.get("to_tool", ""))) == req_canon)
+                    and self._can_accept_handoff(p, req_canon, session_id, account, allow_same_tool)
+                ]
+                if claimable:
+                    # Pick the newest claimable pending handoff in auto mode, unless a newer local session ran after it
+                    newest_p = claimable[-1]
+                    chosen_handoff_id = newest_p.get("handoff_id")
+                    newer_cands = self._rescue_candidates(project, exclude_sessions=exclude_self, limit=3)
+                    if newer_cands:
+                        top_dt = parse_ts(newer_cands[0].updated_at)
+                        env_dt = parse_ts(str(newest_p.get("ts") or ""))
+                        if (
+                            top_dt is not None
+                            and env_dt is not None
+                            and (top_dt - env_dt).total_seconds() > 60
+                        ):
+                            skip_obsolete_pending = True
+
+            picked = [] if skip_obsolete_pending else self.pickup(
+                project,
+                tool,
+                accept=accept,
+                session_id=session_id,
+                account=account,
+                allow_same_tool=allow_same_tool,
+                handoff_id=chosen_handoff_id,
+                workstream=filter_ws,
+                pid=pid,
+                pid_ephemeral=pid_ephemeral,
+            )
+            if picked:
+                env = picked[0]
+                if env.get("bundle_path") and not self._verify_bundle_checksum(project, env):
+                    raise ValueError(f"handoff bundle integrity check failed for {env.get('handoff_id')}")
+                brief_md = ""
+                md_path = self.resolve_bundle_file(project, env.get("bundle_path"), "HANDOFF.md")
+                if md_path is not None and md_path.exists() and md_path.is_file():
+                    brief_md = md_path.read_text(encoding="utf-8")
+                    env["handoff_md_path"] = str(md_path)
+                else:
+                    env.pop("handoff_md_path", None)
+                delta = env.get("delta") or {"workstream": env.get("workstream") or workstream or "default", "since_handoff_id": None, "entries": []}
+                brief_md = self._inject_delta_into_brief(brief_md, delta)
+                out: Dict[str, Any] = {
+                    "status": "resumed" if accept else "pending_preview",
+                    "handoff": env,
+                    "handoff_md_path": env.get("handoff_md_path", ""),
+                    "brief_markdown": brief_md,
+                    "delta": delta,
+                }
+                if _bt is not None and not handoff_id:
+                    newer_cands = self._rescue_candidates(project, exclude_sessions=exclude_self, limit=3)
+                    if newer_cands:
+                        top_c = newer_cands[0]
+                        top_dt = parse_ts(top_c.updated_at)
+                        env_dt = parse_ts(str(env.get("ts") or ""))
+                        if (
+                            top_dt is not None
+                            and env_dt is not None
+                            and (top_dt - env_dt).total_seconds() > 60
+                        ):
+                            out["newer_local_session"] = top_c.to_dict()
+                            out["stale_warning"] = (
+                                f"Pending handoff {env.get('handoff_id')} ({env.get('ts')}) is older than local session "
+                                f"[{top_c.tool}] {top_c.session_id} ({top_c.updated_at}); run with --rescue if you meant to recover the newer session."
+                            )
+                return out
+
+            cands = self._rescue_candidates(
+                project,
+                tools=[from_tool] if from_tool else None,
+                exclude_sessions=exclude_self,
+                limit=5,
+            )
+            if auto_rescue and cands:
+                return self.resume(
+                    project,
+                    tool,
+                    account=account,
+                    session_id=session_id,
+                    workstream=workstream,
+                    handoff_id=handoff_id,
+                    rescue=True,
+                    auto_rescue=False,
+                    from_tool=from_tool,
+                    from_session=from_session,
+                    budget=budget,
+                    since_compact=since_compact,
+                    before_user=before_user,
+                    last_n=last_n,
+                    accept=accept,
+                    allow_same_tool=allow_same_tool,
+                    pid=pid,
+                    pid_ephemeral=pid_ephemeral,
+                )
+            cand_dicts = [s.to_dict() for s in cands]
+            return {
+                "status": "no_pending_handoff",
+                "handoff": None,
+                "rescue_candidates": cand_dicts,
+                "hint": (
+                    f"baton resume {project} --tool {tool} --rescue --from {cand_dicts[0]['tool']} --from-session {cand_dicts[0]['session_id']}"
+                    if cand_dicts else "No recent local sessions found for this project."
+                ),
+            }
+
+        # Offline Rescue mode: synthesize a rescue bundle directly from local tool storage
+        if _bt is None:
+            raise RuntimeError("baton_transcripts module unavailable")
+        target_tool = _canon_tool_name(tool) or tool
+        sel = self._select_rescue_source(
+            project,
+            from_tool=from_tool,
+            from_session=from_session,
+            exclude_session=session_id,
+        )
+        if not sel.get("ok"):
+            return {
+                "status": "rescue_not_found",
+                "handoff": None,
+                "rescue_candidates": sel.get("rescue_candidates", []),
+                "hint": sel.get("hint", ""),
+            }
+        src_tool = sel["src_tool"]
+        src_sid = sel["src_sid"]
 
         rescue_ws = workstream or "default"
         summary = f"离线救援接续 ({src_tool} session {src_sid[:12]})"
+        if not accept:
+            prep = self._prepare_handoff_bundle(
+                project,
+                tool=src_tool,
+                summary=summary,
+                to_tool=target_tool,
+                session_id=src_sid,
+                workstream=rescue_ws,
+                from_session=src_sid,
+                attach_transcript=True,
+                budget=budget,
+                since_compact=since_compact,
+                before_user=before_user,
+                last_n=last_n,
+                mode="rescue",
+            )
+            tr_obj = prep["transcript_obj"]
+            distilled = prep["distilled"]
+            delta = self._compute_workstream_delta(project, rescue_ws, target_tool, account)
+            brief_md = self._inject_delta_into_brief(prep["brief_md"], delta)
+            env = {
+                "kind": "handoff",
+                "handoff_id": prep["hid"],
+                "tool": prep["canon_src_tool"],
+                "from_account": prep["acct"],
+                "to_tool": prep["target_tool"],
+                "workstream": rescue_ws,
+                "mode": "rescue",
+                "summary": prep["redacted_summary"],
+                "session_id": src_sid,
+                "source_transcript": tr_obj.source_path if tr_obj is not None else "",
+                "source_transcript_session": tr_obj.session_id if tr_obj is not None else "",
+                "transcript_turns": len(tr_obj.turns) if tr_obj is not None else 0,
+                "status": "preview",
+                "missing_slots": prep["missing_slots"],
+                "delta": delta,
+            }
+            if distilled is not None:
+                env["loss_accounting"] = distilled.get("loss_accounting", {})
+            return {
+                "status": "rescue_preview",
+                "handoff": env,
+                "handoff_md_path": "",
+                "brief_markdown": brief_md,
+                "delta": delta,
+            }
+
         created = self.handoff(
             project,
             tool=src_tool,
@@ -1959,25 +2373,42 @@ class Store:
             mode="rescue",
         )
         hid = created["handoff_id"]
-        if accept:
-            picked = self.pickup(
-                project,
-                target_tool,
-                accept=True,
-                session_id=session_id or f"resume-{hid}",
-                account=account,
-                allow_same_tool=True,
-                handoff_id=hid,
-            )
-            env = picked[0] if picked else created
-        else:
-            env = dict(created)
-            env["delta"] = self._compute_workstream_delta(project, rescue_ws, target_tool, account)
+        picked = self.pickup(
+            project,
+            target_tool,
+            accept=True,
+            session_id=session_id or f"resume-{hid}",
+            account=account,
+            allow_same_tool=True,
+            handoff_id=hid,
+            pid=pid,
+            pid_ephemeral=pid_ephemeral,
+        )
+        env = picked[0] if picked else created
+        # Auto-dismiss any older unclaimed rescue previews/envelopes for the same source session
+        try:
+            events_now = self.read_jsonl(project / ".agent-baton" / "events.jsonl")
+            for old_p in self._collect_pending_handoffs_from_events(events_now):
+                if (
+                    old_p.get("handoff_id") != hid
+                    and old_p.get("mode") == "rescue"
+                    and old_p.get("session_id") == src_sid
+                    and _canon_tool_name(str(old_p.get("tool", ""))) == src_tool
+                ):
+                    self.dismiss_handoff(
+                        project,
+                        handoff_id=old_p.get("handoff_id"),
+                        tool=target_tool,
+                        session_id=session_id or f"resume-{hid}",
+                        reason=f"Superseded by rescue {hid}",
+                    )
+        except Exception:
+            pass
         brief_md = pathlib.Path(created["handoff_md_path"]).read_text(encoding="utf-8")
         delta = env.get("delta") or {"workstream": rescue_ws, "since_handoff_id": None, "entries": []}
         brief_md = self._inject_delta_into_brief(brief_md, delta)
         return {
-            "status": "rescued" if accept else "rescue_preview",
+            "status": "rescued",
             "handoff": env,
             "handoff_md_path": created["handoff_md_path"],
             "brief_markdown": brief_md,
@@ -2999,11 +3430,36 @@ class Store:
             if not force:
                 raise ValueError(f"refusing to overwrite {target}; use --force")
             backup = target.with_name(target.name + ".bak")
-            if backup.exists():
+            if backup.exists() or backup.is_symlink():
                 backup = target.with_name(target.name + ".bak." + now_utc().replace(":", ""))
             target.rename(backup)
         target.symlink_to(source)
         return "linked"
+
+    @staticmethod
+    def _skill_sources(source_root: pathlib.Path) -> List[pathlib.Path]:
+        sdir = source_root / "template" / "skills"
+        if not sdir.is_dir():
+            return []
+        return sorted(p for p in sdir.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
+
+    def _install_skills_to_dirs(
+        self,
+        source_root: pathlib.Path,
+        target_dirs: Iterable[pathlib.Path],
+        *,
+        force: bool = False,
+    ) -> List[Dict[str, str]]:
+        """Symlink bundled template skills into each target skills directory."""
+        changes: List[Dict[str, str]] = []
+        for skill_dir in self._skill_sources(source_root):
+            for base_dir in target_dirs:
+                dst = base_dir / skill_dir.name
+                changes.append({
+                    "path": str(dst),
+                    "action": self._install_link(skill_dir, dst, force),
+                })
+        return changes
 
     def _install_file(self, source: pathlib.Path, target: pathlib.Path, force: bool) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -3098,7 +3554,13 @@ class Store:
             return []
         return sorted(p for p in cdir.iterdir() if p.is_file() and p.suffix in (".sh", ".py"))
 
-    def install_user(self, source_root: pathlib.Path, force: bool = False) -> Dict[str, Any]:
+    def install_user(
+        self,
+        source_root: pathlib.Path,
+        force: bool = False,
+        *,
+        include_skills: bool = False,
+    ) -> Dict[str, Any]:
         home = pathlib.Path.home()
         changes = []
         link_target = home / ".local" / "bin" / "baton"
@@ -3122,6 +3584,17 @@ class Store:
         codex_hooks_json = home / ".codex" / "hooks.json"
         ch_action = self._install_codex_hooks_json(codex_hooks_json, hooks_dir, session_ctx_dst, force=force)
         changes.append({"path": str(codex_hooks_json), "action": ch_action})
+        if include_skills:
+            skill_dirs = [home / ".agents" / "skills"]
+            for agent_root, rel in (
+                (home / ".claude", "skills"),
+                (home / ".codex", "skills"),
+                (home / ".gemini" / "config", "skills"),
+                (home / ".gemini" / "antigravity-cli", "skills"),
+            ):
+                if agent_root.is_dir():
+                    skill_dirs.append(agent_root / rel)
+            changes.extend(self._install_skills_to_dirs(source_root, skill_dirs, force=force))
         return {"scope": "user", "force": force, "changes": changes}
 
     def _sync_project_hooks_and_gitignore(
@@ -3208,10 +3681,17 @@ class Store:
             "fixed": fixed,
         }
 
-    def install_project(self, project: pathlib.Path, source_root: pathlib.Path, force: bool = False) -> Dict[str, Any]:
+    def install_project(
+        self,
+        project: pathlib.Path,
+        source_root: pathlib.Path,
+        force: bool = False,
+        *,
+        include_skills: bool = False,
+    ) -> Dict[str, Any]:
         root = self.project_root(project)
         res = self._sync_project_hooks_and_gitignore(root, source_root, force_hooks=force, check_diff=False)
-        return {
+        out: Dict[str, Any] = {
             "scope": "project",
             "project": str(root),
             "hooks_path": str(res["hooks_dir"]),
@@ -3219,6 +3699,12 @@ class Store:
             "codex_hooks_config": str(res["codex_hooks_json"]),
             "gitignore_added": res["gitignore_added"],
         }
+        if include_skills:
+            skill_dirs = [root / ".agents" / "skills"]
+            if (root / ".claude").is_dir():
+                skill_dirs.append(root / ".claude" / "skills")
+            out["skills"] = self._install_skills_to_dirs(source_root, skill_dirs, force=force)
+        return out
 
     def _timeline_fingerprint(self, project: Optional[pathlib.Path]) -> str:
         paths: List[pathlib.Path] = []
