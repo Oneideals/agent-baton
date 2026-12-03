@@ -1,0 +1,35 @@
+#!/bin/sh
+# Pre-commit: secret scan (gitleaks) with optional lefthook fallback.
+# Never touches core.hooksPath — the global hooks directory stays authoritative.
+set -u
+
+if command -v gitleaks >/dev/null 2>&1; then
+    # Modern gitleaks scans staged content with: gitleaks protect --staged.
+    # Capture output so a clean run stays quiet and a blocked run shows the finding.
+    gl_output=$(gitleaks protect --staged --redact --no-banner -v 2>&1)
+    if [ $? -eq 0 ]; then
+        exit 0
+    fi
+
+    # Older releases reject `protect` (CLI usage error, exit 1). Probe the
+    # alternate subcommand before deciding the commit must be blocked.
+    gl_alt=$(gitleaks git --staged --redact --no-banner 2>&1)
+    if [ $? -eq 0 ]; then
+        exit 0
+    fi
+
+    printf '%s\n' "$gl_output"
+    cat >&2 <<'EOF'
+
+❌ [COMMIT REJECTED] gitleaks 检测到暂存区存在疑似敏感信息，或扫描命令执行失败。
+   请检查上方 gitleaks 输出，移除泄露内容（或按团队流程处理误报）后重新提交。
+EOF
+    exit 1
+fi
+
+if command -v lefthook >/dev/null 2>&1 && [ -f ./lefthook.yml ]; then
+    exec lefthook run pre-commit
+fi
+
+# Fast path: neither tool applies.
+exit 0

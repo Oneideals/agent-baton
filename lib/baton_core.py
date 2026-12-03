@@ -2608,6 +2608,170 @@ class Store:
                     capture_output=True, env=git_env, timeout=timeout,
                 )
 
+    CHECKPOINT_MODES = ("commit", "ref")
+    CHECKPOINT_REF_PREFIX = "refs/baton/checkpoints"
+
+    def checkpoint_mode(self, override: Optional[str] = None) -> str:
+        """Resolve checkpoint mode: CLI override > env > config file > commit.
+
+        ``commit`` remains the default so every existing caller gets the exact
+        same behaviour it had before ref mode existed.
+        """
+        mode = override
+        if mode is None:
+            mode = os.environ.get("BATON_CHECKPOINT_MODE")
+        if mode is None:
+            config_path = pathlib.Path.home() / ".config" / "baton" / "config.json"
+            try:
+                cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict) and cfg.get("checkpoint_mode") is not None:
+                    mode = str(cfg["checkpoint_mode"])
+            except (OSError, ValueError, TypeError):
+                pass
+        mode = (mode or "commit").strip().lower()
+        if mode not in self.CHECKPOINT_MODES:
+            raise ValueError(f"invalid checkpoint mode {mode!r}; expected one of {', '.join(self.CHECKPOINT_MODES)}")
+        return mode
+
+    def _checkpoint_ref(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        summary: str,
+        session_id: Optional[str],
+        files: Optional[List[str]],
+        git_env: Dict[str, str],
+        timeout: int,
+    ) -> Dict[str, Any]:
+        """Snapshot the worktree into a git ref without touching HEAD or the index."""
+        clean_summary = summary.strip()
+
+        head_res = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        has_head = head_res.returncode == 0
+        head_sha = head_res.stdout.strip() if has_head else None
+        # A ref-mode snapshot has no commit to parent onto in an empty repo.
+        # Git can create parentless commit objects, but a checkpoint that cannot
+        # be rolled back into a worktree is worse than a clear refusal.
+        if not has_head:
+            raise ValueError("ref-mode checkpoint requires at least one commit in the repository (HEAD is unborn); use --mode commit or make an initial commit first")
+
+        branch_res = subprocess.run(
+            ["git", "-C", str(project), "branch", "--show-current"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        branch = branch_res.stdout.strip() or "main"
+
+        # Build the snapshot tree in a throwaway index.  This is the core
+        # guarantee of ref mode: GIT_INDEX_FILE isolates every git write from
+        # the user's real index -- never run a bare `git add -A` here.
+        with tempfile.NamedTemporaryFile(prefix="baton-checkpoint-index-", delete=False) as fh:
+            tmp_index = pathlib.Path(fh.name)
+        try:
+            tmp_index.unlink(missing_ok=True)  # git creates the index file itself
+            ref_env = dict(git_env, GIT_INDEX_FILE=str(tmp_index))
+            read_res = subprocess.run(
+                ["git", "-C", str(project), "read-tree", "HEAD"],
+                capture_output=True, text=True, env=ref_env, timeout=timeout,
+            )
+            if read_res.returncode != 0:
+                raise ValueError(f"ref checkpoint failed to read HEAD tree: {read_res.stderr.strip()}")
+
+            if files:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A", "--", *files],
+                    capture_output=True, text=True, env=ref_env, timeout=timeout,
+                )
+            else:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A", "--", "."],
+                    capture_output=True, text=True, env=ref_env, timeout=timeout,
+                )
+            if add_res.returncode != 0:
+                raise ValueError(f"ref checkpoint failed to stage files: {add_res.stderr.strip()}")
+
+            # Keep parity with commit mode: drop baton's own projections and
+            # sensitive files from the snapshot, and refuse to record secrets.
+            self.filter_staged_sensitive_files(project, ref_env, timeout=timeout)
+            self._unstage_baton_meta(project, ref_env, timeout=timeout)
+            secret_violation = self.scan_staged_diff_for_secrets(project, ref_env, timeout=timeout)
+            if secret_violation:
+                rule_name, redacted, filepath = secret_violation
+                raise ValueError(
+                    f"SECURITY ALERT: Ref checkpoint aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. "
+                    "HEAD and your index were never touched."
+                )
+
+            tree_res = subprocess.run(
+                ["git", "-C", str(project), "write-tree"],
+                capture_output=True, text=True, env=ref_env, timeout=timeout,
+            )
+            if tree_res.returncode != 0:
+                raise ValueError(f"ref checkpoint failed to write tree: {tree_res.stderr.strip()}")
+            tree = tree_res.stdout.strip()
+
+            head_tree_res = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "HEAD^{tree}"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            unchanged = (head_tree_res.returncode == 0 and head_tree_res.stdout.strip() == tree)
+            if unchanged:
+                # Mirror commit mode: nothing to snapshot, so create no commit
+                # object and no ref (an orphan ref would be listed forever).
+                return {
+                    "project": str(project),
+                    "committed": False,
+                    "commit": None,
+                    "ref": None,
+                    "mode": "ref",
+                    "summary": clean_summary,
+                    "message": "no changes to checkpoint",
+                }
+            message = f"baton checkpoint: {clean_summary}"
+            commit_cmd = ["git", "-C", str(project), "commit-tree", tree, "-p", head_sha, "-m", message]
+            commit_res = subprocess.run(
+                commit_cmd, capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            if commit_res.returncode != 0:
+                raise ValueError(f"ref checkpoint failed to create commit object: {commit_res.stderr.strip()}")
+            commit_sha = commit_res.stdout.strip()
+
+            ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            ref_name = f"{self.CHECKPOINT_REF_PREFIX}/{ts}-{commit_sha[:7]}"
+            update_res = subprocess.run(
+                ["git", "-C", str(project), "update-ref", ref_name, commit_sha],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            if update_res.returncode != 0:
+                raise ValueError(f"ref checkpoint failed to update {ref_name}: {update_res.stderr.strip()}")
+            latest_ref = f"{self.CHECKPOINT_REF_PREFIX}/{branch}/latest"
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", latest_ref, commit_sha],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+        finally:
+            try:
+                tmp_index.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        event = self.append_project_event(project, {
+            "kind": "checkpoint",
+            "tool": tool,
+            "session_id": session_id,
+            "summary": clean_summary,
+            "commit": commit_sha,
+            "ref": ref_name,
+            "mode": "ref",
+        })
+        event["committed"] = True
+        event["mode"] = "ref"
+        event["ref"] = ref_name
+        event["commit"] = commit_sha
+        return event
+
     def checkpoint(
         self,
         project: pathlib.Path,
@@ -2616,8 +2780,17 @@ class Store:
         session_id: Optional[str] = None,
         files: Optional[List[str]] = None,
         timeout: int = 15,
+        mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
+        resolved_mode = self.checkpoint_mode(mode)
+        if resolved_mode == "ref":
+            git_env = dict(
+                os.environ,
+                GIT_TERMINAL_PROMPT="0",
+                GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
+            )
+            return self._checkpoint_ref(project, tool, summary, session_id, files, git_env, timeout)
         git_env = dict(
             os.environ,
             GIT_TERMINAL_PROMPT="0",
@@ -2704,6 +2877,107 @@ class Store:
             event["unstaged_sensitive"] = unstaged
         return event
 
+    def _rollback_ref_checkpoint(
+        self,
+        project: pathlib.Path,
+        checkpoint: str,
+        tool: str,
+        session_id: Optional[str],
+        timeout: int,
+        force: bool,
+        files: Optional[List[str]],
+    ) -> Dict[str, Any]:
+        """Restore a ref-mode snapshot into the worktree without moving HEAD."""
+        ref = checkpoint.strip()
+        if not ref:
+            raise ValueError("--checkpoint requires a ref name or short name")
+
+        git_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        candidates: List[str] = []
+        if ref.startswith("refs/"):
+            candidates.append(ref)
+        else:
+            candidates.append(f"{self.CHECKPOINT_REF_PREFIX}/{ref}")
+            candidates.append(f"{self.CHECKPOINT_REF_PREFIX}/{ref}/latest")
+        target = None
+        target_sha = None
+        for candidate in candidates:
+            res = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "--verify", candidate],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            if res.returncode == 0:
+                target = candidate
+                target_sha = res.stdout.strip()[:7]
+                break
+        if target is None:
+            # Look up by short ref suffix (timestamp-sha7 or branch name).
+            listing = subprocess.run(
+                ["git", "-C", str(project), "for-each-ref",
+                 "--format=%(refname)", self.CHECKPOINT_REF_PREFIX],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            if listing.returncode == 0:
+                matches = [line.strip() for line in listing.stdout.splitlines()
+                           if line.strip().endswith("/" + ref)]
+                if len(matches) == 1:
+                    target = matches[0]
+                    target_sha = subprocess.run(
+                        ["git", "-C", str(project), "rev-parse", "--short", target],
+                        capture_output=True, text=True, env=git_env, timeout=timeout,
+                    ).stdout.strip()
+        if target is None:
+            raise ValueError(f"cannot rollback: unknown checkpoint ref {checkpoint!r}")
+
+        # A ref checkpoint is a worktree snapshot; HEAD stays where it is.
+        # `git read-tree -um` moves tracked files AND removes files that the
+        # worktree gained since the snapshot (unlike `git checkout <ref> -- .`).
+        if not force:
+            facts = self.git_facts(project)
+            non_meta = [c.split(" ", 1)[1] if " " in c else c for c in facts.get("changes", [])]
+            if non_meta:
+                raise ValueError(
+                    f"cannot rollback: working tree has uncommitted changes in {non_meta}. "
+                    "Stash or checkpoint them first, or pass force=True."
+                )
+
+        # `--reset -u` makes the index match the snapshot tree and overwrites
+        # tracked worktree files, without moving HEAD.  It leaves untracked
+        # extras behind, so `git clean -fd` removes files added after the
+        # snapshot (guarded by the same force/dirty rule as commit rollback).
+        res = subprocess.run(
+            ["git", "-C", str(project), "read-tree", "--reset", "-u", target],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if res.returncode != 0:
+            raise ValueError(f"ref checkpoint rollback failed: {res.stderr.strip()}")
+        # Remove only untracked files added after the snapshot -- not baton's
+        # own ignored state (`.agent-baton/` holds the very event we are about
+        # to append, and `git clean -fdx` would delete the audit trail).
+        clean_res = subprocess.run(
+            ["git", "-C", str(project), "clean", "-fdq", "--", ".", ":(exclude).agent-baton",
+             ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if clean_res.returncode != 0:
+            raise ValueError(f"ref checkpoint rollback failed to remove post-snapshot files: {clean_res.stderr.strip()}")
+
+        event = self.append_project_event(project, {
+            "kind": "rollback",
+            "tool": tool,
+            "session_id": session_id,
+            "summary": f"Rolled back worktree to ref checkpoint {target} ({target_sha})",
+            "target": target,
+            "target_sha": target_sha,
+            "checkpoint": checkpoint,
+            "mode": "ref",
+        })
+        event["rolled_back"] = True
+        event["mode"] = "ref"
+        event["target"] = target
+        event["target_sha"] = target_sha
+        return event
+
     def rollback(
         self,
         project: pathlib.Path,
@@ -2714,8 +2988,16 @@ class Store:
         timeout: int = 15,
         force: bool = False,
         files: Optional[List[str]] = None,
+        checkpoint: Optional[str] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
+
+        if checkpoint:
+            return self._rollback_ref_checkpoint(
+                project, checkpoint, tool=tool, session_id=session_id,
+                timeout=timeout, force=force, files=files,
+            )
+
         # steps=0 → "HEAD~0" 是合法的 git 目标,会把「回退」执行成 reset 到
         # HEAD —— 白白丢弃全部未提交改动。负数同理无意义。提前拦住。
         if not sha:
@@ -2789,17 +3071,13 @@ class Store:
             ["git", "-C", str(project), "log", f"{upstream_ref}..HEAD", "--pretty=format:%h%x09%an%x09%cr%x09%s"],
             capture_output=True, text=True, env=git_env, timeout=timeout
         )
+        no_upstream_note = None
         if log_res.returncode != 0 and not has_upstream:
             # 连 origin/<branch> 都没有:无法判定「未推送」范围。旧实现退回列
             # 最近 10 条提交,把整个历史都叫「待发版快照」,语义是错的。
-            return {
-                "project": str(project),
-                "branch": branch,
-                "upstream": "none",
-                "count": 0,
-                "checkpoints": [],
-                "note": "no upstream configured; run git push -u once (or create origin/<branch>) to enable checkpoint listing",
-            }
+            # Ref 快照不依赖 upstream,仍要展示。
+            no_upstream_note = "no upstream configured; run git push -u once (or create origin/<branch>) to enable unpushed-commit listing"
+            log_res = subprocess.CompletedProcess(log_res.args, 0, "", "")
 
         checkpoints = []
         if log_res.returncode == 0 and log_res.stdout.strip():
@@ -2817,13 +3095,39 @@ class Store:
                         "is_head": (idx == 1),
                     })
 
-        return {
+        # Ref-mode snapshots live outside the commit graph and must be listed
+        # alongside the unpushed commits, marked distinctly.
+        ref_checkpoints: List[Dict[str, Any]] = []
+        ref_res = subprocess.run(
+            ["git", "-C", str(project), "for-each-ref",
+             "--format=%(refname)%09%(objectname:short)%09%(creatordate:relative)%09%(subject)",
+             self.CHECKPOINT_REF_PREFIX],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if ref_res.returncode == 0:
+            for line in ref_res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 4 and not parts[0].endswith("/latest"):
+                    ref_checkpoints.append({
+                        "ref": parts[0],
+                        "sha": parts[1],
+                        "time": parts[2],
+                        "summary": parts[3],
+                        "mode": "ref",
+                    })
+
+        result = {
             "project": str(project),
             "branch": branch,
             "upstream": upstream_ref if has_upstream else "none",
-            "count": len(checkpoints),
-            "checkpoints": checkpoints,
+            "count": len(checkpoints) + len(ref_checkpoints),
+            "checkpoints": checkpoints + ref_checkpoints,
+            "ref_checkpoints": ref_checkpoints,
+            "commit_checkpoints": checkpoints,
         }
+        if no_upstream_note:
+            result["note"] = no_upstream_note
+        return result
 
     def remember(
         self,
@@ -4010,6 +4314,138 @@ class Store:
         res = self._sync_project_hooks_and_gitignore(root, src_root, force_hooks=True, check_diff=True)
         fixed.extend(res["fixed"])
         return fixed
+
+    def hooks_drift(self, timeout: int = 15) -> Dict[str, Any]:
+        """Read-only push-gate drift report for every registered project.
+
+        Git reads hooks from ``core.hooksPath`` when set (including the global
+        config), otherwise from ``$(git rev-parse --git-path hooks)`` inside the
+        common git dir.  A stale ``.git/hooks/pre-push`` shadowed by hooksPath is
+        reported separately so it cannot be mistaken for the effective gate.
+        """
+        source_root = pathlib.Path(__file__).resolve().parents[1]
+        canonical_dir = source_root / "hooks"
+        hook_names = ("pre-push", "commit-msg", "pre-commit")
+        canonical: Dict[str, Optional[str]] = {}
+        for name in hook_names:
+            path = canonical_dir / name
+            canonical[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+        rows: List[Dict[str, Any]] = []
+        drift = False
+        warn = False
+
+        def _file_state(target: pathlib.Path, name: str) -> str:
+            want = canonical.get(name)
+            if want is None:
+                # No canonical file shipped for this hook: only report presence.
+                return "ok" if target.exists() else "missing"
+            if not target.exists():
+                return "missing"
+            try:
+                got = hashlib.sha256(target.read_bytes()).hexdigest()
+            except OSError:
+                return "missing"
+            return "ok" if got == want else "drift"
+
+        def _run_git(project: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["git", "-C", str(project), *args],
+                capture_output=True, text=True, timeout=timeout,
+            )
+
+        for project in self.registered_projects():
+            row: Dict[str, Any] = {
+                "project": str(project),
+                "hooks_dir": "",
+                "hooks_source": "",
+                "files": {},
+                "shadowed": [],
+                "stale_git_dir": False,
+                "state": "ok",
+            }
+            origin = _run_git(project, "config", "--show-origin", "--get", "core.hooksPath")
+            hooks_path = origin.stdout.strip()
+            common = _run_git(project, "rev-parse", "--git-common-dir")
+            if common.returncode != 0:
+                row["state"] = "stale-git-dir"
+                row["reason"] = (common.stderr or "cannot resolve git common dir").strip()
+                row["files"] = {name: "stale-git-dir" for name in hook_names if canonical.get(name) is not None}
+                drift = True
+                rows.append(row)
+                continue
+
+            git_common_dir = pathlib.Path(common.stdout.strip())
+            if not git_common_dir.is_absolute():
+                git_common_dir = (project / git_common_dir).resolve()
+            else:
+                git_common_dir = git_common_dir.resolve()
+
+            if origin.returncode == 0 and hooks_path:
+                # show-origin prints "file:/path/to/config\t<value>".  The value
+                # may itself be absolute; relative values resolve from the repo
+                # root (where git runs hooks).
+                if "\t" in hooks_path:
+                    _, hook_value = hooks_path.split("\t", 1)
+                else:
+                    hook_value = hooks_path
+                hook_value = hook_value.strip()
+                row["hooks_source"] = hooks_path.split("\t", 1)[0]
+                effective = pathlib.Path(hook_value).expanduser()
+                if not effective.is_absolute():
+                    effective = project / effective
+                effective = effective.resolve()
+            else:
+                row["hooks_source"] = "default"
+                effective = (git_common_dir / "hooks").resolve()
+            row["hooks_dir"] = str(effective)
+
+            for name in hook_names:
+                if canonical.get(name) is None:
+                    continue
+                state = _file_state(effective / name, name)
+                row["files"][name] = state
+                if state != "ok":
+                    drift = True
+                    row["state"] = "drift"
+
+            # A hooks dir left behind in .git/hooks while core.hooksPath points
+            # elsewhere is dead weight -- surface it as shadowed(stale).
+            # 它是「潜在风险」而不是「当前失效」：git 现在根本不读它。若把它算成
+            # drift，全机 30 多个仓库会永远变红，这条检查就进不了 cron。
+            # 真正该红的是：生效目录里的钩子与 canonical 不一致或缺失。
+            legacy_dir = git_common_dir / "hooks"
+            if effective != legacy_dir.resolve():
+                for name in hook_names:
+                    stale = legacy_dir / name
+                    if stale.exists():
+                        row["shadowed"].append(f"{name}:shadowed(stale)")
+                        row["stale_git_dir"] = True
+                        warn = True
+                        if row["state"] == "ok":
+                            row["state"] = "warn"
+                        row["files"][name] = "shadowed(stale)"
+
+            rows.append(row)
+
+        states = {r["state"] for r in rows}
+        if not rows:
+            overall = "ok"
+        elif "stale-git-dir" in states:
+            overall = "stale-git-dir"
+        elif drift:
+            overall = "drift"
+        else:
+            overall = "ok"
+
+        return {
+            "overall": overall,
+            "drift": drift,
+            "has_warnings": warn,
+            "shadowed_projects": sum(1 for r in rows if r["shadowed"]),
+            "projects": rows,
+            "canonical_dir": str(canonical_dir),
+        }
 
     def doctor(self) -> List[str]:
         problems = self._doctor_path(self.workbench_path)

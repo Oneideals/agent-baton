@@ -336,12 +336,14 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--session")
     x.add_argument("--file", action="append", default=[])
+    x.add_argument("--mode", choices=["commit", "ref"], help="snapshot mode: commit (default) creates a WIP commit; ref writes to refs/baton/checkpoints without touching HEAD")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("rollback", help="safely roll back local unpushed WIP checkpoint(s)")
     x.add_argument("steps", nargs="?", type=int, default=1, help="number of checkpoint steps to roll back (default 1)")
     add_project_arg(x)
     x.add_argument("--commit", dest="sha", help="specific commit SHA to roll back to")
+    x.add_argument("--checkpoint", help="restore a ref-mode checkpoint (full ref, short name, or timestamp-sha7)")
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
     x.add_argument("--file", action="append", default=[], help="selectively roll back specific file(s) only")
@@ -522,6 +524,7 @@ def main(argv: List[str] = None) -> int:
     x = sub.add_parser("doctor")
     x.add_argument("--fix", action="store_true", help="repair missing installation state")
     x.add_argument("--security", action="store_true", help="report permissions and symlink risks")
+    x.add_argument("--hooks", action="store_true", help="report effective git hook drift against the canonical repo hooks")
     x.add_argument("--json", action="store_true")
     x = sub.add_parser("archive")
     x.add_argument("--retain", type=int, default=500)
@@ -741,19 +744,25 @@ def main(argv: List[str] = None) -> int:
                     if res.get("push_error"):
                         return 3
         elif args.command == "checkpoint":
-            res = st.checkpoint(pathlib.Path(args.project), args.tool, args.summary, session_id=args.session, files=args.file)
+            res = st.checkpoint(pathlib.Path(args.project), args.tool, args.summary, session_id=args.session, files=args.file, mode=args.mode)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 if res.get("committed"):
                     sha = res.get("commit")
                     summary = res.get("summary")
-                    print(f"📌 [CHECKPOINT] {sha} — {summary}")
-                    print(f"   ↩️  Rollback: `baton rollback` or `baton rollback --commit {sha}`")
+                    print(f"📌 [CHECKPOINT:{res.get('mode', 'commit')}] {sha} — {summary}")
+                    if res.get("ref"):
+                        print(f"   ref: {res['ref']}")
+                        print(f"   ↩️  Rollback: `baton rollback --checkpoint {res['ref']} --force`")
+                    else:
+                        print(f"   ↩️  Rollback: `baton rollback` or `baton rollback --commit {sha}`")
                 else:
                     print(f"checkpoint: {res.get('message', 'clean')}")
         elif args.command == "rollback":
-            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session, force=args.force, files=args.file)
+            if args.checkpoint and args.sha:
+                raise ValueError("--checkpoint and --commit are mutually exclusive")
+            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session, force=args.force, files=args.file, checkpoint=args.checkpoint)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
@@ -951,25 +960,33 @@ def main(argv: List[str] = None) -> int:
                 branch = res.get("branch", "main")
                 upstream = res.get("upstream", "origin/main")
                 note = res.get("note")
+                ref_cps = res.get("ref_checkpoints") or []
                 if note:
                     print(f"ℹ️ {note}")
-                elif count == 0:
+                if ref_cps:
+                    print(f"📌 Ref 快照 (refs/baton/checkpoints): 共 {len(ref_cps)} 个\n")
+                    for cp in ref_cps:
+                        print(f"  [ref] {cp['sha']} {cp['time']:<10} {cp['summary']}")
+                        print(f"       {cp['ref']}")
+                commit_cps = [cp for cp in res["checkpoints"] if cp.get("mode") != "ref"]
+                if not note and not commit_cps:
                     print(f"✨ 当前没有待发版的未推送快照 (Local branch `{branch}` is clean and up to date with `{upstream}`).")
-                else:
-                    print(f"📌 当前待发版的本地快照 (Ahead of {upstream}): 共 {count} 个\n")
-                    for cp in res["checkpoints"]:
+                    return 0
+                if not note:
+                    print(f"📌 当前待发版的本地快照 (Ahead of {upstream}): 共 {len(commit_cps)} 个\n")
+                    for cp in commit_cps:
                         head_tag = " (HEAD)" if cp["is_head"] else "       "
                         print(f"  [{cp['index']}] {cp['sha']}{head_tag} {cp['time']:<10} {cp['summary']}")
                     print("\n" + "-" * 68)
                     print("💡 快捷回退指令：")
                     print("   - 撤销最新一轮快照: `baton rollback` 或 `git reset --hard HEAD~1`")
-                    if count >= 2:
-                        second_sha = res["checkpoints"][1]["sha"]
+                    if len(commit_cps) >= 2:
+                        second_sha = commit_cps[1]["sha"]
                         print(f"   - 回退到指定快照: `baton rollback --commit <sha>` (例如: `baton rollback --commit {second_sha}`)")
                         print("   - 撤销最近 N 轮: `baton rollback <N>` (例如: `baton rollback 2`)")
                     print("🚀 正式发版推送指令：")
                     # 发版用 sync-git:checkpoint 阶段租约通常已释放,再跑 finish 必报 no active lease。
-                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git --summary '<type>(<scope>): <总结> [DONE]'` (默认当前目录并保留提交历史；如需压缩合并上述 {count} 个快照请追加 --squash)")
+                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git --summary '<type>(<scope>): <总结> [DONE]'` (默认当前目录并保留提交历史；如需压缩合并上述 {len(commit_cps)} 个快照请追加 --squash)")
         elif args.command == "workbench":
             ev_payload: Dict[str, Any] = {
                 "kind": "workbench", "tool": args.tool, "summary": args.summary,
@@ -1118,6 +1135,21 @@ def main(argv: List[str] = None) -> int:
         elif args.command == "overview":
             print(st.write_overview())
         elif args.command == "doctor":
+            if args.hooks:
+                report = st.hooks_drift()
+                if args.json:
+                    print(json.dumps(report, ensure_ascii=False, indent=2))
+                else:
+                    print(f"{'project':<40} {'effective hooks dir':<48} {'state':<8} files")
+                    print("-" * 130)
+                    for row in report["projects"]:
+                        files = " ".join(f"{k}={v}" for k, v in row["files"].items())
+                        if row["shadowed"]:
+                            files += " " + " ".join(row["shadowed"])
+                        print(f"{row['project']:<40} {row['hooks_dir']:<48} {row['state']:<8} {files}")
+                    suffix = f"（shadowed 警告: {report['shadowed_projects']} 个项目）" if report.get("has_warnings") else ""
+                    print(f"\noverall: {report['overall']}{suffix}")
+                return 1 if report["drift"] else 0
             if args.security:
                 report = st.security_report()
                 if args.json:

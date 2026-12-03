@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import json
 import os
 import pathlib
@@ -261,8 +262,71 @@ def _check_pre_tool_lease(
     return "NONE"
 
 
+def _load_push_gate(hook_dir: pathlib.Path):
+    """Load the sibling agent-layer push gate without touching sys.path."""
+    module_path = hook_dir.parent / "agent_push_gate.py"
+    spec = importlib.util.spec_from_file_location("baton_agent_push_gate", module_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any]) -> Tuple[bool, str, str]:
+    """Return (handled, allowed, reason) for shell-command payloads."""
+    containers = [payload]
+    for key in ("tool_input", "toolInput", "input", "parameters", "params", "arguments", "args"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+        elif isinstance(nested, str):
+            try:
+                parsed = json.loads(nested)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                containers.append(parsed)
+
+    command = ""
+    for obj in containers:
+        for key in ("command", "cmd", "shell_command", "shellCommand"):
+            value = obj.get(key)
+            if isinstance(value, str) and value.strip():
+                command = value.strip()
+                break
+        if command:
+            break
+    if not command:
+        return False, True, ""
+
+    cwd = ""
+    for obj in containers:
+        for key in ("cwd", "working_directory", "workingDirectory", "workdir", "project_dir", "projectDir"):
+            value = obj.get(key)
+            if isinstance(value, str) and value.strip():
+                cwd = value.strip()
+                break
+        if cwd:
+            break
+
+    try:
+        gate = _load_push_gate(hook_dir)
+        if gate is None:
+            return False, True, ""
+        allowed, reason = gate.check(command, cwd or os.environ.get("BATON_PROJECT") or os.getcwd())
+        return True, bool(allowed), str(reason or "")
+    except Exception:
+        # A broken gate must not silently disable a security control.
+        return True, False, "baton: 推送门禁加载或执行失败，已按保守策略阻止推送"
+
+
 def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
     payload = read_payload()
+    handled, gate_allowed, gate_reason = _push_gate_check(hook_dir, payload)
+    if handled and not gate_allowed:
+        print_context(gate_reason, "PreToolUse")
+        return 2
     tool = str(payload.get("tool") or payload.get("tool_name") or "").strip().lower()
     if tool not in WRITE_TOOLS:
         return 0

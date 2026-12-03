@@ -1,0 +1,7 @@
+# Optional lefthook configuration example.
+# Copy to ./lefthook.yml only if you want lefthook to manage extra checks.
+# The pre-commit hook in this repo does NOT require lefthook.
+pre-commit:
+  commands:
+    gitleaks:
+      run: gitleaks protect --staged --redact --no-banner -v

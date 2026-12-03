@@ -1,3 +1,4 @@
+import datetime as _dt
 import json
 import os
 import pathlib
@@ -390,13 +391,18 @@ class LifecycleHookTests(unittest.TestCase):
             "(conversation_id TEXT, title TEXT, preview TEXT, step_count INT, last_modified_time TEXT, workspace_uris TEXT, raw_summary BLOB)"
         )
         con.execute("CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INT, user_body TEXT, agent_body TEXT)")
+        # 时间戳必须相对 now 生成：救援提示只看「近 24 小时」的会话，
+        # 写死日期会让这条测试过几天自己变红（2026-12-03 实测踩到）。
+        now_utc = _dt.datetime.now(_dt.timezone.utc)
+        real_ts = (now_utc - _dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        boot_ts = (now_utc - _dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("ag-real-1", "修复支付超时", "real work", 10, "2026-11-30T10:00:00Z", json.dumps([f"file://{self.repo.resolve()}"]), b""),
+            ("ag-real-1", "修复支付超时", "real work", 10, real_ts, json.dumps([f"file://{self.repo.resolve()}"]), b""),
         )
         con.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("ag-boot-curr", "/baton-resume", "boot", 1, "2026-11-30T11:00:00Z", json.dumps([f"file://{self.repo.resolve()}"]), b""),
+            ("ag-boot-curr", "/baton-resume", "boot", 1, boot_ts, json.dumps([f"file://{self.repo.resolve()}"]), b""),
         )
         con.commit()
         con.close()

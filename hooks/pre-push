@@ -33,7 +33,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not --remotes 2>/dev/null || true)
   fi
 
-  # If there are real code commits being pushed, require USER_APPROVED=1
+  # 只认 USER_APPROVED=1。早期全局副本曾额外接受 ALLOW_PUSH=1，那是漂移，
+  # 已收回：多一个等价开关就多一条不需要解释的旁路，且本项目测试明确要求
+  # ALLOW_PUSH 不得放行（tests/test_optimizations.py::test_pre_push_gate_blocks_without_approval）。
   if [ -n "$NON_PROJECTION_COMMITS" ]; then
     if [ "$USER_APPROVED" != "1" ]; then
       echo ""
