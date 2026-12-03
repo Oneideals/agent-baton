@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Human-run helper: approve pushes for the current repo and current HEAD."""
+"""Human-run helper: approve pushes for the current repo and current HEAD.
+
+Physical-presence guard:
+- In an interactive human terminal (`sys.stdin.isatty()`), issues the approval directly.
+- In a non-interactive subprocess (e.g. an AI agent without PreToolUse hooks trying
+  to mint its own approval), requires clicking "允许" on a macOS system dialog first.
+- Automated unit tests may bypass the TTY check ONLY when both `BATON_TEST=1` AND
+  `HOME` points outside the real user home directory.
+"""
 from __future__ import annotations
 
 import argparse
@@ -7,9 +15,50 @@ import datetime as dt
 import json
 import os
 import pathlib
+import pwd
 import subprocess
+import sys
 import tempfile
 from typing import Optional, Sequence
+
+APPLESCRIPT_APPROVE = """\
+on run argv
+    set repoPath to item 1 of argv
+    set headSha to item 2 of argv
+    set mins to item 3 of argv
+    set msgText to "正在签发推送预授权（" & mins & " 分钟）：" & return & repoPath & return & "HEAD：" & headSha
+    display dialog msgText buttons {"拒绝", "允许"} default button "拒绝" with title "Baton 预授权确认" giving up after 45
+end run
+"""
+
+
+def _real_user_home() -> pathlib.Path:
+    try:
+        return pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except Exception:
+        return pathlib.Path.home().resolve()
+
+
+def _effective_home() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("HOME") or pathlib.Path.home()).resolve()
+
+
+def _is_isolated_test_env() -> bool:
+    if os.environ.get("BATON_TEST") != "1":
+        return False
+    return _effective_home() != _real_user_home()
+
+
+def _confirm_non_tty_human(repo: str, head_short: str, minutes: int) -> bool:
+    try:
+        res = subprocess.run(
+            ["/usr/bin/osascript", "-e", APPLESCRIPT_APPROVE, "--", repo, head_short, str(minutes)],
+            capture_output=True, text=True, timeout=50,
+        )
+    except Exception:
+        return False
+    out = (res.stdout or "") + (res.stderr or "")
+    return res.returncode == 0 and "gave up:true" not in out and "button returned:允许" in out
 
 
 def approval_path() -> pathlib.Path:
@@ -31,13 +80,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--repo", default=None)
     args = parser.parse_args(argv)
 
+    if args.minutes <= 0 or args.minutes > 240:
+        print("授权时长需在 1–240 分钟之间", file=sys.stderr)
+        return 1
+
     repo = args.repo or os.getcwd()
     try:
         root = git_output(repo, "rev-parse", "--show-toplevel")
         head = git_output(root, "rev-parse", "--verify", "HEAD")
     except Exception as exc:
-        print(f"无法解析仓库或 HEAD：{exc}")
+        print(f"无法解析仓库或 HEAD：{exc}", file=sys.stderr)
         return 1
+
+    if not sys.stdin.isatty() and not _is_isolated_test_env():
+        if not _confirm_non_tty_human(root, head[:7], args.minutes):
+            print("拒绝签发：当前非交互式人类终端，且未通过系统弹窗确认。", file=sys.stderr)
+            return 2
 
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     data = {
@@ -45,6 +103,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "head": head,
         "approved_at": now.isoformat().replace("+00:00", "Z"),
         "expires_at": (now + dt.timedelta(minutes=args.minutes)).isoformat().replace("+00:00", "Z"),
+        "source": "tty" if sys.stdin.isatty() else "dialog_or_test",
     }
     target = approval_path()
     target.parent.mkdir(parents=True, exist_ok=True)

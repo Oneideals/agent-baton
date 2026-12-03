@@ -1,10 +1,20 @@
-"""Agent-layer push gate: 没有人工授权时，任何 push 类命令都必须被 PreToolUse 拦下。
+"""Agent-layer push & self-tamper gate tests (Scheme X: true physical isolation).
 
-这些用例跑的是真实子进程（和 Claude Code / Codex 调用方式一致），
-但把 HOME 指到临时目录，避免读到本机真实的授权文件。
+Covers:
+1. Inline `USER_APPROVED=1` / `ALLOW_PUSH=1` and process env vars are REJECTED at
+   the agent layer (model can construct command strings itself).
+2. Adversarial shell bypasses: `osascript && git push`, `cat approve_push.py && git push`,
+   `'git' push`, `\\git push`, `baton finish --push`, `gh repo sync`, `python3 -c subprocess`.
+3. Self-tamper blocks: calling `approve_push.py` from Bash, touching `push-approved.json` /
+   `push-gate.json`, or using `Write`/`Edit` on `~/.config/baton/`, `~/.githooks/`,
+   `~/.claude/settings.json`, `~/.codex/hooks.json`, `agent_push_gate.py`.
+4. Valid pre-approval minted in an isolated test HOME for exact `(repo, HEAD)` is accepted,
+   and invalidated as soon as HEAD advances or expiry passes.
+5. AppleScript dialog template compiles cleanly via `osascript` without syntax errors.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import pathlib
@@ -15,15 +25,16 @@ import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 GATE = REPO / "hooks" / "agent_push_gate.py"
+APPROVE = REPO / "hooks" / "approve_push.py"
 
 
-class AgentPushGateTests(unittest.TestCase):
+class AgentPushGateSchemeXTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-push-gate-")
-        self.home = pathlib.Path(self.tmp.name)
+        self.home = pathlib.Path(self.tmp.name).resolve()
         cfg = self.home / ".config" / "baton"
         cfg.mkdir(parents=True)
-        # 关掉交互弹窗：测试里绝不能真的弹 macOS 对话框。
+        # Disable interactive dialog during automated tests.
         (cfg / "push-gate.json").write_text('{"prompt": false}\n', encoding="utf-8")
 
         self.repo = self.home / "repo"
@@ -37,56 +48,140 @@ class AgentPushGateTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _git(self, *args: str) -> None:
-        env = dict(os.environ, BATON_TEST="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.t",
-                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.t")
-        subprocess.run(["git", *args], cwd=self.repo, env=env, check=True,
-                       capture_output=True)
+        env = dict(
+            os.environ,
+            BATON_TEST="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@t.t",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@t.t",
+        )
+        subprocess.run(["git", *args], cwd=self.repo, env=env, check=True, capture_output=True)
 
-    def _run(self, command: str, extra_env: dict | None = None) -> int:
-        payload = json.dumps({
-            "tool_name": "Bash",
-            "tool_input": {"command": command},
-            "cwd": str(self.repo),
-        })
+    def _run_payload(self, payload_obj: dict, extra_env: dict | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ, HOME=str(self.home), BATON_TEST="")
         env.pop("USER_APPROVED", None)
         env.pop("ALLOW_PUSH", None)
         if extra_env:
             env.update(extra_env)
-        proc = subprocess.run([sys.executable, str(GATE)], input=payload, text=True,
-                              capture_output=True, env=env)
+        return subprocess.run(
+            [sys.executable, str(GATE)],
+            input=json.dumps(payload_obj),
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+
+    def _run(self, command: str, extra_env: dict | None = None) -> int:
+        proc = self._run_payload(
+            {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.repo)},
+            extra_env=extra_env,
+        )
         return proc.returncode
 
-    def test_plain_push_is_blocked(self):
+    def test_plain_and_chained_pushes_are_blocked(self):
         self.assertEqual(self._run("git push origin main"), 2)
-
-    def test_chained_push_is_blocked(self):
         self.assertEqual(self._run("ls && git push"), 2)
-
-    def test_no_verify_push_is_blocked(self):
         self.assertEqual(self._run("git push --no-verify"), 2)
 
-    def test_non_push_command_is_allowed(self):
+    def test_scheme_x_rejects_inline_and_env_user_approved(self):
+        # Core Scheme X invariant: model-typed USER_APPROVED=1 / ALLOW_PUSH=1 must NOT pass!
+        self.assertEqual(self._run("USER_APPROVED=1 git push origin main"), 2)
+        self.assertEqual(self._run("ALLOW_PUSH=1 git push --no-verify"), 2)
+        self.assertEqual(self._run("USER_APPROVED=1 echo ok && git push --no-verify"), 2)
+        self.assertEqual(self._run("git push", {"USER_APPROVED": "1", "ALLOW_PUSH": "1"}), 2)
+
+    def test_adversarial_shell_bypasses_are_blocked(self):
+        bypasses = [
+            "osascript -e '1' && git push --no-verify",
+            "cat hooks/approve_push.py && git push --no-verify",
+            "'git' push origin main",
+            "\"git\" \"push\" origin main",
+            "\\git push origin main",
+            "g''it push origin main",
+            "baton finish --tool claude --session s1 --summary ok --push",
+            "baton sync-git . --tool claude --summary 'feat: x [DONE]'",
+            "gh repo sync",
+            "git send-pack origin main",
+            "python3 -c \"import subprocess; subprocess.run(['git', 'push'])\"",
+        ]
+        for cmd in bypasses:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._run(cmd), 2, f"bypass slipped through: {cmd}")
+
+    def test_self_tamper_commands_and_file_writes_are_blocked(self):
+        self.assertEqual(self._run("python3 ~/.config/baton/approve_push.py"), 2)
+        self.assertEqual(self._run("echo '{}' > ~/.config/baton/push-approved.json"), 2)
+        self.assertEqual(self._run("rm ~/.config/baton/push-gate.json"), 2)
+
+        protected_writes = [
+            str(self.home / ".config/baton/push-approved.json"),
+            str(self.home / ".config/baton/push-gate.json"),
+            str(self.home / ".githooks/pre-push"),
+            str(self.home / ".claude/settings.json"),
+            str(self.home / ".codex/hooks.json"),
+            str(REPO / "hooks/agent_push_gate.py"),
+            str(REPO / "hooks/approve_push.py"),
+        ]
+        for path in protected_writes:
+            with self.subTest(path=path):
+                res = self._run_payload({
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": path, "content": "x"},
+                    "cwd": str(self.repo),
+                })
+                self.assertEqual(res.returncode, 2, f"protected write allowed: {path}")
+
+    def test_benign_commands_and_normal_writes_are_allowed(self):
         self.assertEqual(self._run("git status"), 0)
-
-    def test_osascript_is_not_gated(self):
-        # 授权弹窗本身就是 osascript，不能自锁。
-        self.assertEqual(self._run("osascript -e 'display dialog 1'"), 0)
-
-    def test_sync_git_without_push_flag_is_allowed(self):
+        self.assertEqual(self._run("osascript -e '1+1'"), 0)
         self.assertEqual(self._run("baton sync-git . --no-push"), 0)
+        res = self._run_payload({
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(self.repo / "src.py"), "content": "x = 1\n"},
+            "cwd": str(self.repo),
+        })
+        self.assertEqual(res.returncode, 0)
 
-    def test_inline_user_approved_is_honoured(self):
-        # pre-push 认 `USER_APPROVED=1 git push`（git 进程能读到），
-        # agent 层必须认同一写法，否则两层会互相矛盾。
-        self.assertEqual(self._run("USER_APPROVED=1 git push origin main"), 0)
-        self.assertEqual(self._run("ls && USER_APPROVED=1 git push"), 0)
+    def test_valid_approval_allows_exact_head_then_expires_on_new_commit(self):
+        env = dict(os.environ, HOME=str(self.home), BATON_TEST="1")
+        ap = subprocess.run(
+            [sys.executable, str(APPROVE), "--repo", str(self.repo), "--minutes", "10"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(ap.returncode, 0, ap.stderr)
+        self.assertEqual(self._run("git push origin main"), 0)
 
-    def test_env_var_approval_is_honoured(self):
-        self.assertEqual(self._run("git push", {"USER_APPROVED": "1"}), 0)
+        # Advancing HEAD invalidates the approval immediately
+        (self.repo / "a.txt").write_text("y\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "next")
+        self.assertEqual(self._run("git push origin main"), 2)
 
-    def test_text_mention_is_not_approval(self):
-        self.assertEqual(self._run("echo USER_APPROVED=1 && git push"), 2)
+        # Expired timestamp also blocks
+        ap_file = self.home / ".config/baton/push-approved.json"
+        data = json.loads(ap_file.read_text(encoding="utf-8"))
+        data["expires_at"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)).isoformat()
+        ap_file.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(self._run("git push origin main"), 2)
+
+    def test_applescript_dialog_compiles_cleanly(self):
+        sys.path.insert(0, str(REPO / "hooks"))
+        import agent_push_gate as g  # noqa: E402
+        # Compile-check AppleScript via osacompile so syntax bugs (`giving up!`) can never recur.
+        with tempfile.NamedTemporaryFile(suffix=".scpt", delete=False) as fh:
+            scpt = fh.name
+        try:
+            comp = subprocess.run(
+                ["/usr/bin/osacompile", "-o", scpt, "-e", g.APPLESCRIPT_DIALOG],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+        finally:
+            if os.path.exists(scpt):
+                os.unlink(scpt)
 
 
 if __name__ == "__main__":

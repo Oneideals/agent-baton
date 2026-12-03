@@ -616,7 +616,7 @@ def main(argv: List[str] = None) -> int:
                         hooks_dir = (gd / "hooks") if gd.is_absolute() else (proj / gd / "hooks")
                     hooks_dir.mkdir(parents=True, exist_ok=True)
                     src_hooks = baton_root / "hooks"
-                    for hname in ("pre-push", "commit-msg"):
+                    for hname in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
                         src = src_hooks / hname
                         dst = hooks_dir / hname
                         if not src.exists():

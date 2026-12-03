@@ -28,7 +28,7 @@ class HookDriftTests(unittest.TestCase):
         # A global hooksPath in an isolated HOME; never touch the real ~/.githooks.
         self.global_hooks = self.home / ".githooks"
         self.global_hooks.mkdir(parents=True)
-        for name in ("pre-push", "commit-msg", "pre-commit"):
+        for name in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
             src = CANONICAL_DIR / name
             if src.exists():
                 shutil.copyfile(src, self.global_hooks / name)
@@ -112,6 +112,20 @@ class HookDriftTests(unittest.TestCase):
         r = self.run_doctors()
         self.assertEqual(r.returncode, 1)
         self.assertIn("commit-msg=missing", r.stdout)
+
+    def test_drifted_linter_py_and_shadowed_does_not_mask_drift(self):
+        self.register()
+        # Tamper with commit_msg_lint.py while commit-msg wrapper stays intact,
+        # AND plant a stale .git/hooks/commit_msg_lint.py to verify shadowed never masks drift.
+        (self.global_hooks / "commit_msg_lint.py").write_text("# drifted\n")
+        legacy = self.repo / ".git" / "hooks"
+        legacy.mkdir(parents=True, exist_ok=True)
+        (legacy / "commit_msg_lint.py").write_text("# stale\n")
+        r = self.run_doctors("--json")
+        self.assertEqual(r.returncode, 1)
+        report = json.loads(r.stdout)
+        self.assertTrue(report["drift"])
+        self.assertEqual(report["projects"][0]["files"]["commit_msg_lint.py"], "drift")
 
 
 if __name__ == "__main__":

@@ -150,7 +150,7 @@ def main() -> None:
                 [BATON, "status", root],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,  # 6s 太紧：满负载时 baton status 会超时，救援提示静默消失
             )
             if status_res.stdout.strip():
                 body_parts.append("[租约与状态]")
@@ -159,7 +159,7 @@ def main() -> None:
                 [BATON, "status", root, "--json"],
                 capture_output=True,
                 text=True,
-                timeout=3,
+                timeout=15,
             )
             if st_json_res.returncode == 0 and st_json_res.stdout.strip():
                 status_json = json.loads(st_json_res.stdout)
@@ -173,7 +173,7 @@ def main() -> None:
                 [BATON, "pickup", "--project", root, "--tool", "antigravity", "--json"],
                 capture_output=True,
                 text=True,
-                timeout=4,
+                timeout=15,
             )
             if pu_res.returncode == 0 and pu_res.stdout.strip():
                 pending_items = json.loads(pu_res.stdout)
@@ -208,7 +208,7 @@ def main() -> None:
                         sess_cmd,
                         capture_output=True,
                         text=True,
-                        timeout=4,
+                        timeout=15,
                     )
                     if sess_res.returncode == 0 and sess_res.stdout.strip():
                         sess_items = json.loads(sess_res.stdout)
@@ -248,7 +248,7 @@ def main() -> None:
                 [BATON, "recall", "--project", root, "--limit", "8"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
             )
             if recall_res.stdout.strip():
                 body_parts.append("[活跃记忆: 全局 + 本项目]")
@@ -264,7 +264,9 @@ def main() -> None:
             "4. 用户若指示回退: 执行 `baton rollback [steps]` 或 `baton rollback --commit <sha>` 精准恢复\n"
             "5. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式发版推送(租约已在第 2 条释放,发版走 sync-git,再跑 finish 必报 no active lease): `USER_APPROVED=1 baton sync-git <root> --tool antigravity --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --verification '<验证证据>' --risk '<风险>' --rollback '<回滚方式>' [--squash]；五段正文强制检查，wip/checkpoint/chore(baton) 豁免`（默认保留每次提交历史；如需压缩本地 WIP 快照请追加 `--squash`）\n"
             "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
-            "7. 严禁使用单行 `git commit -m` 绕过 5 段式发版标准。"
+            "7. 严禁使用单行 `git commit -m` 绕过 5 段式发版标准。\n"
+            "8. `PROGRESS.md` 是自动生成的只读投影，**严禁手工编辑**——下一次 baton 事件就会整文件覆盖它。"
+            "要记里程碑用 `baton remember --category progress`，或写项目自己的 `docs/milestones.md`。"
         )
     else:
         body_parts.append(f"当前不在 Git 项目内 (cwd: {cwd})\n")
@@ -273,7 +275,7 @@ def main() -> None:
                 [BATON, "recall", "--limit", "8"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
             )
             if recall_res.stdout.strip():
                 body_parts.append("[活跃全局记忆]")

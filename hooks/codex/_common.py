@@ -274,52 +274,27 @@ def _load_push_gate(hook_dir: pathlib.Path):
 
 
 def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any]) -> Tuple[bool, str, str]:
-    """Return (handled, allowed, reason) for shell-command payloads."""
-    containers = [payload]
-    for key in ("tool_input", "toolInput", "input", "parameters", "params", "arguments", "args"):
-        nested = payload.get(key)
-        if isinstance(nested, dict):
-            containers.append(nested)
-        elif isinstance(nested, str):
-            try:
-                parsed = json.loads(nested)
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                containers.append(parsed)
-
-    command = ""
-    for obj in containers:
-        for key in ("command", "cmd", "shell_command", "shellCommand"):
-            value = obj.get(key)
-            if isinstance(value, str) and value.strip():
-                command = value.strip()
-                break
-        if command:
-            break
-    if not command:
-        return False, True, ""
-
-    cwd = ""
-    for obj in containers:
-        for key in ("cwd", "working_directory", "workingDirectory", "workdir", "project_dir", "projectDir"):
-            value = obj.get(key)
-            if isinstance(value, str) and value.strip():
-                cwd = value.strip()
-                break
-        if cwd:
-            break
-
+    """Return (handled, allowed, reason) for shell commands and protected writes."""
+    fallback_cwd = os.environ.get("BATON_PROJECT") or os.getcwd()
     try:
         gate = _load_push_gate(hook_dir)
         if gate is None:
+            # Fail-closed when the sibling gate module is missing and payload looks like a command/write.
+            raw_s = json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else str(payload)
+            if re.search(r"\b(?:push|send-pack|sync-git|approve_push\.py|push-approved\.json)\b", raw_s, re.I):
+                return True, False, "baton: 缺失 agent_push_gate.py，已按 fail-closed 策略阻止疑似推送或门禁篡改操作"
             return False, True, ""
-        allowed, reason = gate.check(command, cwd or os.environ.get("BATON_PROJECT") or os.getcwd())
+        if hasattr(gate, "check_payload"):
+            allowed, reason = gate.check_payload(payload, fallback_cwd=fallback_cwd)
+        else:
+            cmd = gate.extract_command(payload) if hasattr(gate, "extract_command") else ""
+            if not cmd:
+                return False, True, ""
+            allowed, reason = gate.check(cmd, fallback_cwd)
         return True, bool(allowed), str(reason or "")
     except Exception:
         # A broken gate must not silently disable a security control.
         return True, False, "baton: 推送门禁加载或执行失败，已按保守策略阻止推送"
-
 
 def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
     payload = read_payload()

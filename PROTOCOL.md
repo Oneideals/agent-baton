@@ -8,7 +8,9 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
 ## At The Start Of Project Work
 
 1. Ensure the working tree is synchronized with remote: `git pull --rebase` (if applicable).
-2. Check the project root `PROGRESS.md` and run `baton status <project-root>`.
+2. Check the project root `PROGRESS.md` and run `baton status <project-root>`
+   (`PROGRESS.md` is regenerated from `events.jsonl` on every event — never hand-edit it;
+   record milestones with `baton remember --category progress`, or keep them in your own `docs/milestones.md`).
 3. If `pending-handoffs` is shown, resume it with `baton resume <project-root> --tool <tool> [--account <acct>] [--session <sid>]` (transfers active leases atomically, supports same-tool cross-account switching). If the previous account exhausted quota abruptly without creating a handoff, run `baton resume <project-root> --tool <tool> --rescue` to recover full context read-only from the 9 local tool stores.
 4. Read relevant long-term context without loading the whole vault:
    `baton recall --project <project-root> [query]`.

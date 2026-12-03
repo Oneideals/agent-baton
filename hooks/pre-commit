@@ -3,20 +3,28 @@
 # Never touches core.hooksPath — the global hooks directory stays authoritative.
 set -u
 
+# 测试套件唯一显式旁路（与 commit-msg / pre-push 契约一致）
+if [ -n "${BATON_TEST:-}" ]; then
+    exit 0
+fi
+
 if command -v gitleaks >/dev/null 2>&1; then
     # Modern gitleaks scans staged content with: gitleaks protect --staged.
-    # Capture output so a clean run stays quiet and a blocked run shows the finding.
     gl_output=$(gitleaks protect --staged --redact --no-banner -v 2>&1)
     if [ $? -eq 0 ]; then
         exit 0
     fi
 
-    # Older releases reject `protect` (CLI usage error, exit 1). Probe the
-    # alternate subcommand before deciding the commit must be blocked.
-    gl_alt=$(gitleaks git --staged --redact --no-banner 2>&1)
-    if [ $? -eq 0 ]; then
-        exit 0
-    fi
+    # 仅当旧版 CLI 不认识 protect 子命令时才回退 git --staged，避免发现真泄露时重复扫两遍。
+    case "$gl_output" in
+        *"unknown command"*|*"unknown subcommand"*|*"Usage:"*)
+            gl_alt=$(gitleaks git --staged --redact --no-banner 2>&1)
+            if [ $? -eq 0 ]; then
+                exit 0
+            fi
+            gl_output="$gl_alt"
+            ;;
+    esac
 
     printf '%s\n' "$gl_output"
     cat >&2 <<'EOF'

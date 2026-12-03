@@ -39,6 +39,24 @@ EXPIRED_LOOKBACK_DAYS = 7
 # 所以这里必须同时匹配目录形式与文件形式。
 BATON_META_PATHS = ("PROGRESS.md", ".agent-baton", ".agent-baton.md")
 
+# 投影文件的「生成时间」每次都会变。比对内容前必须先剥掉这一行，
+# 否则「内容没变就不写」永远不成立——这正是 PROGRESS.md 每秒重新落盘的原因。
+# 两种投影头部格式并存：PROGRESS.md 是 `> **Last Updated:** …`（加粗），
+# .agent-baton/current.md 是 `> Generated: …`（不加粗），两者都得剥。
+_VOLATILE_PROJECTION_LINE = re.compile(
+    r"^> (?:\*\*)?(?:Last Updated|Generated):.*$", re.MULTILINE
+)
+
+
+def _projection_content_changed(path: pathlib.Path, new_content: str) -> bool:
+    """只比较“耐久部分”：时间戳变了不算内容变了。"""
+    try:
+        old = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    strip = _VOLATILE_PROJECTION_LINE.sub
+    return strip("", old).strip() != strip("", new_content).strip()
+
 
 def _is_baton_meta(path: str) -> bool:
     p = (path or "").rstrip("/")
@@ -385,6 +403,10 @@ class Store:
             "",
             f"> **Last Updated:** {now_utc()} (read-only projection)",
             f"> **Git State:** `{git_state}` | **Branch:** `{git_branch}` | **Events Count:** {status.get('events', 0)}",
+            ">",
+            "> ⚠️ **本文件每次 baton 事件都会整文件重生，手工编辑必被覆盖。**",
+            "> 里程碑请用 `baton remember --category progress --key <k> --text <事实>`（进 events.jsonl，可 recall），",
+            "> 或写项目自己的 `docs/milestones.md` —— 不要写这里。",
             "",
             "---",
             "",
@@ -519,13 +541,21 @@ class Store:
                 for h in pending_ho
             ])
 
+        # 内容没变就不落盘：避免每次事件都把 PROGRESS.md 重写一遍（mtime 抖动 +
+        # 写入方与读者（编辑器 / 文件监视）互相打架）。时间戳差异不算变化。
         try:
+            progress_path = project / "PROGRESS.md"
             progress_content = self.render_progress_md(project, status)
-            atomic_write(project / "PROGRESS.md", progress_content, mode=0o644)
+            if _projection_content_changed(progress_path, progress_content):
+                atomic_write(progress_path, progress_content, mode=0o644)
         except Exception:
             pass
 
-        return atomic_write(project / ".agent-baton" / "current.md", "\n".join(lines) + "\n")
+        current_path = project / ".agent-baton" / "current.md"
+        current_content = "\n".join(lines) + "\n"
+        if _projection_content_changed(current_path, current_content):
+            return atomic_write(current_path, current_content)
+        return current_path
 
     def read_jsonl(self, path: pathlib.Path) -> List[Dict[str, Any]]:
         if not path.exists():
@@ -2932,28 +2962,78 @@ class Store:
         # A ref checkpoint is a worktree snapshot; HEAD stays where it is.
         # `git read-tree -um` moves tracked files AND removes files that the
         # worktree gained since the snapshot (unlike `git checkout <ref> -- .`).
+        if files:
+            normalized_files = self.normalize_files(project, files)
+            for f in normalized_files:
+                res = subprocess.run(
+                    ["git", "-C", str(project), "checkout", target, "--", f],
+                    capture_output=True, text=True, env=git_env, timeout=timeout,
+                )
+                if res.returncode != 0:
+                    raise ValueError(f"ref checkpoint rollback failed for {f}: {res.stderr.strip()}")
+            event = self.append_project_event(project, {
+                "kind": "rollback",
+                "tool": tool,
+                "session_id": session_id,
+                "summary": f"Rolled back {len(normalized_files)} file(s) from ref checkpoint {target} ({target_sha})",
+                "target": target,
+                "target_sha": target_sha,
+                "checkpoint": checkpoint,
+                "files": normalized_files,
+                "mode": "ref",
+            })
+            event["rolled_back"] = True
+            event["mode"] = "ref"
+            event["target"] = target
+            event["target_sha"] = target_sha
+            event["files"] = normalized_files
+            return event
+
         if not force:
             facts = self.git_facts(project)
-            non_meta = [c.split(" ", 1)[1] if " " in c else c for c in facts.get("changes", [])]
+            non_meta = [
+                c.get("path", str(c)) if isinstance(c, dict) else (c.split(" ", 1)[1] if " " in c else str(c))
+                for c in facts.get("changes", [])
+            ]
             if non_meta:
                 raise ValueError(
                     f"cannot rollback: working tree has uncommitted changes in {non_meta}. "
                     "Stash or checkpoint them first, or pass force=True."
                 )
 
-        # `--reset -u` makes the index match the snapshot tree and overwrites
-        # tracked worktree files, without moving HEAD.  It leaves untracked
-        # extras behind, so `git clean -fd` removes files added after the
-        # snapshot (guarded by the same force/dirty rule as commit rollback).
         res = subprocess.run(
             ["git", "-C", str(project), "read-tree", "--reset", "-u", target],
             capture_output=True, text=True, env=git_env, timeout=timeout,
         )
         if res.returncode != 0:
             raise ValueError(f"ref checkpoint rollback failed: {res.stderr.strip()}")
-        # Remove only untracked files added after the snapshot -- not baton's
-        # own ignored state (`.agent-baton/` holds the very event we are about
-        # to append, and `git clean -fdx` would delete the audit trail).
+        # 先把即将被 git clean 移除的未跟踪文件自动备份到 ~/.local/state，避免物理误删不可恢复。
+        backed_up_dir: Optional[str] = None
+        dry_clean = subprocess.run(
+            ["git", "-C", str(project), "clean", "-fdn", "--", ".", ":(exclude).agent-baton",
+             ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if dry_clean.returncode == 0 and dry_clean.stdout.strip():
+            trash_root = (pathlib.Path.home() / ".local" / "state" / "baton-rollback-trash" /
+                          f"{project.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}")
+            for line in dry_clean.stdout.splitlines():
+                prefix = "Would remove "
+                if not line.startswith(prefix):
+                    continue
+                rel_p = line[len(prefix):].rstrip("/")
+                src_p = project / rel_p
+                if not src_p.exists():
+                    continue
+                dst_p = trash_root / rel_p
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                if src_p.is_dir() and not src_p.is_symlink():
+                    shutil.copytree(src_p, dst_p, symlinks=True, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(src_p, dst_p, follow_symlinks=False)
+            if trash_root.exists():
+                backed_up_dir = str(trash_root)
+
         clean_res = subprocess.run(
             ["git", "-C", str(project), "clean", "-fdq", "--", ".", ":(exclude).agent-baton",
              ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
@@ -2962,7 +3042,7 @@ class Store:
         if clean_res.returncode != 0:
             raise ValueError(f"ref checkpoint rollback failed to remove post-snapshot files: {clean_res.stderr.strip()}")
 
-        event = self.append_project_event(project, {
+        event_payload: Dict[str, Any] = {
             "kind": "rollback",
             "tool": tool,
             "session_id": session_id,
@@ -2971,11 +3051,16 @@ class Store:
             "target_sha": target_sha,
             "checkpoint": checkpoint,
             "mode": "ref",
-        })
+        }
+        if backed_up_dir:
+            event_payload["backed_up_untracked"] = backed_up_dir
+        event = self.append_project_event(project, event_payload)
         event["rolled_back"] = True
         event["mode"] = "ref"
         event["target"] = target
         event["target_sha"] = target_sha
+        if backed_up_dir:
+            event["backed_up_untracked"] = backed_up_dir
         return event
 
     def rollback(
@@ -3036,7 +3121,10 @@ class Store:
 
         if not force:
             facts = self.git_facts(project)
-            non_meta = [c.split(" ", 1)[1] if " " in c else c for c in facts.get("changes", [])]
+            non_meta = [
+                c.get("path", str(c)) if isinstance(c, dict) else (c.split(" ", 1)[1] if " " in c else str(c))
+                for c in facts.get("changes", [])
+            ]
             if non_meta:
                 raise ValueError(f"cannot rollback: working tree has uncommitted changes in {non_meta}. Stash or checkpoint them first, or pass force=True.")
 
@@ -3879,12 +3967,14 @@ class Store:
             if hook.suffix == ".sh":
                 dst.chmod(0o755)
             changes.append({"path": str(dst), "action": action})
-        session_ctx_src = source_root / "hooks" / "session-context.sh"
+        for extra_name in ("session-context.sh", "agent_push_gate.py", "approve_push.py"):
+            extra_src = source_root / "hooks" / extra_name
+            extra_dst = self.root / "hooks" / extra_name
+            if extra_src.exists():
+                action = self._install_file(extra_src, extra_dst, force)
+                extra_dst.chmod(0o755)
+                changes.append({"path": str(extra_dst), "action": action})
         session_ctx_dst = self.root / "hooks" / "session-context.sh"
-        if session_ctx_src.exists():
-            action = self._install_file(session_ctx_src, session_ctx_dst, force)
-            session_ctx_dst.chmod(0o755)
-            changes.append({"path": str(session_ctx_dst), "action": action})
         codex_hooks_json = home / ".codex" / "hooks.json"
         ch_action = self._install_codex_hooks_json(codex_hooks_json, hooks_dir, session_ctx_dst, force=force)
         changes.append({"path": str(codex_hooks_json), "action": ch_action})
@@ -3922,18 +4012,22 @@ class Store:
                 if "codex_hooks" not in fixed:
                     fixed.append("codex_hooks")
 
-        session_ctx_src = source_root / "hooks" / "session-context.sh"
+        for extra_name in ("session-context.sh", "agent_push_gate.py", "approve_push.py"):
+            extra_src = source_root / "hooks" / extra_name
+            extra_dst = hooks_dir / extra_name
+            if extra_src.exists() and (not check_diff or not extra_dst.exists() or extra_dst.read_bytes() != extra_src.read_bytes()):
+                self._install_file(extra_src, extra_dst, force=force_hooks)
+                extra_dst.chmod(0o755)
+                tag = "session_context_hook" if extra_name == "session-context.sh" else f"hook_helper:{extra_name}"
+                if tag not in fixed:
+                    fixed.append(tag)
         session_ctx_dst = hooks_dir / "session-context.sh"
-        if session_ctx_src.exists() and (not check_diff or not session_ctx_dst.exists() or session_ctx_dst.read_bytes() != session_ctx_src.read_bytes()):
-            self._install_file(session_ctx_src, session_ctx_dst, force=force_hooks)
-            session_ctx_dst.chmod(0o755)
-            fixed.append("session_context_hook")
 
         codex_hooks_json = codex_hooks_dir / "hooks.json"
         if self._install_codex_hooks_json(codex_hooks_json, codex_hooks_dir, session_ctx_dst, force=force_hooks) == "written":
             fixed.append("codex_hooks_json")
 
-        for git_hook in ("pre-push", "commit-msg"):
+        for git_hook in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
             src = source_root / "hooks" / git_hook
             dst = hooks_dir / git_hook
             if src.exists() and (not check_diff or not dst.exists() or dst.read_bytes() != src.read_bytes()):
@@ -4325,7 +4419,7 @@ class Store:
         """
         source_root = pathlib.Path(__file__).resolve().parents[1]
         canonical_dir = source_root / "hooks"
-        hook_names = ("pre-push", "commit-msg", "pre-commit")
+        hook_names = ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit")
         canonical: Dict[str, Optional[str]] = {}
         for name in hook_names:
             path = canonical_dir / name
@@ -4424,8 +4518,10 @@ class Store:
                         warn = True
                         if row["state"] == "ok":
                             row["state"] = "warn"
-                        row["files"][name] = "shadowed(stale)"
-
+                        # 仅当生效钩子本身是 ok 时才标注 shadowed(stale)；若生效钩子已经 drift/missing，
+                        # 绝不能用 shadowed(stale) 把真正的漂移掩盖掉！
+                        if row["files"].get(name) == "ok":
+                            row["files"][name] = "shadowed(stale)"
             rows.append(row)
 
         states = {r["state"] for r in rows}

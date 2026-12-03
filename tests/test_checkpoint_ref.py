@@ -143,6 +143,31 @@ class RefCheckpointTests(unittest.TestCase):
         self.assertNotEqual(self.git(["rev-parse", "HEAD"]).stdout.strip(),
                             self.git(["rev-parse", "HEAD~1"]).stdout.strip())
 
+    def test_rollback_ref_single_file_and_untracked_backup(self):
+        (self.repo / "a.txt").write_text("snap-a\n")
+        (self.repo / "b.txt").write_text("snap-b\n")
+        r = self.run_cli("checkpoint", "--tool", "claude", "--summary", "two-files",
+                         "--mode", "ref", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ref = json.loads(r.stdout)["ref"]
+
+        # 1) Single-file rollback leaves other modified files untouched
+        (self.repo / "a.txt").write_text("dirty-a\n")
+        (self.repo / "b.txt").write_text("dirty-b\n")
+        rb_one = self.run_cli("rollback", "--checkpoint", ref, "--file", "a.txt", "--json")
+        self.assertEqual(rb_one.returncode, 0, rb_one.stdout + rb_one.stderr)
+        self.assertEqual((self.repo / "a.txt").read_text(), "snap-a\n")
+        self.assertEqual((self.repo / "b.txt").read_text(), "dirty-b\n")
+
+        # 2) Full --force rollback backs up post-snapshot untracked files before removing them
+        (self.repo / "draft-notes.md").write_text("valuable draft\n")
+        rb_full = self.run_cli("rollback", "--checkpoint", ref, "--force", "--json")
+        self.assertEqual(rb_full.returncode, 0, rb_full.stdout + rb_full.stderr)
+        rb_info = json.loads(rb_full.stdout)
+        self.assertFalse((self.repo / "draft-notes.md").exists())
+        backup_dir = pathlib.Path(rb_info["backed_up_untracked"])
+        self.assertEqual((backup_dir / "draft-notes.md").read_text(), "valuable draft\n")
+
 
 if __name__ == "__main__":
     unittest.main()
