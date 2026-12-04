@@ -49,7 +49,7 @@
 | 模块领域 | 既有核心底座 | 新增 / 升级核心能力 |
 | --- | --- | --- |
 | **租约与协同** | `start` / `heartbeat` / `finish` / `abort`；4 小时硬过期；文件重叠拒签 | `--intent`（`read`/`write`/`delete`/`generate`）、`--pid` 存活探测与 `lease-break --stale`、7 天过期租约回看、`PostToolUse` 自动触发 `lease_drift` 检测 |
-| **多 CLI 并发编排** | — | **`baton fleet`**（`dispatch`/`wait`/`collect`/`send`/`apply`/`clean`/`list`）+ `/baton-fleet` 技能：支持 **`tmux`（全终端通用）与 `hc` 双后端自动适配**，后台交互式 PTY 调度 6 类 CLI，共享 `brief.md`，APFS CoW / `git worktree` 沙盒写隔离 |
+| **多 CLI 并发编排** | — | **`baton fleet`**（`dispatch`/`wait`/`collect`/`send`/`attach`/`apply`/`clean`/`list`）+ `/baton-fleet` 技能：支持 **`hc`、`tmux` 与零依赖 Python `pty` 三后端自动适配**，后台交互式 PTY 调度 6 类 CLI，共享 `brief.md`，APFS CoW / `git worktree` 沙盒写隔离 |
 | **跨工具 / 跨账号交接** | 基础 `handoff` / `pickup`（受 `MAX_FIELD=4000` 截断、同工具自认领受限） | **L0+L1+L2 无截断交接包**、**9 工具只读本地会话扫描与离线救援 (`sessions`/`resume --rescue`)**、同工具跨账号原子租约过户、`Workstream Delta`、`transcript` 原文溯源、`/baton-handoff` & `/baton-resume` |
 | **快照、回滚与发版** | `checkpoint` / `rollback` / `sync-git` / 五段式提交校验 | **`--mode ref` 无侵入快照**（`refs/baton/checkpoints/*` 不碰 `HEAD` 与暂存区）、单文件精准回滚、`checkpoints` 列表、默认保留历史（`--squash` 可选）、**新版五段正文规范** |
 | **物理安全防线** | `pre-push` `USER_APPROVED=1` 门禁、`commit-msg` 校验、密钥扫描 | **方案 X Agent 层门禁 (`agent_push_gate.py` + `approve_push.py`)**：POSIX `shlex` 词法分析消除文档误报、拒信内联授权、防 AI 自篡改、macOS 弹窗确认、`pre-commit` (`gitleaks`)、`doctor --hooks` 全仓一致性巡检 |
@@ -64,7 +64,7 @@
 
 ### 环境要求与安装
 
-需要 **Python 3.11+**（核心库与 Git 钩子兼容系统 Python 3.9+）与 **Git**；若使用 `baton fleet` 多 CLI 编排，支持任意终端下的 **`tmux`**（macOS / Linux 通用，推荐默认兜底）或 [`herdr-core` (`hc`)](https://github.com/Oneideals/herdr-core)。
+需要 **Python 3.11+**（核心库与 Git 钩子兼容系统 Python 3.9+）与 **Git**；`baton fleet` 多 CLI 编排支持任意终端与零额外依赖：**`hc`（`herdr-core`）→ `tmux` → 纯 Python 标准库 `pty`** 自动降级适配，无需绑定特定终端或外部二进制。
 
 ```bash
 # 1. 克隆仓库并链接 CLI
@@ -164,7 +164,7 @@ events: 14
 
 ## 4. 多 CLI 异构舰队编排（`baton fleet`）
 
-当单一模型难以同时胜任深度排查、红队挑刺与多方案编码赛马时，可用 `baton fleet`（及其斜杠技能 `/baton-fleet`）通过 **`tmux`（任意终端/SSH/Linux 通用）** 或 **`herdr-core` (`hc`)** 的后台真实交互式 PTY 并发编排 **6 大编码 CLI**（支持 `--backend auto|tmux|hc` 或环境变量 `BATON_FLEET_BACKEND`）。
+当单一模型难以同时胜任深度排查、红队挑刺与多方案编码赛马时，可用 `baton fleet`（及其斜杠技能 `/baton-fleet`）通过 **`herdr-core` (`hc`)**、**`tmux`** 或 **零依赖纯 Python `pty`** 的后台真实交互式 PTY 并发编排 **6 大编码 CLI**（支持 `--backend auto|hc|tmux|pty` 或环境变量 `BATON_FLEET_BACKEND`）。
 
 ![Baton Fleet 多 CLI 编排与写隔离](docs/assets/fleet-orchestration.svg)
 
@@ -193,8 +193,9 @@ baton fleet dispatch \
   --worker "fix-pi:pi:rw:实现最小互斥锁修复并运行 pytest tests/test_auth.py" \
   --worker "fix-omp:omp:rw:实现无锁原子替换备选方案并运行单测"
 
-# 2. 等待汇合（hc 走 OSC 7501 屏障；tmux 走 pipe-pane OSC 7501 解析 + 原子 .done.json 哨兵）
+# 2. 等待汇合（hc 走 OSC 7501 屏障；tmux/pty 走 OSC 7501 流解析 + 原子 .done.json 哨兵）
 baton fleet wait --timeout 300        # 可加 --any 在任意成员完成/阻塞时立即唤醒
+baton fleet attach audit              # 如需人工接管某活终端，直接交互接入（Ctrl+\ 脱离）
 
 # 3. 汇总有界结果（每个成员仅回传 <=1200 字摘要 + diff stat，防止主上下文膨胀）
 baton fleet collect
@@ -207,7 +208,7 @@ baton fleet send audit "redteam 指出第 88 行先解锁后写状态，请对�
 # 5. 安全采纳胜出方案（先 git apply --check 预检并备份原文件，绝不自动提交）
 baton fleet apply --pick fix-pi
 
-# 6. 清理后台终端（tmux/hc）与临时沙盒（workers/*.md 技术详单默认保留；加 --purge 全删）
+# 6. 清理后台终端（hc/tmux/pty）与临时沙盒（workers/*.md 技术详单默认保留；加 --purge 全删）
 baton fleet clean
 ```
 

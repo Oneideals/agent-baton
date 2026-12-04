@@ -1,11 +1,11 @@
 ---
 name: baton-fleet
-description: Use when the user wants to fan out tasks across multiple coding CLIs (claude, codex, agy, grok, pi, omp) in parallel, run multi-model reviews/debates, compare competing patch implementations, or orchestrate background sub-agents across any terminal (`tmux` or `hc`) and synthesize their results.
+description: Use when the user wants to fan out tasks across multiple coding CLIs (claude, codex, agy, grok, pi, omp) in parallel, run multi-model reviews/debates, compare competing patch implementations, or orchestrate background sub-agents across any terminal (`hc`, `tmux`, or zero-dependency `pty`) and synthesize their results.
 ---
 
-# Baton Fleet — Multi-CLI Orchestration & Context Linking (`tmux` / `hc` + `agent-baton`)
+# Baton Fleet — Multi-CLI Orchestration & Context Linking (`hc` / `tmux` / `pty` + `agent-baton`)
 
-Orchestrate heterogeneous coding CLIs (`claude`, `codex`, `agy`, `grok`, `pi`, `omp`) in silent background PTYs across **any terminal** (`tmux` or `herdr-core` `hc`, auto-detected via `--backend auto|tmux|hc`)—zero unwanted windows or focus stealing, live attachable/steerable at any time, APFS CoW / `git worktree` sandboxed for parallel writes, and context-linked via shared `brief.md` pointers.
+Orchestrate heterogeneous coding CLIs (`claude`, `codex`, `agy`, `grok`, `pi`, `omp`) in silent background PTYs across **any terminal** (`hc`, `tmux`, or zero-dependency stdlib `pty`, auto-detected via `--backend auto|hc|tmux|pty`)—zero unwanted windows or focus stealing, live attachable (`baton fleet attach <worker>`) and steerable (`baton fleet send`) at any time, APFS CoW / `git worktree` sandboxed for parallel writes, and context-linked via shared `brief.md` pointers.
 
 ## Role Specialization Guide
 
@@ -35,25 +35,26 @@ baton fleet dispatch \
 ```
 
 Optional runtime flags:
-- `--backend auto|tmux|hc` (or `BATON_FLEET_BACKEND`): defaults to `auto` (`hc` when inside Herdr or `hc` daemon is healthy, otherwise universal `tmux`; inside `$TMUX` without `$HC_TERMINAL_ID`, prefers `tmux`).
+- `--backend auto|hc|tmux|pty` (or `BATON_FLEET_BACKEND`): defaults to `auto` (`hc` -> `tmux` -> zero-dependency Python `pty`; inside `$TMUX` without `$HC_TERMINAL_ID`, prefers `tmux`).
 - `--split`: open side-by-side panes when running inside `tmux` or Herdr.app.
 
 ### 2. Wait until settled or blocked (`wait`)
 
-Never hand-write `sleep` polling loops. Wait via `baton fleet wait` (uses `hc` OSC 7501 barrier or `tmux` OSC 7501 stream + atomic `.done.json` sentinel):
+Never hand-write `sleep` polling loops. Wait via `baton fleet wait` (uses `hc` OSC 7501 barrier, or `tmux` / `pty` OSC 7501 stream + atomic `.done.json` sentinel):
 
 ```bash
 baton fleet wait --timeout 300
 ```
 
-- If `blocked_or_attention` is non-empty (e.g. a worker hit an auth or permission prompt), inspect its `screen_tail` or share the returned `attach_cmd` (`tmux attach -t <session>` or `hc attach <terminal>`) so the user can step in directly.
+- If `blocked_or_attention` is non-empty (e.g. a worker hit an auth or permission prompt), inspect its `screen_tail` or share `baton fleet attach <worker>` / the returned `attach_cmd` (`hc attach`, `tmux attach`, or `baton fleet attach`, detach with `ctrl+\` on `pty`/`hc`) so the user can step in directly.
 
-### 3. Gather bounded summaries & cross-examine (`collect` / `send`)
+### 3. Gather bounded summaries & cross-examine (`collect` / `send` / `attach`)
 
 ```bash
 baton fleet collect                        # <=1200-char summary + diff_stat per worker
 baton fleet collect --full audit           # read one worker's full markdown report
 baton fleet collect --diff fix-pi          # inspect exact unified patch from a ':rw:' sandbox
+baton fleet attach audit                   # peek or interactively step into a live worker PTY
 ```
 
 Need a live worker to verify another worker's claim or adjust course? Steer its warm PTY directly (zero cold-restart cost):
@@ -69,7 +70,7 @@ baton fleet send audit "redteam claims line 88 unlocks before state write — ve
    ```bash
    baton fleet apply --pick fix-pi
    ```
-3. Tear down background `tmux` / `hc` worker terminals and temporary sandboxes once done (markdown reports under `.agent-baton/fleets/<run-id>/workers/` stay preserved):
+3. Tear down background `hc` / `tmux` / `pty` worker terminals and temporary sandboxes once done (markdown reports under `.agent-baton/fleets/<run-id>/workers/` stay preserved):
    ```bash
    baton fleet clean
    ```

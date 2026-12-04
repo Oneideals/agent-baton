@@ -518,18 +518,39 @@ class FleetBackendAndOscTests(unittest.TestCase):
             fake_tmux.chmod(0o755)
             self.assertEqual(bf.resolve_backend_name("auto"), "tmux")
 
-        # 3) Explicit --on <machine> requires hc; reject on tmux
+        # 3) Explicit --on <machine> requires hc; reject on tmux and pty
         with self.assertRaises(ValueError):
             bf.resolve_backend_name("tmux", machine="gpu-box")
+        with self.assertRaises(ValueError):
+            bf.resolve_backend_name("pty", machine="gpu-box")
 
         # 4) Invalid backend name rejected
         with self.assertRaises(ValueError):
             bf.resolve_backend_name("invalid-backend")
 
-        # 5) Neither hc nor tmux available -> FileNotFoundError
+        # 5) Neither hc nor tmux available -> auto falls back to zero-dependency pty
         with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": ""}, clear=True):
+            self.assertEqual(bf.resolve_backend_name("auto"), "pty")
             with self.assertRaises(FileNotFoundError):
-                bf.resolve_backend_name("auto")
+                bf.resolve_backend_name("hc")
+            with self.assertRaises(FileNotFoundError):
+                bf.resolve_backend_name("tmux")
+
+    def test_mini_vt_screen_handles_ansi_cursor_osc_and_split_utf8(self):
+        probes = []
+        vt = bf.MiniVtScreen(rows=6, cols=40, on_osc7501_probe=lambda: probes.append(True))
+        # Split UTF-8 "中文" and OSC probe + CSI cursor moves across chunks
+        zh = "中文".encode("utf-8")
+        vt.feed(b"\x1b[2J\x1b[HLine1\r\n\x1b]7501;?\x1b\\")
+        vt.feed(b"\x1b[?2004h\x1b[2;3H" + zh[:2])
+        vt.feed(zh[2:] + b"XYZ\x1b[1D!\x1b[K")
+        self.assertEqual(len(probes), 1)
+        self.assertTrue(vt.bracketed_paste)
+        rendered = vt.render(lines=6)
+        self.assertEqual(rendered.splitlines()[0], "Line1")
+        self.assertIn("中文XY!", rendered.splitlines()[1])
+        self.assertNotIn("Z", rendered.splitlines()[1])
+        self.assertNotIn("7501", rendered)
 
 
 @unittest.skipIf(bf.__dict__.get("find_tmux_bin") is None and not os.path.exists("/opt/homebrew/bin/tmux") and not os.path.exists("/usr/bin/tmux"), "tmux not installed")
@@ -679,10 +700,11 @@ while True:
     ln = sys.stdin.readline()
     if not ln:
         break
-    if ln.strip():
+    cleaned = ln.replace("\\x1b[200~", "").replace("\\x1b[201~", "").strip()
+    if cleaned:
         emit_osc("working")
         if rpath:
-            rpath.write_text(rpath.read_text("utf-8") + f"\\nFollowup: {{ln.strip()}}\\n", "utf-8")
+            rpath.write_text(rpath.read_text("utf-8") + f"\\nFollowup: {{cleaned}}\\n", "utf-8")
         if dpath:
             dpath.write_text(json.dumps({{"status": "done", "summary": "followup ok"}}), "utf-8")
         emit_osc("idle")
@@ -916,6 +938,307 @@ while True:
         self.assertIn("Allow once?", w_data["blocked_or_attention"][0]["screen_tail"])
 
         self._cli("fleet", "clean", "--purge", "--json", extra_env={"PATH": no_hc_path})
+
+
+class PtyRealBackendTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-pty-test-")
+        self.home = pathlib.Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+        self.sock_tmp = tempfile.TemporaryDirectory(prefix="bp-", dir="/tmp")
+        self.addCleanup(self.sock_tmp.cleanup)
+        self.sock_dir = pathlib.Path(self.sock_tmp.name).resolve()
+        os.chmod(self.sock_dir, 0o700)
+        self.stub_bin = self.home / "bin"
+        self.stub_bin.mkdir()
+        self._write_stub_cli("codex", trust_prompt=True, probe_osc=True)
+        self._write_stub_cli("pi", trust_prompt=False, probe_osc=False)
+
+        py_dir = str(pathlib.Path(sys.executable).resolve().parent)
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            AGENT_BATON_HOME=str(self.home / ".agent-baton"),
+            BATON_PTY_SOCK_DIR=str(self.sock_dir),
+            BATON_TMUX_BIN="",
+            BATON_TEST="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+            PATH=f"{self.stub_bin}:{py_dir}:/usr/bin:/bin",
+        )
+        for k in ("BATON_HC_BIN", "HC_TERMINAL_ID", "TMUX", "TMUX_PANE", "BATON_FLEET_BACKEND"):
+            self.env.pop(k, None)
+
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "t@t.t")
+        self._git("config", "user.name", "Test")
+        (self.repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        (self.repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (self.repo / ".gitignore").write_text(".env\n.agent-baton/\nPROGRESS.md\n", encoding="utf-8")
+        self._git("add", "app.py", ".gitignore")
+        self._git("commit", "-qm", "init")
+        subprocess.run([str(CLI), "init", str(self.repo)], env=self.env, check=True, capture_output=True)
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.repo), *args], env=self.env, check=True, capture_output=True, text=True)
+
+    def _cli(self, *args: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], cwd=self.repo, env=env, capture_output=True, text=True)
+
+    def _write_stub_cli(self, name: str, *, trust_prompt: bool, probe_osc: bool) -> None:
+        script = f"""#!/usr/bin/env python3
+import json, os, pathlib, re, select, sys, termios, tty
+
+probe_ok = False
+if {probe_osc!r}:
+    # Probe OSC 7501 capability just like Claude Code / OMP do
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\\x1b]7501;?\\x1b\\\\")
+        sys.stdout.flush()
+        buf = ""
+        import time
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            if select.select([fd], [], [], 0.1)[0]:
+                buf += os.read(fd, 256).decode("utf-8", "ignore")
+                if "7501;?:states=" in buf:
+                    probe_ok = True
+                    break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+def emit_osc(st):
+    if {probe_osc!r} and probe_ok:
+        sys.stdout.write(f"\\x1b]7501;state={{st}}:app={name}\\x1b\\\\")
+        sys.stdout.flush()
+
+if {trust_prompt!r}:
+    sys.stdout.write("Trust this folder?\\n❯ 1. No, exit\\n  2. Yes, proceed\\n")
+    sys.stdout.flush()
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        seen = ""
+        while True:
+            b = os.read(fd, 16).decode("utf-8", "ignore")
+            seen += b
+            if "\\r" in seen or "\\n" in seen:
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+sys.stdout.write("\\x1b[?2004h")
+emit_osc("idle")
+sys.stdout.write("\\n❯ ")
+sys.stdout.flush()
+
+lines = []
+while True:
+    ln = sys.stdin.readline()
+    if not ln:
+        sys.exit(0)
+    lines.append(ln)
+    text = "".join(lines)
+    if ".done.json" in text:
+        while select.select([sys.stdin], [], [], 0.15)[0]:
+            extra = sys.stdin.readline()
+            if not extra:
+                break
+            lines.append(extra)
+        break
+
+prompt = "".join(lines)
+emit_osc("working")
+m_rep = re.search(r"to:\\s*`([^`]+)`", prompt)
+m_done = re.search(r"([/A-Za-z0-9_.-]+\\.done\\.json)", prompt)
+rpath = pathlib.Path(m_rep.group(1)) if m_rep else None
+dpath = pathlib.Path(m_done.group(1)) if m_done else None
+
+if "{name}" == "pi":
+    cwd = pathlib.Path.cwd()
+    (cwd / "app.py").write_text("def greet():\\n    return 'pty-pi-patched'\\n", encoding="utf-8")
+
+if rpath:
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    rpath.write_text(f"### PTY report from {name}\\n- probe_ok={{probe_ok}}\\n", encoding="utf-8")
+if dpath:
+    dpath.parent.mkdir(parents=True, exist_ok=True)
+    dpath.write_text(json.dumps({{"status": "done", "summary": f"{name} ok"}}), encoding="utf-8")
+
+emit_osc("idle")
+sys.stdout.write("\\n❯ ")
+sys.stdout.flush()
+
+while True:
+    ln = sys.stdin.readline()
+    if not ln:
+        break
+    cleaned = ln.replace("\\x1b[200~", "").replace("\\x1b[201~", "").strip()
+    if cleaned:
+        emit_osc("working")
+        if rpath:
+            rpath.write_text(rpath.read_text("utf-8") + f"\\nFollowup: {{cleaned}}\\n", "utf-8")
+        if dpath:
+            dpath.write_text(json.dumps({{"status": "done", "summary": "followup ok"}}), "utf-8")
+        emit_osc("idle")
+        sys.stdout.write("\\n❯ ")
+        sys.stdout.flush()
+"""
+        p = self.stub_bin / name
+        p.write_text(script, encoding="utf-8")
+        p.chmod(0o755)
+
+    def test_pty_full_lifecycle_auto_fallback_without_hc_or_tmux(self):
+        # Neither hc nor tmux available -> `auto` selects `pty`!
+        disp = self._cli(
+            "fleet", "dispatch",
+            "--goal", "Verify zero-dependency Python PtyBackend end to end",
+            "--context-file", "app.py:1-2",
+            "--worker", "audit:codex:ro:Inspect app.py",
+            "--worker", "fix:pi:rw:Patch app.py",
+            "--json",
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        manifest = json.loads(disp.stdout)
+        self.assertEqual(manifest["backend"], "pty")
+        self.assertFalse((self.home / ".config" / "herdr-core").exists())
+        for w in manifest["workers"]:
+            self.assertTrue(w["first_message"]["sent"], w["first_message"])
+            self.assertIn("baton fleet attach", w["attach_cmd"])
+            self.assertTrue(pathlib.Path(w["sock_path"]).exists())
+
+        w_res = self._cli("fleet", "wait", "--timeout", "20", "--json")
+        self.assertEqual(w_res.returncode, 0, w_res.stdout + w_res.stderr)
+        w_data = json.loads(w_res.stdout)
+        self.assertEqual(w_data["backend"], "pty")
+        self.assertTrue(w_data["all_settled"])
+
+        c_res = self._cli("fleet", "collect", "--diff", "fix", "--full", "audit", "--json")
+        self.assertEqual(c_res.returncode, 0, c_res.stderr)
+        c_data = json.loads(c_res.stdout)
+        self.assertTrue(c_data["ro_workspace_clean"])
+        audit_w = next(w for w in c_data["workers"] if w["name"] == "audit")
+        self.assertIn("probe_ok=True", audit_w["summary"])
+        fix_w = next(w for w in c_data["workers"] if w["name"] == "fix")
+        self.assertIn("pty-pi-patched", fix_w["patch"])
+
+        s_res = self._cli("fleet", "send", "audit", "Recheck line 1", "--wait", "--timeout", "15", "--json")
+        self.assertEqual(s_res.returncode, 0, s_res.stdout + s_res.stderr)
+        c2 = json.loads(self._cli("fleet", "collect", "--full", "audit", "--json").stdout)
+        audit_w2 = next(w for w in c2["workers"] if w["name"] == "audit")
+        self.assertIn("Followup: Recheck line 1", audit_w2["summary"])
+
+        ap = json.loads(self._cli("fleet", "apply", "--pick", "fix", "--json").stdout)
+        self.assertTrue(ap["applied"])
+        self.assertEqual((self.repo / "app.py").read_text("utf-8"), "def greet():\n    return 'pty-pi-patched'\n")
+
+        cl = json.loads(self._cli("fleet", "clean", "--json").stdout)
+        self.assertEqual(cl["backend"], "pty")
+        self.assertEqual(len(cl["cleaned_terminals"]), 2)
+        self.assertTrue(pathlib.Path(fix_w["report_path"]).is_file())
+        for w in manifest["workers"]:
+            self.assertFalse(pathlib.Path(w["sock_path"]).exists())
+
+    def test_pty_attach_interactive_tty_and_ctrl_backslash_detach(self):
+        import pty, select, time
+        omp = self.stub_bin / "omp"
+        omp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stdout.write('\\nREADY_FOR_ATTACH> '); sys.stdout.flush()\n"
+            "for ln in sys.stdin:\n"
+            "    s = ln.strip()\n"
+            "    if s:\n"
+            "        sys.stdout.write(f'ATTACH_ECHO:{s}\\n'); sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        omp.chmod(0o755)
+
+        disp = self._cli(
+            "fleet", "dispatch", "--backend", "pty",
+            "--goal", "Attach interactive test",
+            "--worker", "term:omp:ro:Wait for attach",
+            "--json",
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf = json.loads(disp.stdout)
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                [str(CLI), "fleet", "attach", "--project", str(self.repo), "term"],
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                cwd=self.repo, env=self.env, close_fds=True, start_new_session=True,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+
+            def read_until(needle: bytes, timeout: float = 5.0) -> bytes:
+                buf = b""
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    if select.select([master_fd], [], [], 0.1)[0]:
+                        chunk = os.read(master_fd, 4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        if needle in buf:
+                            return buf
+                return buf
+
+            screen_out = read_until(b"READY_FOR_ATTACH>")
+            self.assertIn(b"READY_FOR_ATTACH>", screen_out)
+
+            os.write(master_fd, b"hello_from_user\r")
+            echoed = read_until(b"ATTACH_ECHO:hello_from_user")
+            self.assertIn(b"ATTACH_ECHO:hello_from_user", echoed)
+
+            # Detach with Ctrl+\ (0x1c) — attach exits 0, worker stays live!
+            os.write(master_fd, b"\x1c")
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 0)
+        finally:
+            if slave_fd >= 0:
+                os.close(slave_fd)
+            os.close(master_fd)
+
+        # Worker MUST still be alive after detach and accept follow-up `send`!
+        s_res = self._cli("fleet", "send", "term", "still_alive_after_detach", "--json")
+        self.assertEqual(s_res.returncode, 0, s_res.stdout + s_res.stderr)
+        time.sleep(0.3)
+        c_res = json.loads(self._cli("fleet", "collect", "--full", "term", "--json").stdout)
+        self.assertIn("ATTACH_ECHO:still_alive_after_detach", c_res["workers"][0]["summary"])
+        self._cli("fleet", "clean", "--purge", "--json")
+
+    def test_pty_blocked_and_mid_dispatch_rollback(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, self.env):
+            fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+            orig_spawn = bf.PtyBackend.spawn_worker
+            calls = {"n": 0}
+            def boom_second(self_b, *a, **kw):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("simulated pty failure")
+                return orig_spawn(self_b, *a, **kw)
+            with mock.patch.object(bf.PtyBackend, "spawn_worker", boom_second):
+                with self.assertRaises(RuntimeError):
+                    fm.dispatch(
+                        self.repo, goal="pty rollback", backend="pty",
+                        worker_specs=["w1:codex:ro:ok", "w2:pi:rw:boom"],
+                    )
+        self.assertEqual(list(self.sock_dir.glob("*.sock")), [])
+        self.assertEqual(list((self.repo / ".agent-baton" / "fleets").glob("fl-*")), [])
 
 
 if __name__ == "__main__":
