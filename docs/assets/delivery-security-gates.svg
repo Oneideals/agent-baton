@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="Three-Stage Delivery Lifecycle and Scheme X Security Gates">
+  <defs>
+    <linearGradient id="secBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090D18"/>
+      <stop offset="100%" stop-color="#131628"/>
+    </linearGradient>
+    <marker id="secArrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="secArrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#FBBF24"/>
+    </marker>
+    <marker id="secArrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="580" rx="16" fill="url(#secBg)" stroke="#233046" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" fill="#F8FAFC" font-size="22" font-weight="800" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif">三阶段交付闭环与方案 X 四层物理防抢跑门禁</text>
+  <text x="36" y="64" fill="#94A3B8" font-size="13" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">本地双模式快照防后悔 → 人类实测验收 → 物理隔离授权 + 五段式结构化发版（彻底封堵 AI 自行拼凑授权串绕过）</text>
+
+  <!-- TOP SECTION: Three Delivery Phases -->
+  <g transform="translate(36, 86)">
+    <!-- Phase 1 -->
+    <g transform="translate(0, 0)">
+      <rect x="0" y="0" width="338" height="176" rx="12" fill="#101C32" stroke="#38BDF8" stroke-width="1.3"/>
+      <rect x="14" y="12" width="150" height="22" rx="5" fill="#0F2C47"/>
+      <text x="24" y="27" fill="#7DD3FC" font-size="11" font-weight="700" font-family="'SF Mono', Menlo, monospace">PHASE 1 · 登记租约</text>
+      <text x="16" y="56" fill="#F8FAFC" font-size="14" font-weight="700" font-family="'SF Mono', Menlo, monospace">baton start --file ...</text>
+      <text x="16" y="80" fill="#CBD5E1" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 文件路径重叠直接拒绝冲突工具</text>
+      <text x="16" y="100" fill="#CBD5E1" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 声明 --intent (read/write/delete/generate)</text>
+      <text x="16" y="120" fill="#CBD5E1" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• PreToolUse 写前守卫 &amp; PostToolUse 漂移告警</text>
+      <text x="16" y="148" fill="#93C5FD" font-size="11" font-family="'SF Mono', Menlo, monospace">长任务续期: baton heartbeat (4h TTL)</text>
+    </g>
+
+    <line x1="338" y1="88" x2="386" y2="88" stroke="#38BDF8" stroke-width="2" marker-end="url(#secArrowCyan)"/>
+
+    <!-- Phase 2 -->
+    <g transform="translate(390, 0)">
+      <rect x="0" y="0" width="352" height="176" rx="12" fill="#1F190F" stroke="#F59E0B" stroke-width="1.3"/>
+      <rect x="14" y="12" width="188" height="22" rx="5" fill="#451A03"/>
+      <text x="24" y="27" fill="#FDE68A" font-size="11" font-weight="700" font-family="'SF Mono', Menlo, monospace">PHASE 2 · 双模式快照与释放</text>
+      <text x="16" y="56" fill="#F8FAFC" font-size="14" font-weight="700" font-family="'SF Mono', Menlo, monospace">checkpoint + finish (不推送)</text>
+      <text x="16" y="80" fill="#CBD5E1" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• commit 模式：生成 wip(scope): 本地提交</text>
+      <text x="16" y="100" fill="#FDE68A" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• ref 模式：写入 refs/baton/checkpoints/*（不碰 HEAD）</text>
+      <text x="16" y="120" fill="#CBD5E1" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 必输出【📌 版本快照与回滚卡片】等待验收</text>
+      <text x="16" y="148" fill="#FBBF24" font-size="10" font-family="'SF Mono', Menlo, monospace">回滚: baton rollback [N|--commit|--checkpoint|--file]</text>
+    </g>
+
+    <line x1="742" y1="88" x2="790" y2="88" stroke="#FBBF24" stroke-width="2" marker-end="url(#secArrowAmber)"/>
+
+    <!-- Phase 3 -->
+    <g transform="translate(794, 0)">
+      <rect x="0" y="0" width="334" height="176" rx="12" fill="#0D2220" stroke="#10B981" stroke-width="1.3"/>
+      <rect x="14" y="12" width="186" height="22" rx="5" fill="#064E3B"/>
+      <text x="24" y="27" fill="#6EE7B7" font-size="11" font-weight="700" font-family="'SF Mono', Menlo, monospace">PHASE 3 · 验收通过后发版</text>
+      <text x="16" y="56" fill="#F8FAFC" font-size="13.5" font-weight="700" font-family="'SF Mono', Menlo, monospace">USER_APPROVED=1 baton sync-git</text>
+      <text x="16" y="80" fill="#CBD5E1" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 租约已在 Phase 2 释放，发版走 sync-git</text>
+      <text x="16" y="100" fill="#CBD5E1" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 默认保留多轮提交历史，--squash 可选压缩</text>
+      <text x="16" y="120" fill="#A7F3D0" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 自动生成五段式规范正文，剔除投影与署名</text>
+      <text x="16" y="148" fill="#6EE7B7" font-size="11" font-family="'SF Mono', Menlo, monospace">含: --root-cause / --release-note / --file-note</text>
+    </g>
+  </g>
+
+  <!-- BOTTOM SECTION: 4-Layer Security Defense-in-Depth -->
+  <g transform="translate(36, 286)">
+    <rect x="0" y="0" width="1128" height="266" rx="14" fill="#18121E" stroke="#F43F5E" stroke-width="1.3"/>
+    <rect x="16" y="14" width="290" height="24" rx="6" fill="#4C0519"/>
+    <text x="26" y="30" fill="#FECDD3" font-size="11.5" font-weight="700" font-family="'SF Mono', Menlo, monospace">DEFENSE IN DEPTH · 方案 X 四层物理防线</text>
+    <text x="324" y="30" fill="#FDA4AF" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">仅 BATON_TEST=1 为测试旁路 · 严禁模型自签授权或篡改门禁文件</text>
+
+    <!-- Layer 1: Agent PreToolUse Gate -->
+    <g transform="translate(16, 52)">
+      <rect x="0" y="0" width="266" height="196" rx="10" fill="#251320" stroke="#FB7185" stroke-width="1.3"/>
+      <text x="12" y="24" fill="#FDA4AF" font-size="13" font-weight="800" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">1. Agent 层门禁 (方案 X)</text>
+      <text x="12" y="42" fill="#94A3B8" font-size="10.5" font-family="'SF Mono', Menlo, monospace">hooks/agent_push_gate.py</text>
+      <text x="12" y="66" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• POSIX shlex 词法拆解：解包</text>
+      <text x="12" y="82" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">  env/sh -c/$(...)，不误报文档引号</text>
+      <text x="12" y="102" fill="#FECDD3" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 不信任内联 USER_APPROVED=1！</text>
+      <text x="12" y="122" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 仅认 approve_push.py 精确</text>
+      <text x="12" y="138" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">  Repo+HEAD 票据或 macOS 弹窗点击</text>
+      <text x="12" y="158" fill="#FCA5A5" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 拦截 Write/Edit 篡改门禁与配置</text>
+      <text x="12" y="180" fill="#FDE68A" font-size="10.5" font-family="'SF Mono', Menlo, monospace">物理人机确认 → exit 2 硬阻断</text>
+    </g>
+
+    <!-- Layer 2: Pre-Commit Secret Shield -->
+    <g transform="translate(296, 52)">
+      <rect x="0" y="0" width="262" height="196" rx="10" fill="#162033" stroke="#FBBF24" stroke-opacity="0.7"/>
+      <text x="12" y="24" fill="#FDE68A" font-size="13" font-weight="800" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">2. 暂存密钥与投影隔离</text>
+      <text x="12" y="42" fill="#94A3B8" font-size="10.5" font-family="'SF Mono', Menlo, monospace">hooks/pre-commit + core</text>
+      <text x="12" y="66" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• gitleaks protect --staged 扫描</text>
+      <text x="12" y="86" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 自动剔除 .env / *.pem / .claude/</text>
+      <text x="12" y="106" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 剥离 PROGRESS.md / .agent-baton/</text>
+      <text x="12" y="126" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• Diff 深度正则拦截 API Key / JWT</text>
+      <text x="12" y="146" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 中止后无损恢复用户原暂存区</text>
+      <text x="12" y="180" fill="#93C5FD" font-size="10.5" font-family="'SF Mono', Menlo, monospace">不阻断 *.env.example 占位模板</text>
+    </g>
+
+    <!-- Layer 3: Commit-Msg 5-Section Linter -->
+    <g transform="translate(572, 52)">
+      <rect x="0" y="0" width="266" height="196" rx="10" fill="#162033" stroke="#A78BFA" stroke-opacity="0.7"/>
+      <text x="12" y="24" fill="#DDD6FE" font-size="13" font-weight="800" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">3. 五段式提交规范门禁</text>
+      <text x="12" y="42" fill="#94A3B8" font-size="10.5" font-family="'SF Mono', Menlo, monospace">hooks/commit-msg &amp; commit_msg_lint.py</text>
+      <text x="12" y="66" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 强制正文 5 大标题缺一不可</text>
+      <text x="12" y="86" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 第 2 段必含 🔴现象 🔍根因 💡方案</text>
+      <text x="12" y="106" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 第 3 段严禁出现 hooks/tests/pytest</text>
+      <text x="12" y="126" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 拒收 U+FFFD 乱码与智能体署名</text>
+      <text x="12" y="146" fill="#6EE7B7" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 豁免 wip / checkpoint / Merge</text>
+      <text x="12" y="180" fill="#C4B5FD" font-size="10.5" font-family="'SF Mono', Menlo, monospace">兼容系统 Python 3.9+ 零依赖</text>
+    </g>
+
+    <!-- Layer 4: Transport Pre-Push & Drift Audit -->
+    <g transform="translate(852, 52)">
+      <rect x="0" y="0" width="260" height="196" rx="10" fill="#132229" stroke="#34D399" stroke-opacity="0.7"/>
+      <text x="12" y="24" fill="#6EE7B7" font-size="13" font-weight="800" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">4. 传输层拦截与全机巡检</text>
+      <text x="12" y="42" fill="#94A3B8" font-size="10.5" font-family="'SF Mono', Menlo, monospace">hooks/pre-push + doctor --hooks</text>
+      <text x="12" y="66" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 传输层拦截未授权代码推送</text>
+      <text x="12" y="86" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 仅 chore(baton): 投影提交豁免</text>
+      <text x="12" y="106" fill="#E2E8F0" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• baton doctor --hooks 全仓巡检</text>
+      <text x="12" y="126" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">  识别 ok / drift / shadowed(stale)</text>
+      <text x="12" y="146" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• baton doctor --security 权限审计</text>
+      <text x="12" y="180" fill="#34D399" font-size="10.5" font-family="'SF Mono', Menlo, monospace">全机多仓库与 Worktree 钩子一致</text>
+    </g>
+  </g>
+</svg>
