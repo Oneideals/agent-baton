@@ -25,6 +25,7 @@ from baton_core import (
     parse_ts,
     validate_release_note,
 )
+from baton_fleet import FleetManager
 
 
 def store() -> Store:
@@ -531,6 +532,62 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--project-keep-days", type=int, default=7, help="archive heartbeats older than N days in every registered project (0 = off)")
     x = sub.add_parser("migrate")
     add_project_arg(x, "path")
+
+    fl = sub.add_parser("fleet", help="multi-CLI orchestration & context linking over herdr-core (hc)")
+    fl_sub = fl.add_subparsers(dest="fleet_cmd", required=True)
+
+    x = fl_sub.add_parser("dispatch", help="fan out multiple heterogeneous CLI workers in background hc PTYs")
+    add_project_arg(x)
+    x.add_argument("--goal", required=True, type=summary_arg, help="overall mission goal shared across all workers")
+    x.add_argument("--worker", action="append", default=[], required=True, help="'<cli>:<ro|rw>:<task>' or '<name>:<cli>:<ro|rw>:<task>' (repeatable)")
+    x.add_argument("--context-file", action="append", default=[], help="key file or file:line pointer added to shared brief.md (repeatable)")
+    x.add_argument("--note", action="append", default=[], help="explicit constraint or background note added to brief.md (repeatable)")
+    x.add_argument("--isolation", choices=["auto", "cow", "worktree"], default="auto", help="sandbox isolation for ':rw:' workers (default: auto = APFS CoW cp -cR)")
+    x.add_argument("--on", dest="machine", help="run read-only workers on a remote hc machine")
+    x.add_argument("--split", action="store_true", help="also split panes in Herdr.app (default: silent background PTYs)")
+    x.add_argument("--tool", default="fleet", type=canon_tool_name)
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("wait", help="event-driven wait on fleet workers via hc (--children all|any)")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--any", dest="any_worker", action="store_true", help="wake as soon as any worker finishes or blocks")
+    x.add_argument("--timeout", type=int, default=300, help="check-in timeout in seconds (default: 300)")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("collect", help="gather bounded summaries and sandbox diff stats from workers")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--full", dest="full_worker", default=None, help="worker name (or 'all') to include full un-truncated report")
+    x.add_argument("--diff", dest="diff_worker", default=None, help="worker name (or 'all') to include full sandbox patch")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("send", help="steer or follow up with a live worker in its interactive PTY")
+    add_project_arg(x)
+    x.add_argument("worker", help="worker name (e.g. w1-codex)")
+    x.add_argument("message", type=summary_arg, help="follow-up prompt or mid-turn steering instruction")
+    x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--wait", action="store_true", help="wait for the turn started by this message to settle")
+    x.add_argument("--timeout", type=int, default=180)
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("apply", help="safely apply a ':rw:' worker's sandbox patch to the main working tree")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--pick", required=True, help="winning ':rw:' worker name whose patch to apply")
+    x.add_argument("--tool", default="fleet", type=canon_tool_name)
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("clean", help="kill/remove background hc worker terminals and delete sandboxes")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--purge", action="store_true", help="also delete saved brief.md and worker markdown reports")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("list", help="list recent fleet runs in this project")
+    add_project_arg(x)
+    x.add_argument("--limit", type=int, default=15)
+    x.add_argument("--json", action="store_true")
 
     args = p.parse_args(argv)
     st = store()
@@ -1183,6 +1240,77 @@ def main(argv: List[str] = None) -> int:
         elif args.command == "migrate":
             root = st.register_project(pathlib.Path(args.path))
             print(migrate_markdown(root, st))
+        elif args.command == "fleet":
+            fm = FleetManager(st)
+            proj = pathlib.Path(args.project)
+            if args.fleet_cmd == "dispatch":
+                res = fm.dispatch(
+                    proj,
+                    goal=args.goal,
+                    worker_specs=args.worker,
+                    context_files=args.context_file,
+                    notes=args.note,
+                    isolation=args.isolation,
+                    machine=args.machine,
+                    split=args.split,
+                    tool=args.tool,
+                )
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"fleet dispatched: {res['run_id']} (parent={res['parent_terminal']}, brief={res['brief_path']})")
+                    for w in res["workers"]:
+                        print(f"  - {w['name']:<14} [{w['agent']}:{w['mode']}] terminal={w['terminal']} iso={w['isolation']} -> {w['report_path']}")
+            elif args.fleet_cmd == "wait":
+                res = fm.wait(proj, args.run_id, any_worker=args.any_worker, timeout=args.timeout)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"fleet {res['run_id']}: all_settled={res['all_settled']}")
+                    for w in res["workers"]:
+                        flag = " [DELIVERY_FAILED]" if w.get("delivery_failed") else ""
+                        rep = "report=yes" if w["report_exists"] else "report=pending"
+                        print(f"  - {w['name']:<14} [{w['agent']}:{w['mode']}] terminal={w['terminal']} status={w['live_status']} ({rep}){flag}")
+                    for blk in res["blocked_or_attention"]:
+                        print(f"\n[ATTENTION] {blk['name']} ({blk['terminal']}) status={blk['status']}:")
+                        if blk.get("screen_tail"):
+                            print(blk["screen_tail"])
+            elif args.fleet_cmd == "collect":
+                res = fm.collect(proj, args.run_id, full_worker=args.full_worker, diff_worker=args.diff_worker)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"# Fleet Summary: {res['run_id']} — {res['goal']}")
+                    if not res["ro_workspace_clean"]:
+                        print(f"WARNING: unexpected main-workspace changes detected: {res['ro_unexpected_edits']}")
+                    for w in res["workers"]:
+                        print(f"\n## {w['name']} [{w['agent']}:{w['mode']}] (terminal={w['terminal']}, status={w['status']}, source={w['source']})")
+                        if w["diff_stat"]:
+                            print(f"Diff stat:\n{w['diff_stat']}\n")
+                        print(w["summary"] or "(empty)")
+                        if w.get("patch"):
+                            print(f"\n```diff\n{w['patch']}```")
+            elif args.fleet_cmd == "send":
+                res = fm.send_to_worker(proj, args.worker, args.message, run_id=args.run_id, wait_turn=args.wait, timeout=args.timeout)
+                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"sent to {res['worker']} ({res['terminal']})")
+            elif args.fleet_cmd == "apply":
+                res = fm.apply_worker(proj, args.pick, run_id=args.run_id, tool=args.tool)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                elif res.get("applied"):
+                    print(f"applied {res['worker']} ({res['agent']}) to working tree: {', '.join(res['files'])}")
+                else:
+                    print(res.get("message", "no changes applied"))
+            elif args.fleet_cmd == "clean":
+                res = fm.clean(proj, args.run_id, purge_reports=args.purge)
+                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"cleaned {res['run_id']} ({len(res['cleaned_terminals'])} terminals removed; reports_preserved={res['reports_preserved']})")
+            elif args.fleet_cmd == "list":
+                rows = fm.list_runs(proj, limit=args.limit)
+                if args.json:
+                    print(json.dumps(rows, ensure_ascii=False, indent=2))
+                else:
+                    for r in rows:
+                        print(f"{r['run_id']}  [{r['status']}]  {r['created_at']}  workers={','.join(r['workers'])}  goal={r['goal']}")
         return 0
     except (ValueError, ActiveLeaseError, FileNotFoundError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

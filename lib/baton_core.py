@@ -26,7 +26,7 @@ except ImportError:
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
-EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup", "handoff_dismiss", "lease_drift"}
+EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup", "handoff_dismiss", "lease_drift", "fleet_dispatch", "fleet_apply"}
 ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
@@ -3498,6 +3498,9 @@ class Store:
             "handoff": "接力信封",
             "pickup": "接力认领",
             "lease_drift": "租约漂移",
+            "handoff_dismiss": "接力撤销",
+            "fleet_dispatch": "舰队派发",
+            "fleet_apply": "舰队合入",
         }
         for scope, events in sorted(grouped.items()):
             lines.extend([f"## {scope}", ""])
@@ -3985,6 +3988,8 @@ class Store:
                 (home / ".codex", "skills"),
                 (home / ".gemini" / "config", "skills"),
                 (home / ".gemini" / "antigravity-cli", "skills"),
+                (home / ".pi" / "agent", "skills"),
+                (home / ".omp", "skills"),
             ):
                 if agent_root.is_dir():
                     skill_dirs.append(agent_root / rel)

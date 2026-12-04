@@ -138,6 +138,15 @@ class AgentPushGateSchemeXTests(unittest.TestCase):
         self.assertEqual(self._run("git status"), 0)
         self.assertEqual(self._run("osascript -e '1+1'"), 0)
         self.assertEqual(self._run("baton sync-git . --no-push"), 0)
+        # Quoted mentions of "git push" in commit messages, grep, echo, or baton fleet goals must NEVER false-positive!
+        self.assertEqual(self._run('git commit -m "fix git push gate"'), 0)
+        self.assertEqual(self._run('baton fleet dispatch --goal "review git push logic" --worker "codex:ro:inspect hooks"'), 0)
+        self.assertEqual(self._run('grep -rn "git push" hooks/'), 0)
+        self.assertEqual(self._run('echo "never run git push without approval"'), 0)
+        # Whereas subshell / eval / command-substitution pushes MUST still be blocked!
+        self.assertEqual(self._run('sh -c "git push origin main"'), 2)
+        self.assertEqual(self._run('eval "git push"'), 2)
+        self.assertEqual(self._run('echo "$(git push)"'), 2)
         res = self._run_payload({
             "tool_name": "Write",
             "tool_input": {"file_path": str(self.repo / "src.py"), "content": "x = 1\n"},

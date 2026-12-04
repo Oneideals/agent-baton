@@ -127,7 +127,7 @@ class InstallerTests(unittest.TestCase):
             self.home / ".codex" / "skills",
             self.home / ".gemini" / "antigravity-cli" / "skills",
         ):
-            for skill in ("baton-handoff", "baton-resume"):
+            for skill in ("baton-fleet", "baton-handoff", "baton-resume"):
                 link = base / skill
                 self.assertTrue(link.is_symlink(), f"missing skill symlink {link}")
                 self.assertTrue((link / "SKILL.md").is_file(), f"missing SKILL.md via {link}")
@@ -149,7 +149,8 @@ class InstallerTests(unittest.TestCase):
         forced = self.run_cli("install", "--project", "--skills", "--force")
         self.assertEqual(forced.returncode, 0, forced.stderr)
         payload = json.loads(forced.stdout)
-        self.assertEqual(len(payload["skills"]), 2)
+        self.assertEqual(len(payload["skills"]), 3)
+        self.assertTrue((self.repo / ".agents" / "skills" / "baton-fleet").is_symlink())
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-handoff").is_symlink())
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-resume").is_symlink())
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-handoff.bak").is_dir())
