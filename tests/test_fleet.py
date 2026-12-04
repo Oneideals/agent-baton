@@ -414,6 +414,509 @@ class BatonFleetTests(unittest.TestCase):
             })
             self.assertTrue(live2[0]["settled"])
 
+    def test_legacy_manifest_without_backend_field_defaults_to_hc(self):
+        rdir = self.repo / ".agent-baton" / "fleets" / "fl-legacy-01"
+        (rdir / "workers").mkdir(parents=True, exist_ok=True)
+        rpath = rdir / "workers" / "w1.md"
+        rpath.write_text("legacy report body\n", encoding="utf-8")
+        (rdir / "manifest.json").write_text(json.dumps({
+            "run_id": "fl-legacy-01",
+            "project": str(self.repo),
+            "goal": "legacy test",
+            "created_at": "2026-12-04T00:00:00Z",
+            "status": "running",
+            "parent_terminal": "t99",
+            "owned_coordinator": False,
+            "brief_path": str(rdir / "brief.md"),
+            "pre_porcelain": [],
+            "workers": [{
+                "name": "w1", "agent": "codex", "mode": "ro", "task": "check",
+                "terminal": "t1", "report_path": str(rpath),
+                "boot_turn": 0, "first_message": {"sent": True},
+            }],
+        }), encoding="utf-8")
+        (self.repo / ".agent-baton" / "fleets" / "latest").write_text("fl-legacy-01\n", encoding="utf-8")
+        self.hc_state.write_text(json.dumps({
+            "seq": 1,
+            "terms": {"t1": {"address": "t1", "name": "w1", "state": "live", "turn": 1, "status": {"state": "done"}}},
+            "sent": [],
+        }), encoding="utf-8")
+
+        col = self._cli("fleet", "collect", "--json")
+        self.assertEqual(col.returncode, 0, col.stderr)
+        data = json.loads(col.stdout)
+        self.assertEqual(data["backend"], "hc")
+        self.assertEqual(data["workers"][0]["summary"], "legacy report body")
+
+
+class FleetBackendAndOscTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-backend-test-")
+        self.home = pathlib.Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_osc7501_log_parser_tracks_states_turns_subrecords_and_base64_msg(self):
+        import base64
+        msg_b64 = base64.b64encode(b"Need API token").decode("ascii")
+        raw_blocked = (
+            b"\x1b]7501;?\x1b\\"
+            b"booting...\r\n"
+            b"\x1b]7501;state=idle:app=omp\x1b\\"
+            b"\x1b]7501;state=working:app=omp\x1b\\"
+            b"\x1b]7501;id=sub1:state=idle\x07"  # sub-record must NOT end root working turn!
+            b"\x1b]7501;state=idle:app=omp\x1b\\"  # turn -> 1
+            b"\x1b]7501;state=working:app=omp\x1b\\"
+            + f"\x1b]7501;state=blocked:kind=auth:msg={msg_b64}\x07".encode("ascii")  # leaves working -> turn 2
+        )
+        parsed_blk = bf.parse_osc7501_bytes(raw_blocked)
+        self.assertTrue(parsed_blk["has_osc7501"])
+        self.assertEqual(parsed_blk["state"], "blocked")
+        self.assertEqual(parsed_blk["turn"], 2)
+        self.assertEqual(parsed_blk["kind"], "auth")
+        self.assertEqual(parsed_blk["msg"], "Need API token")
+
+        # Subsequent transition to `done` clears transient blocked `kind`/`msg`
+        parsed_done = bf.parse_osc7501_bytes(raw_blocked + b"\x1b]7501;state=done:app=omp\x1b\\")
+        self.assertEqual(parsed_done["state"], "done")
+        self.assertEqual(parsed_done["turn"], 2)
+        self.assertIsNone(parsed_done["kind"])
+        self.assertIsNone(parsed_done["msg"])
+
+        # Query-only stream must NOT pretend OSC 7501 is active
+        q_only = bf.parse_osc7501_bytes(b"\x1b]7501;?\x1b\\hello\r\n")
+        self.assertFalse(q_only["has_osc7501"])
+        self.assertIsNone(q_only["state"])
+        self.assertEqual(q_only["turn"], 0)
+
+    def test_resolve_backend_auto_fallback_and_validation(self):
+        from unittest import mock
+
+        # 1) No hc on system, tmux present -> auto selects tmux
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": ""}, clear=False):
+            os.environ.pop("BATON_HC_BIN", None)
+            os.environ.pop("HC_TERMINAL_ID", None)
+            os.environ.pop("TMUX", None)
+            os.environ.pop("BATON_FLEET_BACKEND", None)
+            fake_tmux = self.home / "tmux"
+            fake_tmux.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_tmux.chmod(0o755)
+            with mock.patch.dict(os.environ, {"BATON_TMUX_BIN": str(fake_tmux)}):
+                self.assertEqual(bf.resolve_backend_name("auto"), "tmux")
+
+        # 2) Inside TMUX without HC_TERMINAL_ID/BATON_HC_BIN -> prefers tmux even if hc exists
+        fake_hc = self.home / "hc"
+        fake_hc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_hc.chmod(0o755)
+        env_in_tmux = {
+            "HOME": str(self.home),
+            "PATH": str(self.home),
+            "TMUX": "/tmp/tmux-501/default,123,0",
+        }
+        with mock.patch.dict(os.environ, env_in_tmux, clear=True):
+            fake_tmux = self.home / "tmux"
+            fake_tmux.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_tmux.chmod(0o755)
+            self.assertEqual(bf.resolve_backend_name("auto"), "tmux")
+
+        # 3) Explicit --on <machine> requires hc; reject on tmux
+        with self.assertRaises(ValueError):
+            bf.resolve_backend_name("tmux", machine="gpu-box")
+
+        # 4) Invalid backend name rejected
+        with self.assertRaises(ValueError):
+            bf.resolve_backend_name("invalid-backend")
+
+        # 5) Neither hc nor tmux available -> FileNotFoundError
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": ""}, clear=True):
+            with self.assertRaises(FileNotFoundError):
+                bf.resolve_backend_name("auto")
+
+
+@unittest.skipIf(bf.__dict__.get("find_tmux_bin") is None and not os.path.exists("/opt/homebrew/bin/tmux") and not os.path.exists("/usr/bin/tmux"), "tmux not installed")
+class TmuxRealBackendTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import shutil
+        if not (shutil.which("tmux") or pathlib.Path("/opt/homebrew/bin/tmux").exists()):
+            self.skipTest("tmux not installed")
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-tmux-test-")
+        self.home = pathlib.Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+        self.sock = f"baton-test-{os.getpid()}-{id(self)}"
+        self.tmux_bin = shutil.which("tmux") or "/opt/homebrew/bin/tmux"
+        self.addCleanup(self._kill_test_tmux)
+
+        # Create stub executable CLIs in self.home/bin (each launches a small interactive Python worker)
+        self.stub_bin = self.home / "bin"
+        self.stub_bin.mkdir()
+        self._write_stub_cli("codex", trust_prompt=True, use_osc=True)
+        self._write_stub_cli("pi", trust_prompt=False, use_osc=False)
+
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            AGENT_BATON_HOME=str(self.home / ".agent-baton"),
+            BATON_TMUX_SOCKET=self.sock,
+            BATON_TEST="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+            PATH=f"{self.stub_bin}:{os.environ.get('PATH', '')}",
+        )
+        for k in ("BATON_HC_BIN", "HC_TERMINAL_ID", "TMUX", "TMUX_PANE", "BATON_FLEET_BACKEND"):
+            self.env.pop(k, None)
+
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "t@t.t")
+        self._git("config", "user.name", "Test")
+        (self.repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        (self.repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (self.repo / ".gitignore").write_text(".env\n.agent-baton/\nPROGRESS.md\n", encoding="utf-8")
+        self._git("add", "app.py", ".gitignore")
+        self._git("commit", "-qm", "init")
+        subprocess.run([str(CLI), "init", str(self.repo)], env=self.env, check=True, capture_output=True)
+
+    def _kill_test_tmux(self) -> None:
+        subprocess.run([self.tmux_bin, "-L", self.sock, "kill-server"], capture_output=True)
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.repo), *args], env=self.env, check=True, capture_output=True, text=True)
+
+    def _cli(self, *args: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], cwd=self.repo, env=env, capture_output=True, text=True)
+
+    def _write_stub_cli(self, name: str, *, trust_prompt: bool, use_osc: bool) -> None:
+        script = f"""#!/usr/bin/env python3
+import json, os, pathlib, re, sys, termios, tty
+
+def emit_osc(st):
+    if {use_osc!r}:
+        sys.stdout.write(f"\\x1b]7501;state={{st}}:app={name}\\x1b\\\\")
+        sys.stdout.flush()
+
+def read_prompt_line():
+    # Read full pasted prompt until Enter/CR
+    buf = []
+    while True:
+        ch = sys.stdin.readline()
+        if not ch:
+            return "".join(buf)
+        buf.append(ch)
+        joined = "".join(buf)
+        if "BATON_FOLLOWUP" in joined or ("Write your full detailed report" in joined and ("done.json" in joined or "brief.md" in joined)):
+            # Drain short burst if multi-line
+            if ch.endswith("\\n"):
+                if "BATON_FOLLOWUP" in joined or joined.rstrip().endswith("'") or joined.rstrip().endswith('"') or "done" in ch:
+                    return joined
+
+if {trust_prompt!r}:
+    sys.stdout.write("Do you trust the files in this folder?\\n❯ 1. No, exit\\n  2. Yes, proceed\\n")
+    sys.stdout.flush()
+    # Read arrow-down + enter in cbreak mode
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        seen = ""
+        while True:
+            b = os.read(fd, 16).decode("utf-8", "ignore")
+            seen += b
+            if "\\r" in seen or "\\n" in seen:
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+emit_osc("idle")
+sys.stdout.write("\\n❯ ")
+sys.stdout.flush()
+
+# Turn 1: wait for dispatched prompt
+lines = []
+while True:
+    ln = sys.stdin.readline()
+    if not ln:
+        sys.exit(0)
+    lines.append(ln)
+    text = "".join(lines)
+    if "done_path" in text or ".done.json" in text:
+        # Read remaining queued prompt lines briefly
+        import select
+        while select.select([sys.stdin], [], [], 0.15)[0]:
+            extra = sys.stdin.readline()
+            if not extra:
+                break
+            lines.append(extra)
+        break
+
+prompt = "".join(lines)
+emit_osc("working")
+m_rep = re.search(r"to:\\s*`([^`]+)`", prompt)
+m_done = re.search(r"([/A-Za-z0-9_.-]+\\.done\\.json)", prompt)
+rpath = pathlib.Path(m_rep.group(1)) if m_rep else None
+dpath = pathlib.Path(m_done.group(1)) if m_done else None
+
+if "{name}" == "pi":
+    cwd = pathlib.Path.cwd()
+    (cwd / "app.py").write_text("def greet():\\n    return 'tmux-pi-patched'\\n", encoding="utf-8")
+
+if rpath:
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    rpath.write_text(f"### Tmux report from {name}\\n- cwd={{os.getcwd()}}\\n", encoding="utf-8")
+if dpath:
+    dpath.parent.mkdir(parents=True, exist_ok=True)
+    dpath.write_text(json.dumps({{"status": "done", "summary": f"{name} ok"}}), encoding="utf-8")
+
+emit_osc("idle")
+sys.stdout.write("\\n❯ ")
+sys.stdout.flush()
+
+# Turn 2: wait for optional follow-up send
+while True:
+    ln = sys.stdin.readline()
+    if not ln:
+        break
+    if ln.strip():
+        emit_osc("working")
+        if rpath:
+            rpath.write_text(rpath.read_text("utf-8") + f"\\nFollowup: {{ln.strip()}}\\n", "utf-8")
+        if dpath:
+            dpath.write_text(json.dumps({{"status": "done", "summary": "followup ok"}}), "utf-8")
+        emit_osc("idle")
+        sys.stdout.write("\\n❯ ")
+        sys.stdout.flush()
+"""
+        p = self.stub_bin / name
+        p.write_text(script, encoding="utf-8")
+        p.chmod(0o755)
+
+    def test_tmux_full_lifecycle_without_herdr_core(self):
+        # Ensure `hc` is NOT touched and `~/.config/herdr-core` is NOT created!
+        disp = self._cli(
+            "fleet", "dispatch",
+            "--backend", "tmux",
+            "--goal", "Verify universal tmux backend end to end",
+            "--context-file", "app.py:1-2",
+            "--worker", "audit:codex:ro:Inspect app.py",
+            "--worker", "fix:pi:rw:Patch app.py",
+            "--json",
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        manifest = json.loads(disp.stdout)
+        self.assertEqual(manifest["backend"], "tmux")
+        self.assertFalse((self.home / ".config" / "herdr-core").exists())
+        for w in manifest["workers"]:
+            self.assertTrue(w["first_message"]["sent"], w["first_message"])
+            self.assertIn("tmux attach -t ", w["attach_cmd"])
+
+        # Wait -> should settle via real tmux + OSC/done sentinel
+        w_res = self._cli("fleet", "wait", "--timeout", "20", "--json")
+        self.assertEqual(w_res.returncode, 0, w_res.stdout + w_res.stderr)
+        w_data = json.loads(w_res.stdout)
+        self.assertEqual(w_data["backend"], "tmux")
+        self.assertTrue(w_data["all_settled"])
+
+        # Collect -> verify rw patch isolated and ro clean
+        c_res = self._cli("fleet", "collect", "--diff", "fix", "--json")
+        self.assertEqual(c_res.returncode, 0, c_res.stderr)
+        c_data = json.loads(c_res.stdout)
+        self.assertTrue(c_data["ro_workspace_clean"])
+        fix_w = next(w for w in c_data["workers"] if w["name"] == "fix")
+        self.assertIn("tmux-pi-patched", fix_w["patch"])
+        self.assertEqual((self.repo / "app.py").read_text("utf-8"), "def greet():\n    return 'hello'\n")
+
+        # Follow-up send --wait over warm tmux session
+        s_res = self._cli("fleet", "send", "audit", "Recheck edge case", "--wait", "--timeout", "15", "--json")
+        self.assertEqual(s_res.returncode, 0, s_res.stdout + s_res.stderr)
+        c2 = json.loads(self._cli("fleet", "collect", "--full", "audit", "--json").stdout)
+        audit_w = next(w for w in c2["workers"] if w["name"] == "audit")
+        self.assertIn("Followup: Recheck edge case", audit_w["summary"])
+
+        # Apply winner & clean -> tmux sessions must be killed while reports remain
+        ap = json.loads(self._cli("fleet", "apply", "--pick", "fix", "--json").stdout)
+        self.assertTrue(ap["applied"])
+        self.assertEqual((self.repo / "app.py").read_text("utf-8"), "def greet():\n    return 'tmux-pi-patched'\n")
+
+        cl = json.loads(self._cli("fleet", "clean", "--json").stdout)
+        self.assertEqual(len(cl["cleaned_terminals"]), 2)
+        self.assertTrue(pathlib.Path(fix_w["report_path"]).is_file())
+        ls_tmux = subprocess.run([self.tmux_bin, "-L", self.sock, "ls"], capture_output=True, text=True)
+        for w in manifest["workers"]:
+            self.assertNotIn(w["terminal"], ls_tmux.stdout)
+
+    def test_tmux_split_pane_mode_preserves_parent_session_on_clean(self):
+        # Start a real parent tmux session simulating the user's terminal
+        parent_out = subprocess.run(
+            [self.tmux_bin, "-L", self.sock, "new-session", "-d", "-s", "user-main", "-c", str(self.repo),
+             "-x", "200", "-y", "60", "-P", "-F", "#{session_name}|#{pane_id}", "sleep 60"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        _, parent_pane = parent_out.split("|")
+
+        disp = self._cli(
+            "fleet", "dispatch",
+            "--backend", "tmux",
+            "--split",
+            "--goal", "Split pane test",
+            "--worker", "audit:pi:ro:Inspect app.py",
+            "--json",
+            extra_env={"TMUX": f"/tmp/tmux-{os.getuid()}/{self.sock},1,0", "TMUX_PANE": parent_pane},
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        manifest = json.loads(disp.stdout)
+        w = manifest["workers"][0]
+        self.assertEqual(w["tmux_kind"], "pane")
+        self.assertNotEqual(w["terminal"], parent_pane)
+
+        self._cli("fleet", "wait", "--timeout", "20", "--json")
+        self._cli("fleet", "clean", "--json")
+
+        # Parent session & pane MUST still be alive after `clean`!
+        panes = subprocess.run(
+            [self.tmux_bin, "-L", self.sock, "list-panes", "-t", "user-main", "-F", "#{pane_id}"],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        self.assertIn(parent_pane, panes)
+        self.assertNotIn(w["terminal"], panes)
+
+    def test_tmux_blocked_sentinel_and_mid_dispatch_rollback(self):
+        # 1) Worker signals blocked in .done.json -> surfaces in wait()['blocked_or_attention']
+        blocker = self.stub_bin / "grok"
+        blocker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, re, sys\n"
+            "sys.stdout.write('\\n❯ '); sys.stdout.flush()\n"
+            "lines = []\n"
+            "while True:\n"
+            "    ln = sys.stdin.readline()\n"
+            "    if not ln: break\n"
+            "    lines.append(ln)\n"
+            "    if '.done.json' in ''.join(lines):\n"
+            "        import select\n"
+            "        while select.select([sys.stdin], [], [], 0.1)[0]: lines.append(sys.stdin.readline())\n"
+            "        break\n"
+            "m = re.search(r'([/A-Za-z0-9_.-]+\\.done\\.json)', ''.join(lines))\n"
+            "if m:\n"
+            "    p = pathlib.Path(m.group(1)); p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    p.write_text(json.dumps({'status': 'blocked', 'summary': 'missing API key'}), 'utf-8')\n"
+            "sys.stdout.write('ERROR: missing API key\\n'); sys.stdout.flush()\n"
+            "import time; time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        blocker.chmod(0o755)
+        disp = self._cli(
+            "fleet", "dispatch", "--backend", "tmux", "--goal", "block test",
+            "--worker", "blk:grok:ro:check", "--json",
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        w_res = json.loads(self._cli("fleet", "wait", "--timeout", "15", "--json").stdout)
+        self.assertEqual(len(w_res["blocked_or_attention"]), 1)
+        self.assertEqual(w_res["blocked_or_attention"][0]["status"], "blocked")
+        self.assertIn("tmux attach -t ", w_res["blocked_or_attention"][0]["attach_cmd"])
+        self._cli("fleet", "clean", "--purge", "--json")
+
+        # 2) Mid-dispatch failure: 2nd worker binary missing -> 1st tmux session & sandbox rolled back!
+        broken_bin = self.home / "empty-bin"
+        broken_bin.mkdir()
+        # Only codex exists if we remove pi from stub_bin
+        (self.stub_bin / "pi").unlink()
+        # Mock tmux fail on second spawn via wrapper or rely on immediate exit? Wait: test rollback by failing backend spawn
+        from unittest import mock
+        with mock.patch.dict(os.environ, self.env):
+            fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+            orig_spawn = bf.TmuxBackend.spawn_worker
+            calls = {"n": 0}
+            def boom_on_second(self_b, *a, **kw):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("simulated tmux failure")
+                return orig_spawn(self_b, *a, **kw)
+            with mock.patch.object(bf.TmuxBackend, "spawn_worker", boom_on_second):
+                with self.assertRaises(RuntimeError):
+                    fm.dispatch(
+                        self.repo, goal="rollback", backend="tmux",
+                        worker_specs=["w1:codex:ro:ok", "w2:codex:rw:boom"],
+                    )
+        ls_after = subprocess.run([self.tmux_bin, "-L", self.sock, "ls"], capture_output=True, text=True)
+        self.assertNotIn("bf-", ls_after.stdout)
+        self.assertEqual(list((self.repo / ".agent-baton" / "fleets").glob("fl-*")), [])
+
+    def test_tmux_auto_backend_report_only_settle_and_screen_dialog_block(self):
+        # 1) Plain non-OSC CLI that ONLY writes report_path (no .done.json) and returns to prompt `❯ `
+        #    also test `--backend` omitted (`auto` fallback when `hc` is absent from PATH & HOME)!
+        omp = self.stub_bin / "omp"
+        omp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, re, select, sys\n"
+            "sys.stdout.write('\\n❯ '); sys.stdout.flush()\n"
+            "lines = []\n"
+            "while True:\n"
+            "    ln = sys.stdin.readline()\n"
+            "    if not ln: break\n"
+            "    lines.append(ln)\n"
+            "    if '.done.json' in ''.join(lines):\n"
+            "        while select.select([sys.stdin], [], [], 0.1)[0]: lines.append(sys.stdin.readline())\n"
+            "        break\n"
+            "m = re.search(r'to:\\s*`([^`]+)`', ''.join(lines))\n"
+            "if m:\n"
+            "    rp = pathlib.Path(m.group(1)); rp.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    rp.write_text('report-only without done sentinel\\n', encoding='utf-8')\n"
+            "sys.stdout.write('\\n❯ '); sys.stdout.flush()\n"
+            "import time; time.sleep(15)\n",
+            encoding="utf-8",
+        )
+        omp.chmod(0o755)
+
+        # Mid-run screen dialog blocker (without .done.json)
+        agy = self.stub_bin / "agy"
+        agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import select, sys\n"
+            "sys.stdout.write('\\n❯ '); sys.stdout.flush()\n"
+            "lines = []\n"
+            "while True:\n"
+            "    ln = sys.stdin.readline()\n"
+            "    if not ln: break\n"
+            "    lines.append(ln)\n"
+            "    if '.done.json' in ''.join(lines):\n"
+            "        while select.select([sys.stdin], [], [], 0.1)[0]: lines.append(sys.stdin.readline())\n"
+            "        break\n"
+            "sys.stdout.write('\\nAllow once? [y/n]\\n'); sys.stdout.flush()\n"
+            "import time; time.sleep(15)\n",
+            encoding="utf-8",
+        )
+        agy.chmod(0o755)
+
+        # Restrict PATH to stub_bin + standard system dirs WITHOUT `~/.local/bin` (no `hc`)
+        no_hc_path = f"{self.stub_bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        disp = self._cli(
+            "fleet", "dispatch",
+            "--goal", "Auto fallback + report-only + mid-run dialog test",
+            "--worker", "rep:omp:ro:write report only",
+            "--worker", "dlg:agy:ro:hit interactive allow dialog",
+            "--json",
+            extra_env={"PATH": no_hc_path},
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf = json.loads(disp.stdout)
+        self.assertEqual(mf["backend"], "tmux")
+
+        w_res = self._cli("fleet", "wait", "--timeout", "15", "--json", extra_env={"PATH": no_hc_path})
+        self.assertEqual(w_res.returncode, 0, w_res.stdout + w_res.stderr)
+        w_data = json.loads(w_res.stdout)
+        self.assertTrue(w_data["all_settled"])
+        by_name = {w["name"]: w for w in w_data["workers"]}
+        self.assertEqual(by_name["rep"]["live_status"], "done")
+        self.assertEqual(by_name["dlg"]["live_status"], "blocked")
+        self.assertEqual(len(w_data["blocked_or_attention"]), 1)
+        self.assertEqual(w_data["blocked_or_attention"][0]["name"], "dlg")
+        self.assertIn("Allow once?", w_data["blocked_or_attention"][0]["screen_tail"])
+
+        self._cli("fleet", "clean", "--purge", "--json", extra_env={"PATH": no_hc_path})
+
 
 if __name__ == "__main__":
     unittest.main()

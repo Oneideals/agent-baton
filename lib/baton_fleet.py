@@ -1,11 +1,10 @@
-"""Multi-CLI fleet orchestration & context linking over herdr-core (`hc`) + Agent Baton.
+"""Multi-CLI fleet orchestration & context linking over `herdr-core` (`hc`) or `tmux` + Agent Baton.
 
 Design principles:
-1. Real interactive PTYs in the background (`hc run --bg`), zero unwanted windows/tabs,
-   yet attachable (`hc attach`) and steerable (`hc send`) at any moment.
+1. Pluggable PTY runtime backends (`hc` or universal `tmux`), with zero unwanted windows/tabs,
+   live attachable (`hc attach` / `tmux attach`) and steerable (`baton fleet send`) at any moment.
 2. Context linking via a shared, token-lean `brief.md` (goal + file:line pointers +
-   project memories from `baton recall` + git baseline) and deterministic literal
-   parent terminal IDs (avoiding the `$HC_TERMINAL_ID` self-send trap in templates).
+   project memories from `baton recall` + git baseline) and atomic completion markers.
 3. Zero-collision parallel writes via macOS APFS CoW clones (`cp -cR`, preserving
    `.env`, `node_modules`, and uncommitted baseline edits in <100ms) with `git worktree`
    fallback, plus safe backup-first patch application (`baton fleet apply`).
@@ -14,6 +13,7 @@ Design principles:
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import json
 import os
@@ -25,7 +25,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from baton_core import Store, atomic_write, now_utc
 
@@ -73,6 +73,26 @@ AGENT_ALIASES: Dict[str, str] = {
 SKIP_CLONE_ENTRIES = {".agent-baton", ".alma-snapshots", ".worktrees"}
 SUMMARY_CHAR_CAP = 1200
 SAFE_NAME_RE = re.compile(r"[^a-z0-9_-]+")
+SUPPORTED_BACKENDS = ("auto", "hc", "tmux")
+OSC7501_RE = re.compile(rb"\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)")
+ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[A-Za-z]|[()][AB012]|[=>])")
+TMUX_KEY_MAP: Dict[str, str] = {
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "enter": "Enter",
+    "esc": "Escape",
+    "tab": "Tab",
+}
+READY_PROMPT_RE = re.compile(
+    r"(?:^\s*[❯›>]|^(?:pi|omp|codex|claude|grok|agy)>|\?\s+for\s+shortcuts|type\s+a\s+message|enter\s+to\s+send|try\s+\")",
+    re.I | re.M,
+)
+BLOCKED_DIALOG_RE = re.compile(
+    r"^\s*(?:[❯›>]\s*)?(?:\d+\.\s*)?(?:allow\s+once|always\s+allow|do\s+you\s+want\s+to\s+proceed\??|approve\s+this\s+command)\b",
+    re.I | re.M,
+)
 
 
 def resolve_agent_name(raw: str) -> str:
@@ -135,6 +155,154 @@ def find_hc_bin() -> str:
     raise FileNotFoundError("cannot find `hc` (herdr-core CLI) in PATH or ~/.local/bin/hc")
 
 
+def find_tmux_bin() -> str:
+    override = os.environ.get("BATON_TMUX_BIN")
+    if override is not None:
+        override = override.strip()
+        if override and (pathlib.Path(override).exists() or shutil.which(override)):
+            return override
+        raise FileNotFoundError(f"cannot find `tmux` at BATON_TMUX_BIN={override!r}")
+    found = shutil.which("tmux")
+    if found:
+        return found
+    if (os.environ.get("PATH") or "").strip():
+        for cand in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"):
+            if pathlib.Path(cand).exists():
+                return cand
+    raise FileNotFoundError("cannot find `tmux` in PATH or standard install paths")
+
+
+def _hc_server_healthy(timeout: float = 3.0) -> bool:
+    try:
+        hc = find_hc_bin()
+    except FileNotFoundError:
+        return False
+    try:
+        res = subprocess.run([hc, "server", "status"], capture_output=True, text=True, timeout=timeout)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def resolve_backend_name(backend: Optional[str] = None, *, machine: Optional[str] = None) -> str:
+    """Resolve effective fleet runtime backend (`hc` or `tmux`) from flag/env/environment."""
+    raw = (backend or os.environ.get("BATON_FLEET_BACKEND") or "auto").strip().lower()
+    if raw not in SUPPORTED_BACKENDS:
+        raise ValueError(f"unsupported fleet backend {raw!r}; expected one of: {', '.join(SUPPORTED_BACKENDS)}")
+    if machine and raw == "tmux":
+        raise ValueError("--on <machine> is only supported with the 'hc' backend")
+
+    if raw == "hc":
+        find_hc_bin()
+        return "hc"
+    if raw == "tmux":
+        find_tmux_bin()
+        return "tmux"
+
+    # auto resolution: honor explicit overrides / active terminal context first, then healthy daemon, else tmux
+    if machine:
+        find_hc_bin()
+        return "hc"
+    if (os.environ.get("BATON_HC_BIN") or "").strip():
+        return "hc"
+    if (os.environ.get("HC_TERMINAL_ID") or "").strip():
+        try:
+            find_hc_bin()
+            return "hc"
+        except FileNotFoundError:
+            pass
+    if (os.environ.get("TMUX") or "").strip():
+        try:
+            find_tmux_bin()
+            return "tmux"
+        except FileNotFoundError:
+            pass
+    if _hc_server_healthy():
+        return "hc"
+    try:
+        find_tmux_bin()
+        return "tmux"
+    except FileNotFoundError:
+        pass
+    try:
+        find_hc_bin()
+        return "hc"
+    except FileNotFoundError:
+        pass
+    raise FileNotFoundError("neither `hc` (herdr-core) nor `tmux` is available; install tmux or herdr-core")
+
+
+def _decode_osc_msg(raw_val: str) -> str:
+    if not raw_val:
+        return ""
+    padded = raw_val + ("=" * ((4 - len(raw_val) % 4) % 4))
+    try:
+        decoded = base64.b64decode(padded, validate=True)
+        return decoded.decode("utf-8", errors="replace")
+    except Exception:
+        return raw_val
+
+
+def parse_osc7501_bytes(raw: bytes) -> Dict[str, Any]:
+    """Parse raw PTY byte stream for OSC 7501 status reports (`\\x1b]7501;state=...`)."""
+    has_osc = False
+    state: Optional[str] = None
+    turn = 0
+    kind: Optional[str] = None
+    msg: Optional[str] = None
+
+    for match in OSC7501_RE.finditer(raw):
+        payload = match.group(1).decode("utf-8", errors="replace").strip()
+        if not payload or payload.startswith("?"):
+            continue
+        fields: Dict[str, str] = {}
+        for part in payload.split(":"):
+            if "=" not in part:
+                continue
+            k, _, v = part.partition("=")
+            fields[k.strip()] = v.strip()
+
+        rec_id = fields.get("id", "")
+        if rec_id and rec_id != "root":
+            continue
+
+        st = fields.get("state")
+        if not st:
+            continue
+        has_osc = True
+        if st == "clear":
+            if state == "working":
+                turn += 1
+            state = None
+            kind = None
+            msg = None
+            continue
+        if st in ("idle", "working", "done", "blocked", "error"):
+            if state == "working" and st != "working":
+                turn += 1
+            state = st
+            if st == "blocked":
+                kind = fields.get("kind") or kind
+            elif st != "error":
+                kind = None
+            if "msg" in fields:
+                msg = _decode_osc_msg(fields["msg"])
+            elif st not in ("blocked", "error"):
+                msg = None
+
+    return {
+        "has_osc7501": has_osc,
+        "state": state,
+        "turn": turn,
+        "kind": kind,
+        "msg": msg,
+    }
+
+
+def _strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text or "")
+
+
 def hc_templates_dir() -> pathlib.Path:
     override = os.environ.get("BATON_HC_TEMPLATES_DIR")
     if override:
@@ -194,6 +362,623 @@ def ensure_hc_templates(templates_dir: Optional[pathlib.Path] = None) -> List[st
     return touched
 
 
+class FleetBackend(Protocol):
+    name: str
+
+    def preflight(self) -> None: ...
+    def prepare_parent(self, project: pathlib.Path, run_id: str, short_tok: str, ts_slug: str) -> Tuple[str, bool]: ...
+    def spawn_worker(
+        self,
+        *,
+        run_id: str,
+        worker: Dict[str, Any],
+        work_cwd: pathlib.Path,
+        cmd_argv: Sequence[str],
+        short_tok: str,
+        parent_addr: str,
+        owned_coord: bool,
+        machine: Optional[str],
+        split: bool,
+        rdir: pathlib.Path,
+        workers_dir: pathlib.Path,
+        report_path: pathlib.Path,
+        done_path: pathlib.Path,
+    ) -> Dict[str, Any]: ...
+    def inspect_boot(self, worker: Dict[str, Any]) -> Dict[str, Any]: ...
+    def inspect_worker(self, worker: Dict[str, Any]) -> Dict[str, Any]: ...
+    def read_screen(self, worker: Dict[str, Any], lines: int = 30) -> str: ...
+    def send_keys(self, worker: Dict[str, Any], keys: Sequence[str]) -> None: ...
+    def send_message(self, worker: Dict[str, Any], message: str, *, wait_turn: bool = False, timeout: int = 180) -> Dict[str, Any]: ...
+    def wait_step(self, manifest: Dict[str, Any], mode: str, remaining: int) -> Any: ...
+    def terminate_worker(self, worker: Dict[str, Any]) -> None: ...
+    def terminate_parent(self, manifest: Dict[str, Any]) -> None: ...
+
+
+class HcBackend:
+    name = "hc"
+
+    def _hc_json(self, args: Sequence[str], timeout: int = 30, check: bool = True) -> Any:
+        hc = find_hc_bin()
+        if args and "--json" not in args:
+            cmd = [hc, args[0], "--json", *args[1:]]
+        else:
+            cmd = [hc, *args]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if check and res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"hc {' '.join(args[:2])} failed (rc={res.returncode}): {detail}")
+        out = (res.stdout or "").strip()
+        if not out:
+            return {}
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            return {"raw": out, "returncode": res.returncode}
+
+    def _hc_text(self, args: Sequence[str], timeout: int = 15) -> str:
+        hc = find_hc_bin()
+        res = subprocess.run([hc, *args], capture_output=True, text=True, timeout=timeout)
+        return (res.stdout or "").strip()
+
+    def preflight(self) -> None:
+        find_hc_bin()
+        ensure_hc_templates()
+
+    def prepare_parent(self, project: pathlib.Path, run_id: str, short_tok: str, ts_slug: str) -> Tuple[str, bool]:
+        caller_tid = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+        if caller_tid:
+            return caller_tid, False
+        coord_name = sanitize_slug(f"flc-{short_tok}-{ts_slug[-4:]}", max_len=28)
+        coord_info = self._hc_json([
+            "run", "--bg", "--no-notify", "--name", coord_name,
+            "--cwd", str(project), "/bin/sh", "-c", "sleep 14400",
+        ])
+        return str(coord_info.get("address") or coord_name), True
+
+    def spawn_worker(
+        self,
+        *,
+        run_id: str,
+        worker: Dict[str, Any],
+        work_cwd: pathlib.Path,
+        cmd_argv: Sequence[str],
+        short_tok: str,
+        parent_addr: str,
+        owned_coord: bool,
+        machine: Optional[str],
+        split: bool,
+        rdir: pathlib.Path,
+        workers_dir: pathlib.Path,
+        report_path: pathlib.Path,
+        done_path: pathlib.Path,
+    ) -> Dict[str, Any]:
+        hc_term_name = sanitize_slug(f"bf-{short_tok}-{worker['name']}", max_len=30)
+        run_cmd = [
+            "run", "--bg", "--parent", parent_addr,
+            "--name", hc_term_name,
+            "--label", f"baton_fleet={run_id}",
+            "--label", f"baton_worker={worker['name']}",
+            "--label", f"baton_mode={worker['mode']}",
+            "--cwd", str(work_cwd),
+        ]
+        if owned_coord:
+            run_cmd.append("--no-notify")
+        if machine:
+            run_cmd.extend(["--on", machine])
+        run_cmd.extend(cmd_argv)
+
+        info = self._hc_json(run_cmd, timeout=20)
+        term_addr = str(info.get("address") or hc_term_name)
+
+        if split and shutil.which("herdr-app"):
+            subprocess.run(
+                ["herdr-app", "do", "pane.split", json.dumps({"direction": "right", "terminal": term_addr})],
+                capture_output=True, text=True, timeout=5,
+            )
+
+        return {
+            "hc_name": hc_term_name,
+            "terminal": term_addr,
+            "attach_cmd": f"hc attach {shlex.quote(term_addr)}",
+        }
+
+    def inspect_boot(self, worker: Dict[str, Any]) -> Dict[str, Any]:
+        addr = worker["terminal"]
+        info = self._hc_json(["get", addr], timeout=8, check=False)
+        if not isinstance(info, dict) or ("address" not in info and "state" not in info):
+            return {"known": False}
+        proc_state = str(info.get("state") or "")
+        raw_st = info.get("status")
+        st_name = (raw_st.get("state") if isinstance(raw_st, dict) else raw_st) or ""
+        msg_hint = (raw_st.get("msg") if isinstance(raw_st, dict) else "") or ""
+        return {
+            "known": True,
+            "proc_state": proc_state,
+            "exit_code": info.get("exit_code"),
+            "ready": st_name in ("idle", "done"),
+            "turn": int(info.get("turn") or 0),
+            "check_trust": (st_name in ("blocked", "") or "trust" in str(msg_hint).lower()),
+        }
+
+    def inspect_worker(self, worker: Dict[str, Any]) -> Dict[str, Any]:
+        addr = worker["terminal"]
+        info = self._hc_json(["get", addr], timeout=10, check=False)
+        if not isinstance(info, dict) or ("address" not in info and "state" not in info):
+            live_status = "missing"
+            state = "missing"
+            cur_turn = 0
+            first_msg = worker.get("first_message")
+        else:
+            state = str(info.get("state") or "unknown")
+            cur_turn = int(info.get("turn") or 0)
+            raw_st = info.get("status")
+            if isinstance(raw_st, dict):
+                live_status = str(raw_st.get("state") or raw_st.get("status") or ("exited" if state != "live" else "unknown"))
+            elif isinstance(raw_st, str) and raw_st:
+                live_status = raw_st
+            else:
+                live_status = "exited" if state != "live" else "idle"
+            first_msg = info.get("first_message") or worker.get("first_message")
+
+        boot_turn = int(worker.get("boot_turn") or 0)
+        delivery_failed = isinstance(first_msg, dict) and first_msg.get("sent") is False
+        working = state == "live" and live_status == "working"
+        report_exists = pathlib.Path(worker["report_path"]).is_file()
+        settled = (not working) and (
+            report_exists
+            or delivery_failed
+            or live_status in ("done", "exited", "missing")
+            or (live_status == "idle" and cur_turn > boot_turn)
+        )
+        return {
+            "state": state,
+            "live_status": live_status,
+            "turn": cur_turn,
+            "working": working,
+            "settled": settled,
+            "report_exists": report_exists,
+            "delivery_failed": delivery_failed,
+        }
+
+    def read_screen(self, worker: Dict[str, Any], lines: int = 30) -> str:
+        return self._hc_text(["read", "--lines", str(lines), worker["terminal"]], timeout=10)
+
+    def send_keys(self, worker: Dict[str, Any], keys: Sequence[str]) -> None:
+        self._hc_json(["keys", worker["terminal"], *keys], timeout=8, check=False)
+
+    def send_message(self, worker: Dict[str, Any], message: str, *, wait_turn: bool = False, timeout: int = 180) -> Dict[str, Any]:
+        args = ["send"]
+        if wait_turn:
+            args.extend(["--wait", "--timeout", str(timeout)])
+        args.extend([worker["terminal"], message])
+        res = self._hc_json(args, timeout=(timeout + 15 if wait_turn else 30), check=wait_turn)
+        ok = isinstance(res, dict) and res.get("returncode", 0) == 0 and "raw" not in res
+        return {"ok": ok, "result": res}
+
+    def wait_step(self, manifest: Dict[str, Any], mode: str, remaining: int) -> Any:
+        return self._hc_json(
+            ["wait", "--children", mode, manifest["parent_terminal"], "--timeout", str(remaining)],
+            timeout=remaining + 15,
+            check=False,
+        )
+
+    def terminate_worker(self, worker: Dict[str, Any]) -> None:
+        addr = worker["terminal"]
+        self._hc_json(["kill", addr], timeout=10, check=False)
+        self._hc_json(["rm", addr], timeout=10, check=False)
+
+    def terminate_parent(self, manifest: Dict[str, Any]) -> None:
+        if manifest.get("owned_coordinator") and manifest.get("parent_terminal"):
+            c_addr = manifest["parent_terminal"]
+            self._hc_json(["kill", c_addr], timeout=10, check=False)
+            self._hc_json(["rm", c_addr], timeout=10, check=False)
+
+
+class TmuxBackend:
+    name = "tmux"
+
+    def _tmux(
+        self,
+        args: Sequence[str],
+        *,
+        input_text: Optional[str] = None,
+        timeout: int = 15,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
+        tmux = find_tmux_bin()
+        cmd = [tmux]
+        sock = (os.environ.get("BATON_TMUX_SOCKET") or "").strip()
+        if sock:
+            cmd.extend(["-L", sock])
+        cmd.extend(args)
+        res = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+        if check and res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"tmux {' '.join(args[:2])} failed (rc={res.returncode}): {detail}")
+        return res
+
+    @staticmethod
+    def _pane_target(worker: Dict[str, Any]) -> str:
+        return str(worker.get("tmux_pane") or worker["terminal"])
+
+    @staticmethod
+    def _read_osc(worker: Dict[str, Any]) -> Dict[str, Any]:
+        log_s = worker.get("log_path")
+        if not log_s:
+            return {"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None}
+        lpath = pathlib.Path(log_s)
+        if not lpath.is_file():
+            return {"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None}
+        try:
+            raw = lpath.read_bytes()
+        except OSError:
+            return {"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None}
+        return parse_osc7501_bytes(raw)
+
+    @staticmethod
+    def _read_done_sentinel(worker: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        dpath_s = worker.get("done_path")
+        if not dpath_s:
+            return None
+        dpath = pathlib.Path(dpath_s)
+        if not dpath.is_file():
+            return None
+        try:
+            st = dpath.stat()
+        except OSError:
+            return None
+        boot_mtime_ns = worker.get("boot_done_mtime_ns")
+        if boot_mtime_ns is not None and st.st_mtime_ns <= int(boot_mtime_ns):
+            return None
+        try:
+            raw = dpath.read_text(encoding="utf-8", errors="replace").strip()
+            data = json.loads(raw) if raw else {}
+            if isinstance(data, dict):
+                return {"status": str(data.get("status") or "done").lower(), "summary": str(data.get("summary") or "")}
+        except Exception:
+            pass
+        return {"status": "done", "summary": ""}
+
+    def preflight(self) -> None:
+        find_tmux_bin()
+
+    def prepare_parent(self, project: pathlib.Path, run_id: str, short_tok: str, ts_slug: str) -> Tuple[str, bool]:
+        parent = (os.environ.get("TMUX_PANE") or os.environ.get("TERM_PROGRAM") or "local").strip()
+        return parent, False
+
+    def spawn_worker(
+        self,
+        *,
+        run_id: str,
+        worker: Dict[str, Any],
+        work_cwd: pathlib.Path,
+        cmd_argv: Sequence[str],
+        short_tok: str,
+        parent_addr: str,
+        owned_coord: bool,
+        machine: Optional[str],
+        split: bool,
+        rdir: pathlib.Path,
+        workers_dir: pathlib.Path,
+        report_path: pathlib.Path,
+        done_path: pathlib.Path,
+    ) -> Dict[str, Any]:
+        logs_dir = rdir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / f"{worker['name']}.raw"
+
+        # Scrub parent session/terminal markers and propagate caller PATH so nested CLIs
+        # work cleanly even when attaching to an older pre-existing tmux server.
+        caller_path = os.environ.get("PATH") or os.defpath
+        wrapped_argv = [
+            "/bin/sh", "-c",
+            'export PATH="$1"; shift; unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT HC_TERMINAL_ID; exec "$@"',
+            "_",
+            caller_path,
+            *cmd_argv,
+        ]
+        sess_name = sanitize_slug(f"bf-{short_tok}-{worker['name']}", max_len=30)
+        in_tmux = bool((os.environ.get("TMUX") or "").strip())
+
+        if split and in_tmux:
+            split_args = ["split-window", "-h", "-d"]
+            tpane = (os.environ.get("TMUX_PANE") or "").strip()
+            if tpane:
+                split_args.extend(["-t", tpane])
+            split_args.extend(["-c", str(work_cwd), "-P", "-F", "#{session_name}|#{pane_id}", "sleep 30"])
+            created = self._tmux(split_args, timeout=15).stdout.strip()
+            actual_sess, pane_id = created.split("|", 1)
+            tmux_kind = "pane"
+            term_addr = pane_id
+            attach_cmd = f"tmux select-pane -t {shlex.quote(pane_id)}"
+        else:
+            created = self._tmux([
+                "new-session", "-d", "-s", sess_name, "-c", str(work_cwd),
+                "-x", "200", "-y", "60", "-P", "-F", "#{session_name}|#{pane_id}",
+                "sleep 30",
+            ], timeout=15).stdout.strip()
+            actual_sess, pane_id = created.split("|", 1)
+            tmux_kind = "session"
+            term_addr = actual_sess
+            attach_cmd = f"tmux attach -t {shlex.quote(actual_sess)}"
+
+        try:
+            self._tmux(["set-option", "-t", pane_id, "remain-on-exit", "on"], timeout=10)
+            self._tmux(["pipe-pane", "-o", "-t", pane_id, f"cat >> {shlex.quote(str(log_path))}"], timeout=10)
+            self._tmux(["respawn-pane", "-k", "-t", pane_id, "-c", str(work_cwd), *wrapped_argv], timeout=15)
+        except Exception:
+            if tmux_kind == "pane":
+                self._tmux(["kill-pane", "-t", pane_id], timeout=8, check=False)
+            else:
+                self._tmux(["kill-session", "-t", actual_sess], timeout=8, check=False)
+            raise
+
+        return {
+            "terminal": term_addr,
+            "tmux_session": actual_sess,
+            "tmux_pane": pane_id,
+            "tmux_kind": tmux_kind,
+            "log_path": str(log_path),
+            "done_path": str(done_path),
+            "attach_cmd": attach_cmd,
+        }
+
+    def _pane_status(self, worker: Dict[str, Any]) -> Tuple[str, Optional[int]]:
+        res = self._tmux(
+            ["display-message", "-p", "-t", self._pane_target(worker), "#{pane_dead}|#{pane_dead_status}"],
+            timeout=8,
+            check=False,
+        )
+        if res.returncode != 0:
+            return "missing", None
+        dead_flag, _, code_s = (res.stdout or "").strip().partition("|")
+        if dead_flag == "1":
+            exit_code = int(code_s) if code_s.lstrip("-").isdigit() else None
+            return "exited", exit_code
+        return "live", None
+
+    def read_screen(self, worker: Dict[str, Any], lines: int = 30) -> str:
+        res = self._tmux(
+            ["capture-pane", "-p", "-t", self._pane_target(worker), "-S", f"-{max(1, lines)}"],
+            timeout=8,
+            check=False,
+        )
+        if res.returncode == 0:
+            cleaned = "\n".join(res.stdout.splitlines()).rstrip()
+            if cleaned:
+                return cleaned
+        log_s = worker.get("log_path")
+        if log_s and pathlib.Path(log_s).is_file():
+            txt = _strip_ansi(pathlib.Path(log_s).read_text(encoding="utf-8", errors="replace"))
+            return "\n".join(txt.splitlines()[-lines:]).rstrip()
+        return ""
+
+    def inspect_boot(self, worker: Dict[str, Any]) -> Dict[str, Any]:
+        proc_state, exit_code = self._pane_status(worker)
+        if proc_state == "missing":
+            return {"known": False}
+        osc = self._read_osc(worker)
+        screen = self.read_screen(worker, lines=35) if proc_state == "live" else ""
+        has_ready_cue = bool(READY_PROMPT_RE.search("\n".join(screen.splitlines()[-10:])))
+        osc_ready = osc["has_osc7501"] and osc["state"] in ("idle", "done")
+        return {
+            "known": True,
+            "proc_state": proc_state,
+            "exit_code": exit_code,
+            "ready": osc_ready,
+            "ready_cue": has_ready_cue,
+            "screen": screen,
+            "turn": osc["turn"],
+            "check_trust": proc_state == "live",
+        }
+
+    def inspect_worker(self, worker: Dict[str, Any]) -> Dict[str, Any]:
+        proc_state, exit_code = self._pane_status(worker)
+        osc = self._read_osc(worker)
+        cur_turn = int(osc["turn"] or 0)
+        boot_turn = int(worker.get("boot_turn") or 0)
+        first_msg = worker.get("first_message")
+        delivery_failed = isinstance(first_msg, dict) and first_msg.get("sent") is False
+        rpath = pathlib.Path(worker["report_path"])
+        report_exists = rpath.is_file()
+        done_info = self._read_done_sentinel(worker)
+
+        if done_info is not None:
+            st = done_info["status"]
+            return {
+                "state": proc_state,
+                "live_status": st,
+                "turn": cur_turn,
+                "working": False,
+                "settled": True,
+                "report_exists": report_exists,
+                "delivery_failed": delivery_failed,
+            }
+
+        if proc_state != "live":
+            if proc_state == "missing":
+                live_status = "missing"
+            elif osc["state"] in ("error", "blocked"):
+                live_status = str(osc["state"])
+            elif exit_code not in (None, 0) and not report_exists:
+                live_status = "error"
+            else:
+                live_status = "exited"
+            return {
+                "state": proc_state,
+                "live_status": live_status,
+                "turn": cur_turn,
+                "working": False,
+                "settled": True,
+                "report_exists": report_exists,
+                "delivery_failed": delivery_failed,
+            }
+
+        if osc["has_osc7501"]:
+            live_status = str(osc["state"] or "idle")
+            working = live_status == "working"
+            settled = (not working) and (
+                report_exists
+                or delivery_failed
+                or live_status in ("done", "exited", "missing")
+                or (live_status == "idle" and cur_turn > boot_turn)
+            )
+            return {
+                "state": proc_state,
+                "live_status": live_status,
+                "turn": cur_turn,
+                "working": working,
+                "settled": settled,
+                "report_exists": report_exists,
+                "delivery_failed": delivery_failed,
+            }
+
+        if delivery_failed:
+            return {
+                "state": proc_state,
+                "live_status": "error",
+                "turn": cur_turn,
+                "working": False,
+                "settled": True,
+                "report_exists": report_exists,
+                "delivery_failed": True,
+            }
+
+        screen = self.read_screen(worker, lines=25)
+        tail = "\n".join(screen.splitlines()[-10:])
+        if report_exists:
+            try:
+                st = rpath.stat()
+                settled_report = st.st_size > 0 and (
+                    (time.time() - st.st_mtime) >= 1.0 or bool(READY_PROMPT_RE.search(tail))
+                )
+            except OSError:
+                settled_report = False
+            if settled_report:
+                return {
+                    "state": proc_state,
+                    "live_status": "done",
+                    "turn": cur_turn,
+                    "working": False,
+                    "settled": True,
+                    "report_exists": True,
+                    "delivery_failed": False,
+                }
+
+        if FleetManager._detect_folder_trust_keys(tail) or BLOCKED_DIALOG_RE.search(tail):
+            return {
+                "state": proc_state,
+                "live_status": "blocked",
+                "turn": cur_turn,
+                "working": False,
+                "settled": True,
+                "report_exists": report_exists,
+                "delivery_failed": False,
+            }
+
+        return {
+            "state": proc_state,
+            "live_status": "working",
+            "turn": cur_turn,
+            "working": True,
+            "settled": False,
+            "report_exists": report_exists,
+            "delivery_failed": False,
+        }
+
+    def send_keys(self, worker: Dict[str, Any], keys: Sequence[str]) -> None:
+        mapped = [TMUX_KEY_MAP.get(k.lower(), k) for k in keys]
+        if mapped:
+            self._tmux(["send-keys", "-t", self._pane_target(worker), *mapped], timeout=8, check=False)
+
+    def send_message(self, worker: Dict[str, Any], message: str, *, wait_turn: bool = False, timeout: int = 180) -> Dict[str, Any]:
+        pane = self._pane_target(worker)
+        pre_turn = int(self._read_osc(worker)["turn"] or 0)
+        dpath = pathlib.Path(worker["done_path"]) if worker.get("done_path") else None
+        pre_done_mtime_ns: Optional[int] = None
+        if dpath and dpath.is_file():
+            try:
+                pre_done_mtime_ns = dpath.stat().st_mtime_ns
+            except OSError:
+                pre_done_mtime_ns = None
+        lpath = pathlib.Path(worker["log_path"]) if worker.get("log_path") else None
+        pre_log_size = lpath.stat().st_size if (lpath and lpath.is_file()) else 0
+
+        buf_name = f"baton-{secrets.token_hex(4)}"
+        self._tmux(["load-buffer", "-b", buf_name, "-"], input_text=message, timeout=10)
+        try:
+            self._tmux(["paste-buffer", "-p", "-r", "-d", "-b", buf_name, "-t", pane], timeout=10)
+        except Exception:
+            self._tmux(["delete-buffer", "-b", buf_name], timeout=5, check=False)
+            raise
+        time.sleep(0.12)
+        self._tmux(["send-keys", "-t", pane, "Enter"], timeout=8)
+
+        worker["boot_turn"] = pre_turn
+        if pre_done_mtime_ns is not None:
+            worker["boot_done_mtime_ns"] = pre_done_mtime_ns
+
+        if not wait_turn:
+            return {"ok": True, "result": {"terminal": worker["terminal"], "turn": pre_turn}}
+
+        deadline = time.monotonic() + max(1, timeout)
+        saw_output = False
+        last_screen = ""
+        stable_since: Optional[float] = None
+        while time.monotonic() < deadline:
+            cur = self.inspect_worker(worker)
+            if cur["state"] != "live":
+                return {"ok": True, "result": cur}
+            if int(cur["turn"]) > pre_turn and not cur["working"]:
+                return {"ok": True, "result": cur}
+            if dpath and dpath.is_file():
+                try:
+                    cur_mtime = dpath.stat().st_mtime_ns
+                    if pre_done_mtime_ns is None or cur_mtime > pre_done_mtime_ns:
+                        if not cur["working"]:
+                            return {"ok": True, "result": cur}
+                except OSError:
+                    pass
+            cur_log_size = lpath.stat().st_size if (lpath and lpath.is_file()) else 0
+            if cur_log_size > pre_log_size + max(4, len(message)):
+                saw_output = True
+            if saw_output and not self._read_osc(worker)["has_osc7501"]:
+                scr = self.read_screen(worker, lines=25)
+                if scr == last_screen and READY_PROMPT_RE.search("\n".join(scr.splitlines()[-6:])):
+                    if stable_since is None:
+                        stable_since = time.monotonic()
+                    elif (time.monotonic() - stable_since) >= 1.0:
+                        return {"ok": True, "result": cur}
+                else:
+                    last_screen = scr
+                    stable_since = None
+            time.sleep(0.25)
+
+        return {"ok": False, "result": {"timeout": True, "terminal": worker["terminal"]}}
+
+    def wait_step(self, manifest: Dict[str, Any], mode: str, remaining: int) -> Any:
+        time.sleep(min(0.35, max(0.05, float(remaining))))
+        return {"backend": "tmux", "mode": mode}
+
+    def terminate_worker(self, worker: Dict[str, Any]) -> None:
+        if worker.get("tmux_kind") == "pane":
+            self._tmux(["kill-pane", "-t", self._pane_target(worker)], timeout=8, check=False)
+        else:
+            sess = worker.get("tmux_session") or worker["terminal"]
+            self._tmux(["kill-session", "-t", str(sess)], timeout=8, check=False)
+
+    def terminate_parent(self, manifest: Dict[str, Any]) -> None:
+        return None
+
+
+def get_backend(name: str) -> FleetBackend:
+    if name == "hc":
+        return HcBackend()
+    if name == "tmux":
+        return TmuxBackend()
+    raise ValueError(f"unsupported fleet backend: {name!r}")
+
+
 class FleetManager:
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -232,28 +1017,9 @@ class FleetManager:
         rdir.mkdir(parents=True, exist_ok=True)
         return atomic_write(rdir / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
-    def _hc_json(self, args: Sequence[str], timeout: int = 30, check: bool = True) -> Any:
-        hc = find_hc_bin()
-        if args and "--json" not in args:
-            cmd = [hc, args[0], "--json", *args[1:]]
-        else:
-            cmd = [hc, *args]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if check and res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip()
-            raise RuntimeError(f"hc {' '.join(args[:2])} failed (rc={res.returncode}): {detail}")
-        out = (res.stdout or "").strip()
-        if not out:
-            return {}
-        try:
-            return json.loads(out)
-        except json.JSONDecodeError:
-            return {"raw": out, "returncode": res.returncode}
-
-    def _hc_text(self, args: Sequence[str], timeout: int = 15) -> str:
-        hc = find_hc_bin()
-        res = subprocess.run([hc, *args], capture_output=True, text=True, timeout=timeout)
-        return (res.stdout or "").strip()
+    @staticmethod
+    def _backend_for_manifest(manifest: Dict[str, Any]) -> FleetBackend:
+        return get_backend(str(manifest.get("backend") or "hc"))
 
     @staticmethod
     def _git(project: pathlib.Path, *args: str, env: Optional[Dict[str, str]] = None, timeout: int = 30) -> subprocess.CompletedProcess:
@@ -443,14 +1209,26 @@ class FleetManager:
         worker: Dict[str, Any],
         brief_path: pathlib.Path,
         report_path: pathlib.Path,
+        done_path: pathlib.Path,
         parent_addr: str,
         working_dir: pathlib.Path,
+        backend_name: str = "hc",
     ) -> str:
         mode_rule = (
             "READ-ONLY MODE: Do NOT create, edit, or delete any repository files (except writing your assigned report file below)."
             if worker["mode"] == "ro"
             else f"READ-WRITE SANDBOX MODE: You are inside an isolated sandbox `{working_dir}`. Implement the requested change, run the relevant tests to verify, and leave edits cleanly in this sandbox (do NOT git push)."
         )
+        if backend_name == "hc":
+            notify_step = (
+                f"   b) When finished (or if blocked on an unresolvable ambiguity), notify the coordinator terminal `{parent_addr}` with a <=180-word summary:\n"
+                f"      `hc send {shlex.quote(parent_addr)} \"[fleet:{run_id}:{worker['name']}] <1-paragraph verdict + report path>\"`\n"
+            )
+        else:
+            notify_step = (
+                f"   b) When finished (or if blocked on an unresolvable ambiguity), write a JSON completion marker to `{done_path}`:\n"
+                f"      `{{\"status\": \"done\", \"summary\": \"<1-paragraph verdict>\"}}` (use `\"status\": \"blocked\"` if stuck).\n"
+            )
         return (
             f"[Baton Fleet Run {run_id} | Worker: {worker['name']} ({worker['agent']})]\n"
             f"1. First read the shared context brief: `{brief_path}`\n"
@@ -459,8 +1237,7 @@ class FleetManager:
             f"4. Deliverable contract (MANDATORY):\n"
             f"   a) Write your full detailed report (findings, `file:line` evidence, commands/tests run, risks) to:\n"
             f"      `{report_path}`\n"
-            f"   b) When finished (or if blocked on an unresolvable ambiguity), notify the coordinator terminal `{parent_addr}` with a <=180-word summary:\n"
-            f"      `hc send {shlex.quote(parent_addr)} \"[fleet:{run_id}:{worker['name']}] <1-paragraph verdict + report path>\"`\n"
+            f"{notify_step}"
         )
 
     @staticmethod
@@ -496,52 +1273,71 @@ class FleetManager:
             return ["down", "enter"]
         return ["enter"]
 
-    def _bootstrap_and_deliver(self, items: Sequence[Tuple[Dict[str, Any], str]], boot_timeout: float = 25.0) -> None:
+    def _bootstrap_and_deliver(
+        self,
+        backend: FleetBackend,
+        items: Sequence[Tuple[Dict[str, Any], str]],
+        boot_timeout: float = 25.0,
+    ) -> None:
         """Concurrently clear controlled sandbox folder-trust prompts and deliver initial prompts once ready."""
         if not items:
             return
         pending = {rec["terminal"]: (rec, prompt) for rec, prompt in items}
         trust_cleared: set[str] = set()
-        deadline = time.monotonic() + boot_timeout
+        stability: Dict[str, Tuple[str, int]] = {}
+        start_time = time.monotonic()
+        deadline = start_time + boot_timeout
 
         while pending and time.monotonic() < deadline:
             for addr in list(pending.keys()):
                 rec, prompt = pending[addr]
-                info = self._hc_json(["get", addr], timeout=8, check=False)
-                if not isinstance(info, dict) or ("address" not in info and "state" not in info):
+                boot = backend.inspect_boot(rec)
+                if not boot.get("known"):
                     continue
-                proc_state = str(info.get("state") or "")
-                if proc_state in ("exited", "dead"):
+                proc_state = str(boot.get("proc_state") or "")
+                if proc_state in ("exited", "dead", "missing"):
                     rec["first_message"] = {
                         "sent": False,
-                        "reason": f"worker {rec['name']} ({addr}) exited prematurely during startup (exit_code={info.get('exit_code')})",
+                        "reason": f"worker {rec['name']} ({addr}) exited prematurely during startup (exit_code={boot.get('exit_code')})",
                     }
                     del pending[addr]
                     continue
-                raw_st = info.get("status")
-                st_name = (raw_st.get("state") if isinstance(raw_st, dict) else raw_st) or ""
-                msg_hint = (raw_st.get("msg") if isinstance(raw_st, dict) else "") or ""
 
-                # 1) Ready to accept prompt (`idle`, or test harness `done`)
-                if st_name in ("idle", "done"):
-                    cur_turn = int(info.get("turn") or 0)
-                    sres = self._hc_json(["send", addr, prompt], timeout=20, check=False)
-                    if isinstance(sres, dict) and sres.get("returncode", 0) == 0 and "raw" not in sres:
+                screen = boot.get("screen")
+                # 1) Clear folder-trust dialog BEFORE judging non-OSC prompt readiness!
+                if addr not in trust_cleared and boot.get("check_trust"):
+                    if screen is None:
+                        screen = backend.read_screen(rec, lines=30)
+                    keys = self._detect_folder_trust_keys(screen)
+                    if keys:
+                        backend.send_keys(rec, keys)
+                        trust_cleared.add(addr)
+                        stability.pop(addr, None)
+                        continue
+
+                is_ready = bool(boot.get("ready"))
+                if not is_ready and screen:
+                    prev_scr, stable_hits = stability.get(addr, ("", 0))
+                    if screen == prev_scr:
+                        stable_hits += 1
+                    else:
+                        stable_hits = 0
+                    stability[addr] = (screen, stable_hits)
+                    elapsed = time.monotonic() - start_time
+                    if (boot.get("ready_cue") and stable_hits >= 1) or (stable_hits >= 4 and elapsed >= 1.2):
+                        is_ready = True
+
+                if is_ready:
+                    cur_turn = int(boot.get("turn") or 0)
+                    sres = backend.send_message(rec, prompt, wait_turn=False, timeout=20)
+                    if sres.get("ok"):
                         rec["boot_turn"] = cur_turn
                         rec["first_message"] = {"sent": True}
                         del pending[addr]
                         continue
 
-                # 2) Check screen for folder-trust dialog (either `blocked` or pre-OSC-7501 `None` like Codex)
-                if addr not in trust_cleared and (st_name in ("blocked", "") or "trust" in str(msg_hint).lower()):
-                    screen = self._hc_text(["read", "--lines", "30", addr], timeout=8)
-                    keys = self._detect_folder_trust_keys(screen)
-                    if keys:
-                        self._hc_json(["keys", addr, *keys], timeout=8, check=False)
-                        trust_cleared.add(addr)
-                        continue
             if pending:
-                time.sleep(0.45)
+                time.sleep(0.4)
 
         for addr, (rec, _) in pending.items():
             rec["first_message"] = {
@@ -558,6 +1354,7 @@ class FleetManager:
         context_files: Sequence[str] = (),
         notes: Sequence[str] = (),
         isolation: str = "auto",
+        backend: Optional[str] = None,
         machine: Optional[str] = None,
         split: bool = False,
         tool: str = "fleet",
@@ -568,9 +1365,10 @@ class FleetManager:
         if isolation not in ("auto", "cow", "worktree"):
             raise ValueError(f"invalid isolation mode {isolation!r}; expected auto, cow, or worktree")
 
-        # Fail-fast validation BEFORE allocating any terminals or sandboxes!
-        find_hc_bin()
-        ensure_hc_templates()
+        backend_name = resolve_backend_name(backend, machine=machine)
+        rt = get_backend(backend_name)
+        rt.preflight()
+
         parsed_workers: List[Dict[str, Any]] = []
         seen_names: set[str] = set()
         for idx, raw_spec in enumerate(worker_specs, 1):
@@ -591,23 +1389,13 @@ class FleetManager:
         sandboxes_dir = rdir / "sandboxes"
         workers_dir.mkdir(parents=True, exist_ok=True)
 
-        caller_tid = (os.environ.get("HC_TERMINAL_ID") or "").strip()
         owned_coord = False
         parent_addr = ""
         launched: List[Dict[str, Any]] = []
         created_sandboxes: List[Tuple[pathlib.Path, str]] = []
 
         try:
-            if caller_tid:
-                parent_addr = caller_tid
-            else:
-                coord_name = sanitize_slug(f"flc-{short_tok}-{ts_slug[-4:]}", max_len=28)
-                coord_info = self._hc_json([
-                    "run", "--bg", "--no-notify", "--name", coord_name,
-                    "--cwd", str(project), "/bin/sh", "-c", "sleep 14400",
-                ])
-                parent_addr = str(coord_info.get("address") or coord_name)
-                owned_coord = True
+            parent_addr, owned_coord = rt.prepare_parent(project, run_id, short_tok, ts_slug)
 
             brief_md = self._build_brief_markdown(project, run_id, goal, context_files, notes, parsed_workers)
             brief_path = atomic_write(rdir / "brief.md", brief_md, mode=0o644)
@@ -617,6 +1405,7 @@ class FleetManager:
             for w in parsed_workers:
                 w_name = w["name"]
                 report_path = workers_dir / f"{w_name}.md"
+                done_path = workers_dir / f"{w_name}.done.json"
                 sandbox_path: Optional[pathlib.Path] = None
                 actual_iso = "shared-ro"
                 baseline_sha: Optional[str] = None
@@ -629,47 +1418,39 @@ class FleetManager:
                 else:
                     work_cwd = project
 
-                hc_term_name = sanitize_slug(f"bf-{short_tok}-{w_name}", max_len=30)
                 cmd_argv = shlex.split(SUPPORTED_AGENTS[w["agent"]]["command"])
                 prompt = self._build_worker_prompt(
                     run_id=run_id,
                     worker=w,
                     brief_path=brief_path,
                     report_path=report_path,
+                    done_path=done_path,
                     parent_addr=parent_addr,
                     working_dir=work_cwd,
+                    backend_name=backend_name,
                 )
 
-                run_cmd = [
-                    "run", "--bg", "--parent", parent_addr,
-                    "--name", hc_term_name,
-                    "--label", f"baton_fleet={run_id}",
-                    "--label", f"baton_worker={w_name}",
-                    "--label", f"baton_mode={w['mode']}",
-                    "--cwd", str(work_cwd),
-                ]
-                if owned_coord:
-                    run_cmd.append("--no-notify")
-                if machine:
-                    run_cmd.extend(["--on", machine])
-                run_cmd.extend(cmd_argv)
-
-                info = self._hc_json(run_cmd, timeout=20)
-                term_addr = str(info.get("address") or hc_term_name)
-
-                if split and shutil.which("herdr-app"):
-                    subprocess.run(
-                        ["herdr-app", "do", "pane.split", json.dumps({"direction": "right", "terminal": term_addr})],
-                        capture_output=True, text=True, timeout=5,
-                    )
+                spawn_meta = rt.spawn_worker(
+                    run_id=run_id,
+                    worker=w,
+                    work_cwd=work_cwd,
+                    cmd_argv=cmd_argv,
+                    short_tok=short_tok,
+                    parent_addr=parent_addr,
+                    owned_coord=owned_coord,
+                    machine=machine,
+                    split=split,
+                    rdir=rdir,
+                    workers_dir=workers_dir,
+                    report_path=report_path,
+                    done_path=done_path,
+                )
 
                 rec: Dict[str, Any] = {
                     "name": w_name,
                     "agent": w["agent"],
                     "mode": w["mode"],
                     "task": w["task"],
-                    "hc_name": hc_term_name,
-                    "terminal": term_addr,
                     "cwd": str(work_cwd),
                     "sandbox": str(sandbox_path) if sandbox_path else None,
                     "isolation": actual_iso,
@@ -678,18 +1459,16 @@ class FleetManager:
                     "boot_turn": 0,
                     "first_message": {"sent": False, "reason": "booting"},
                 }
+                rec.update(spawn_meta)
                 launched.append(rec)
                 pending_deliveries.append((rec, prompt))
 
-            self._bootstrap_and_deliver(pending_deliveries)
+            self._bootstrap_and_deliver(rt, pending_deliveries)
         except Exception:
             # Atomic rollback on mid-dispatch failure: leave zero orphan PTYs or sandboxes!
             for rec in launched:
-                self._hc_json(["kill", rec["terminal"]], timeout=8, check=False)
-                self._hc_json(["rm", rec["terminal"]], timeout=8, check=False)
-            if owned_coord and parent_addr:
-                self._hc_json(["kill", parent_addr], timeout=8, check=False)
-                self._hc_json(["rm", parent_addr], timeout=8, check=False)
+                rt.terminate_worker(rec)
+            rt.terminate_parent({"owned_coordinator": owned_coord, "parent_terminal": parent_addr})
             for sbox, iso_kind in created_sandboxes:
                 if iso_kind == "worktree":
                     self._git(project, "worktree", "remove", "--force", str(sbox), timeout=15)
@@ -700,6 +1479,7 @@ class FleetManager:
 
         manifest: Dict[str, Any] = {
             "run_id": run_id,
+            "backend": backend_name,
             "project": str(project),
             "goal": goal.strip(),
             "created_at": now_utc(),
@@ -719,7 +1499,7 @@ class FleetManager:
         self.store.append_project_event(project, {
             "kind": "fleet_dispatch",
             "tool": tool,
-            "summary": f"Dispatched fleet {run_id} ({len(launched)} workers: {', '.join(w['name'] + ':' + w['agent'] for w in launched)}): {goal.strip()[:120]}",
+            "summary": f"Dispatched fleet {run_id} ({backend_name}, {len(launched)} workers: {', '.join(w['name'] + ':' + w['agent'] for w in launched)}): {goal.strip()[:120]}",
             "fleet_run_id": run_id,
         })
         return manifest
@@ -734,29 +1514,21 @@ class FleetManager:
     ) -> Dict[str, Any]:
         project = self.store.project_root(project)
         manifest = self.load_manifest(project, run_id)
-        parent_addr = manifest["parent_terminal"]
+        rt = self._backend_for_manifest(manifest)
         mode = "any" if any_worker else "all"
 
         deadline = time.monotonic() + max(1, timeout)
         wait_res: Any = {}
         while True:
             rem = int(max(1, round(deadline - time.monotonic())))
-            wait_res = self._hc_json(
-                ["wait", "--children", mode, parent_addr, "--timeout", str(rem)],
-                timeout=rem + 15,
-                check=False,
-            )
-            workers_state = self._inspect_workers_live(manifest)
+            wait_res = rt.wait_step(manifest, mode, rem)
+            workers_state = self._inspect_workers_live(manifest, backend=rt)
             any_blocked = [w for w in workers_state if w["live_status"] in ("blocked", "error") or w.get("delivery_failed")]
-            # A worker is truly settled when it is no longer working AND either wrote its report,
-            # reported `done`/`exited`, or was never delivered.
             all_settled = all(w["settled"] for w in workers_state)
-            if any_worker or all_settled or any_blocked or time.monotonic() >= deadline:
+            if (any_worker and any(w["settled"] or w["live_status"] in ("blocked", "error") for w in workers_state)) or all_settled or any_blocked or time.monotonic() >= deadline:
                 break
-            # Continue waiting if any sibling is still actively working or hasn't advanced past boot_turn yet!
             if not any(w["working"] or not w["settled"] for w in workers_state):
                 break
-            time.sleep(0.3)
 
         if all_settled and manifest.get("status") == "running":
             manifest["status"] = "settled"
@@ -764,13 +1536,15 @@ class FleetManager:
 
         return {
             "run_id": manifest["run_id"],
+            "backend": rt.name,
             "mode": mode,
-            "hc_wait": wait_res,
+            "wait_meta": wait_res,
             "all_settled": all_settled,
             "blocked_or_attention": [
                 {
                     "name": w["name"],
                     "terminal": w["terminal"],
+                    "attach_cmd": w.get("attach_cmd", ""),
                     "status": w["live_status"],
                     "delivery_failed": w.get("delivery_failed", False),
                     "screen_tail": w.get("screen_tail", ""),
@@ -780,56 +1554,39 @@ class FleetManager:
             "workers": workers_state,
         }
 
-    def _inspect_workers_live(self, manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _inspect_workers_live(
+        self,
+        manifest: Dict[str, Any],
+        *,
+        backend: Optional[FleetBackend] = None,
+    ) -> List[Dict[str, Any]]:
+        rt = backend or self._backend_for_manifest(manifest)
         out: List[Dict[str, Any]] = []
         for w in manifest.get("workers", []):
-            addr = w["terminal"]
-            info = self._hc_json(["get", addr], timeout=10, check=False)
-            if not isinstance(info, dict) or ("address" not in info and "state" not in info):
-                live_status = "missing"
-                state = "missing"
-                cur_turn = 0
-                first_msg = w.get("first_message")
-            else:
-                state = str(info.get("state") or "unknown")
-                cur_turn = int(info.get("turn") or 0)
-                raw_st = info.get("status")
-                if isinstance(raw_st, dict):
-                    live_status = str(raw_st.get("state") or raw_st.get("status") or ("exited" if state != "live" else "unknown"))
-                elif isinstance(raw_st, str) and raw_st:
-                    live_status = raw_st
-                else:
-                    live_status = "exited" if state != "live" else "idle"
-                first_msg = info.get("first_message") or w.get("first_message")
-
-            boot_turn = int(w.get("boot_turn") or 0)
-            delivery_failed = isinstance(first_msg, dict) and first_msg.get("sent") is False
-            working = state == "live" and live_status == "working"
-            report_exists = pathlib.Path(w["report_path"]).is_file()
-            # Guard against initial-boot `idle` (turn == boot_turn, report not yet written) being mistaken for completion!
-            settled = (not working) and (
-                report_exists
-                or delivery_failed
-                or live_status in ("done", "exited", "missing")
-                or (live_status == "idle" and cur_turn > boot_turn)
+            insp = rt.inspect_worker(w)
+            live_status = insp["live_status"]
+            delivery_failed = insp["delivery_failed"]
+            attach_cmd = w.get("attach_cmd") or (
+                f"hc attach {shlex.quote(w['terminal'])}" if rt.name == "hc" else f"tmux attach -t {shlex.quote(str(w.get('tmux_session') or w['terminal']))}"
             )
-
             entry: Dict[str, Any] = {
                 "name": w["name"],
                 "agent": w["agent"],
                 "mode": w["mode"],
-                "terminal": addr,
-                "hc_state": state,
+                "terminal": w["terminal"],
+                "attach_cmd": attach_cmd,
+                "backend_state": insp["state"],
+                "hc_state": insp["state"],
                 "live_status": live_status,
-                "turn": cur_turn,
-                "working": working,
-                "settled": settled,
-                "report_exists": report_exists,
+                "turn": insp["turn"],
+                "working": insp["working"],
+                "settled": insp["settled"],
+                "report_exists": insp["report_exists"],
                 "report_path": w["report_path"],
                 "delivery_failed": delivery_failed,
             }
             if live_status in ("blocked", "error") or delivery_failed:
-                screen = self._hc_text(["read", "--lines", "15", addr], timeout=10)
+                screen = rt.read_screen(w, lines=15)
                 entry["screen_tail"] = "\n".join(screen.splitlines()[-15:])
             out.append(entry)
         return out
@@ -914,7 +1671,8 @@ class FleetManager:
     ) -> Dict[str, Any]:
         project = self.store.project_root(project)
         manifest = self.load_manifest(project, run_id)
-        live_map = {w["name"]: w for w in self._inspect_workers_live(manifest)}
+        rt = self._backend_for_manifest(manifest)
+        live_map = {w["name"]: w for w in self._inspect_workers_live(manifest, backend=rt)}
 
         post_porcelain = self._porcelain_snapshot(project)
         ro_unexpected_edits = sorted(set(post_porcelain) - set(manifest.get("pre_porcelain") or []))
@@ -931,7 +1689,7 @@ class FleetManager:
             else:
                 # Fallback: grab last 60 lines of terminal screen so partial progress is never lost
                 source = "terminal_screen_fallback"
-                raw_report = self._hc_text(["read", "--lines", "60", w["terminal"]], timeout=10).strip()
+                raw_report = rt.read_screen(w, lines=60).strip()
 
             want_full = (full_worker in ("*", "all", name))
             if want_full or len(raw_report) <= SUMMARY_CHAR_CAP:
@@ -955,6 +1713,7 @@ class FleetManager:
                 "mode": w["mode"],
                 "task": w["task"],
                 "terminal": w["terminal"],
+                "attach_cmd": live.get("attach_cmd") or w.get("attach_cmd", ""),
                 "status": live.get("live_status", "unknown"),
                 "working": live.get("working", False),
                 "source": source,
@@ -967,6 +1726,7 @@ class FleetManager:
 
         return {
             "run_id": manifest["run_id"],
+            "backend": rt.name,
             "goal": manifest["goal"],
             "brief_path": manifest["brief_path"],
             "ro_workspace_clean": len(ro_unexpected_edits) == 0,
@@ -986,21 +1746,20 @@ class FleetManager:
     ) -> Dict[str, Any]:
         project = self.store.project_root(project)
         manifest = self.load_manifest(project, run_id)
+        rt = self._backend_for_manifest(manifest)
         target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
         if target is None:
             known = ", ".join(w["name"] for w in manifest.get("workers", []))
             raise ValueError(f"unknown worker {worker_name!r} in {manifest['run_id']}; available: {known}")
 
-        args = ["send"]
-        if wait_turn:
-            args.extend(["--wait", "--timeout", str(timeout)])
-        args.extend([target["terminal"], message])
-        res = self._hc_json(args, timeout=(timeout + 15 if wait_turn else 30))
+        res = rt.send_message(target, message, wait_turn=wait_turn, timeout=timeout)
+        self.save_manifest(project, manifest)
         return {
             "run_id": manifest["run_id"],
+            "backend": rt.name,
             "worker": worker_name,
             "terminal": target["terminal"],
-            "result": res,
+            "result": res.get("result"),
         }
 
     def apply_worker(
@@ -1097,14 +1856,14 @@ class FleetManager:
     ) -> Dict[str, Any]:
         project = self.store.project_root(project)
         manifest = self.load_manifest(project, run_id)
+        rt = self._backend_for_manifest(manifest)
         rid = manifest["run_id"]
         rdir = self._run_dir(project, rid)
 
         cleaned_terminals: List[str] = []
         for w in manifest.get("workers", []):
             addr = w["terminal"]
-            self._hc_json(["kill", addr], timeout=10, check=False)
-            self._hc_json(["rm", addr], timeout=10, check=False)
+            rt.terminate_worker(w)
             cleaned_terminals.append(addr)
 
             sbox_s = w.get("sandbox")
@@ -1116,10 +1875,8 @@ class FleetManager:
                     shutil.rmtree(sbox, ignore_errors=True)
 
         if manifest.get("owned_coordinator") and manifest.get("parent_terminal"):
-            c_addr = manifest["parent_terminal"]
-            self._hc_json(["kill", c_addr], timeout=10, check=False)
-            self._hc_json(["rm", c_addr], timeout=10, check=False)
-            cleaned_terminals.append(c_addr)
+            rt.terminate_parent(manifest)
+            cleaned_terminals.append(manifest["parent_terminal"])
 
         sandboxes_root = rdir / "sandboxes"
         if sandboxes_root.exists():
@@ -1141,6 +1898,7 @@ class FleetManager:
                     latest_file.unlink(missing_ok=True)
         return {
             "run_id": rid,
+            "backend": rt.name,
             "cleaned_terminals": cleaned_terminals,
             "reports_preserved": not purge_reports,
             "run_dir": str(rdir) if not purge_reports else None,
@@ -1157,6 +1915,7 @@ class FleetManager:
                 m = json.loads(mpath.read_text(encoding="utf-8"))
                 runs.append({
                     "run_id": m.get("run_id"),
+                    "backend": m.get("backend") or "hc",
                     "status": m.get("status"),
                     "created_at": m.get("created_at"),
                     "goal": m.get("goal"),

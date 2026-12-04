@@ -1,11 +1,11 @@
 ---
 name: baton-fleet
-description: Use when the user wants to fan out tasks across multiple coding CLIs (claude, codex, agy, grok, pi, omp) in parallel, run multi-model reviews/debates, compare competing patch implementations, or orchestrate background sub-agents inside herdr (`hc`) and synthesize their results.
+description: Use when the user wants to fan out tasks across multiple coding CLIs (claude, codex, agy, grok, pi, omp) in parallel, run multi-model reviews/debates, compare competing patch implementations, or orchestrate background sub-agents across any terminal (`tmux` or `hc`) and synthesize their results.
 ---
 
-# Baton Fleet — Multi-CLI Orchestration & Context Linking (`hc` + `agent-baton`)
+# Baton Fleet — Multi-CLI Orchestration & Context Linking (`tmux` / `hc` + `agent-baton`)
 
-Orchestrate heterogeneous coding CLIs (`claude`, `codex`, `agy`, `grok`, `pi`, `omp`) in silent background `herdr-core` (`hc`) PTYs—zero unwanted windows or focus stealing, live attachable/steerable at any time, APFS CoW sandboxed for parallel writes, and context-linked via shared `brief.md` pointers.
+Orchestrate heterogeneous coding CLIs (`claude`, `codex`, `agy`, `grok`, `pi`, `omp`) in silent background PTYs across **any terminal** (`tmux` or `herdr-core` `hc`, auto-detected via `--backend auto|tmux|hc`)—zero unwanted windows or focus stealing, live attachable/steerable at any time, APFS CoW / `git worktree` sandboxed for parallel writes, and context-linked via shared `brief.md` pointers.
 
 ## Role Specialization Guide
 
@@ -20,7 +20,7 @@ Pick heterogeneous workers based on strength rather than cloning one model:
 
 ### 1. Fan out workers (`dispatch`)
 
-Pass file:line pointers via `--context-file` instead of pasting huge blobs. Mark research/review workers `:ro:` (shared `cwd`) and code-editing workers `:rw:` (automatic `<100ms` APFS CoW sandbox):
+Pass file:line pointers via `--context-file` instead of pasting huge blobs. Mark research/review workers `:ro:` (shared `cwd`) and code-editing workers `:rw:` (automatic `<100ms` APFS CoW sandbox or `git worktree` fallback):
 
 ```bash
 baton fleet dispatch \
@@ -34,15 +34,19 @@ baton fleet dispatch \
   --worker "fix-omp:omp:rw:Implement lock-free atomic swap alternative and run pytest"
 ```
 
-### 2. Event-driven wait (`wait`)
+Optional runtime flags:
+- `--backend auto|tmux|hc` (or `BATON_FLEET_BACKEND`): defaults to `auto` (`hc` when inside Herdr or `hc` daemon is healthy, otherwise universal `tmux`; inside `$TMUX` without `$HC_TERMINAL_ID`, prefers `tmux`).
+- `--split`: open side-by-side panes when running inside `tmux` or Herdr.app.
 
-Never `sleep`-poll. Wait via `hc`'s native OSC 7501 state barrier:
+### 2. Wait until settled or blocked (`wait`)
+
+Never hand-write `sleep` polling loops. Wait via `baton fleet wait` (uses `hc` OSC 7501 barrier or `tmux` OSC 7501 stream + atomic `.done.json` sentinel):
 
 ```bash
 baton fleet wait --timeout 300
 ```
 
-- If `blocked_or_attention` is non-empty (e.g. a worker hit a folder-trust or auth prompt), inspect its `screen_tail` or tell the user they can peek/attach with `hc attach <terminal>`.
+- If `blocked_or_attention` is non-empty (e.g. a worker hit an auth or permission prompt), inspect its `screen_tail` or share the returned `attach_cmd` (`tmux attach -t <session>` or `hc attach <terminal>`) so the user can step in directly.
 
 ### 3. Gather bounded summaries & cross-examine (`collect` / `send`)
 
@@ -65,7 +69,7 @@ baton fleet send audit "redteam claims line 88 unlocks before state write — ve
    ```bash
    baton fleet apply --pick fix-pi
    ```
-3. Tear down background `hc` terminals and temporary sandboxes once done (markdown reports under `.agent-baton/fleets/<run-id>/workers/` stay preserved):
+3. Tear down background `tmux` / `hc` worker terminals and temporary sandboxes once done (markdown reports under `.agent-baton/fleets/<run-id>/workers/` stay preserved):
    ```bash
    baton fleet clean
    ```
