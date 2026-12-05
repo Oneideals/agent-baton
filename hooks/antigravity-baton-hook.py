@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Antigravity PreInvocation Hook for Agent Baton.
+"""Antigravity PreInvocation / Stop Hook for Agent Baton.
 
 Reads Antigravity hook input from stdin and outputs injected context steps
-containing baton lease status and active long-term memories.
+containing baton lease status, pending handoffs, rescue hints, and active memories.
 """
 from __future__ import annotations
 
@@ -11,11 +11,86 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
+from typing import Any, Dict, List, Optional
 
-BATON = os.environ.get("BATON_BIN") or os.path.expanduser("~/.local/bin/baton")
+_TOOL_ALIASES = {
+    "claude-code": "claude",
+    "cc": "claude",
+    "agy": "antigravity",
+    "gemini": "antigravity",
+    "oh-my-pi": "omp",
+    "alam": "alma",
+}
+
+
+def _canon_tool(name: Any) -> str:
+    raw = str(name or "").strip().casefold()
+    return _TOOL_ALIASES.get(raw, raw)
+
+
+def _find_baton() -> str:
+    here = pathlib.Path(__file__).resolve()
+    candidates = [
+        os.environ.get("BATON_BIN", ""),
+        os.path.expanduser("~/.local/bin/baton"),
+        os.path.expanduser("~/.agent-baton/bin/baton"),
+        shutil.which("baton") or "",
+        str(here.parents[1] / "bin" / "baton"),
+        str(here.parents[2] / "bin" / "baton"),
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _normalize_ws_path(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    if s.startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(parsed.path or "")
+    return os.path.expanduser(s)
+
+
+def _git_root_from_candidates(payload: Dict[str, Any]) -> tuple[str, str]:
+    candidates: List[str] = []
+    raw_ws = payload.get("workspacePaths")
+    if isinstance(raw_ws, list):
+        for item in raw_ws:
+            norm = _normalize_ws_path(item)
+            if norm:
+                candidates.append(norm)
+    cwd_norm = _normalize_ws_path(payload.get("cwd"))
+    if cwd_norm:
+        candidates.append(cwd_norm)
+    if not candidates:
+        candidates.append(os.getcwd())
+
+    first_valid = ""
+    for cand in candidates:
+        if not os.path.isdir(cand):
+            continue
+        if not first_valid:
+            first_valid = cand
+        try:
+            res = subprocess.run(
+                ["git", "-C", cand, "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, errors="replace", timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return cand, res.stdout.strip()
+        except Exception:
+            pass
+    return (first_valid or os.getcwd()), ""
 
 
 def _extract_session_id(payload: dict) -> str:
@@ -26,26 +101,21 @@ def _extract_session_id(payload: dict) -> str:
     return ""
 
 
-def _write_stop_anchor(cwd: str, payload: dict) -> None:
+def _write_stop_anchor(root: str, payload: dict) -> None:
     try:
-        res = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=3,
-        )
-        if res.returncode != 0 or not res.stdout.strip():
+        if not root:
             return
-        root = res.stdout.strip()
         head = subprocess.run(
             ["git", "-C", root, "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=3,
+            capture_output=True, text=True, errors="replace", timeout=3,
         ).stdout.strip()
         branch = subprocess.run(
             ["git", "-C", root, "branch", "--show-current"],
-            capture_output=True, text=True, timeout=3,
+            capture_output=True, text=True, errors="replace", timeout=3,
         ).stdout.strip()
         st = subprocess.run(
-            ["git", "-C", root, "status", "--porcelain"],
-            capture_output=True, text=True, timeout=3,
+            ["git", "-C", root, "-c", "core.quotepath=false", "status", "--porcelain"],
+            capture_output=True, text=True, errors="replace", timeout=3,
         ).stdout
         dirty = sum(
             1 for ln in st.splitlines()
@@ -87,25 +157,53 @@ def _write_stop_anchor(cwd: str, payload: dict) -> None:
         pass
 
 
+def _format_status_summary(status_json: Dict[str, Any]) -> str:
+    if not status_json:
+        return ""
+    git_info = status_json.get("git") or {}
+    lines = [
+        f"project: {status_json.get('project', '')}",
+        f"git: {git_info.get('state', 'unknown')} branch={git_info.get('branch') or '?'} head={git_info.get('head') or '?'}",
+    ]
+    if git_info.get("error"):
+        lines.append(f"git-error: {git_info['error']}")
+    changes = git_info.get("changes") or []
+    for ch in changes[:15]:
+        lines.append(f"  {ch.get('status', '?')} {ch.get('path', '?')}")
+    if len(changes) > 15:
+        lines.append(f"  ... (+{len(changes) - 15} more changed files)")
+    leases = status_json.get("active_leases") or []
+    lines.append(f"active-leases: {len(leases)}")
+    for l in leases[:5]:
+        lines.append(f"  {l.get('tool')} {l.get('session_id')} {l.get('summary')} files={','.join(l.get('files') or [])}")
+    expired = status_json.get("expired_leases") or []
+    lines.append(f"recently-expired-leases: {len(expired)}")
+    issues = status_json.get("open_issues") or []
+    lines.append(f"open-issues: {len(issues)}")
+    pending_ho = status_json.get("pending_handoffs") or []
+    lines.append(f"pending-handoffs: {len(pending_ho)}")
+    lines.append(f"events: {status_json.get('events', 0)}")
+    return "\n".join(lines)
+
+
 def main() -> None:
-    # Always exit cleanly without failing the agent
     raw_input = sys.stdin.read()
-    payload = {}
+    payload: Dict[str, Any] = {}
     if raw_input.strip():
         try:
-            payload = json.loads(raw_input)
+            loaded = json.loads(raw_input)
+            if isinstance(loaded, dict):
+                payload = loaded
         except Exception:
             pass
 
-    workspaces = payload.get("workspacePaths", [])
-    cwd = workspaces[0] if workspaces else str(payload.get("cwd") or os.getcwd())
+    cwd, root = _git_root_from_candidates(payload)
     hook_event = str(payload.get("hookEventName") or payload.get("event") or "").strip().lower()
     if "--stop" in sys.argv[1:] or hook_event in ("stop", "sessionend", "session_end"):
-        _write_stop_anchor(cwd, payload)
+        _write_stop_anchor(root, payload)
         print(json.dumps({"injectSteps": []}))
         return
 
-    # On subsequent turns, inject a lightweight reminder to prevent attention drift across multi-turn sessions
     raw_inv = payload.get("invocationNum", 1)
     try:
         invocation_num = int(raw_inv)
@@ -120,78 +218,61 @@ def main() -> None:
         print(json.dumps({"injectSteps": [{"ephemeralMessage": reminder}]}, ensure_ascii=False))
         return
 
-    cur_sid = _extract_session_id(payload)
-
-    if not os.path.exists(BATON) or not os.access(BATON, os.X_OK):
+    baton_bin = _find_baton()
+    if not baton_bin:
         print(json.dumps({"injectSteps": []}))
         return
 
-    # Find git root
-    root = ""
-    try:
-        res = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        if res.returncode == 0:
-            root = res.stdout.strip()
-    except Exception:
-        pass
+    cur_sid = _extract_session_id(payload)
+    priority_parts: List[str] = []
+    recall_part = ""
 
-    body_parts = []
     if root:
-        body_parts.append(f"项目根目录: {root}\n")
-        # baton status
-        status_json = {}
+        priority_parts.append(f"项目根目录: {root}\n")
+        status_json: Dict[str, Any] = {}
         try:
-            status_res = subprocess.run(
-                [BATON, "status", root],
-                capture_output=True,
-                text=True,
-                timeout=15,  # 6s 太紧：满负载时 baton status 会超时，救援提示静默消失
+            st_res = subprocess.run(
+                [baton_bin, "status", root, "--json"],
+                capture_output=True, text=True, errors="replace", timeout=8,
             )
-            if status_res.stdout.strip():
-                body_parts.append("[租约与状态]")
-                body_parts.append(status_res.stdout.strip() + "\n")
-            st_json_res = subprocess.run(
-                [BATON, "status", root, "--json"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if st_json_res.returncode == 0 and st_json_res.stdout.strip():
-                status_json = json.loads(st_json_res.stdout)
+            if st_res.returncode == 0 and st_res.stdout.strip():
+                status_json = json.loads(st_res.stdout)
+                st_text = _format_status_summary(status_json)
+                if st_text:
+                    priority_parts.append("[租约与状态]")
+                    priority_parts.append(st_text + "\n")
         except Exception:
             pass
 
-        # pending handoffs (before recall so it never gets truncated)
+        # Pending handoffs BEFORE recall so they are never truncated out
         pending_added = False
         try:
             pu_res = subprocess.run(
-                [BATON, "pickup", "--project", root, "--tool", "antigravity", "--json"],
-                capture_output=True,
-                text=True,
-                timeout=15,
+                [baton_bin, "pickup", "--project", root, "--tool", "antigravity", "--json"],
+                capture_output=True, text=True, errors="replace", timeout=6,
             )
             if pu_res.returncode == 0 and pu_res.stdout.strip():
                 pending_items = json.loads(pu_res.stdout)
-                if isinstance(pending_items, list) and pending_items:
-                    lines = ["[待接力任务 (Pending Handoffs)]"]
-                    for h in reversed(pending_items[-3:]):
-                        hid = h.get("handoff_id", "")
-                        src = h.get("tool", "")
-                        acct = f"/{h['from_account']}" if h.get("from_account") else ""
-                        ws = h.get("workstream", "default")
-                        lines.append(f"- [{str(h.get('mode', 'handoff')).upper()}] {hid} ({src}{acct} -> {h.get('to_tool', 'any')}, ws={ws}): {h.get('summary', '')}")
-                        if h.get("handoff_md_path"):
-                            lines.append(f"  Brief: {h['handoff_md_path']}")
-                        same_flag = " --allow-same-tool" if (src == "antigravity" and (not cur_sid or not str(h.get("session_id") or "").strip())) else ""
-                        sess_flag = (f" --session {shlex.quote(cur_sid)}" if cur_sid else "") + same_flag
-                        lines.append(f"  接力命令: baton resume {shlex.quote(str(root))} --tool antigravity{sess_flag} --handoff-id {shlex.quote(str(hid))}")
-                    body_parts.append("\n".join(lines) + "\n")
-                    pending_added = True
+                if isinstance(pending_items, list):
+                    eligible = [
+                        h for h in pending_items
+                        if isinstance(h, dict) and _canon_tool(h.get("to_tool") or "any") in ("any", "", "antigravity")
+                    ]
+                    if eligible:
+                        lines = ["[待接力任务 (Pending Handoffs)]"]
+                        for h in reversed(eligible[-3:]):
+                            hid = h.get("handoff_id", "")
+                            src = str(h.get("tool") or "")
+                            acct = f"/{h['from_account']}" if h.get("from_account") else ""
+                            ws = h.get("workstream", "default")
+                            lines.append(f"- [{str(h.get('mode', 'handoff')).upper()}] {hid} ({src}{acct} -> {h.get('to_tool', 'any')}, ws={ws}): {h.get('summary', '')}")
+                            if h.get("handoff_md_path"):
+                                lines.append(f"  Brief: {h['handoff_md_path']}")
+                            same_flag = " --allow-same-tool" if (_canon_tool(src) == "antigravity" and (not cur_sid or not str(h.get("session_id") or "").strip())) else ""
+                            sess_flag = (f" --session {shlex.quote(cur_sid)}" if cur_sid else "") + same_flag
+                            lines.append(f"  接力命令: baton resume {shlex.quote(str(root))} --tool antigravity{sess_flag} --handoff-id {shlex.quote(str(hid))}")
+                        priority_parts.append("\n".join(lines) + "\n")
+                        pending_added = True
         except Exception:
             pass
 
@@ -201,14 +282,11 @@ def main() -> None:
             expired = status_json.get("expired_leases") or []
             if dirty or leases or expired:
                 try:
-                    sess_cmd = [BATON, "sessions", root, "--limit", "10", "--json"]
+                    sess_cmd = [baton_bin, "sessions", root, "--limit", "10", "--json"]
                     if cur_sid:
                         sess_cmd.extend(["--exclude-session", cur_sid])
                     sess_res = subprocess.run(
-                        sess_cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
+                        sess_cmd, capture_output=True, text=True, errors="replace", timeout=8,
                     )
                     if sess_res.returncode == 0 and sess_res.stdout.strip():
                         sess_items = json.loads(sess_res.stdout)
@@ -234,7 +312,7 @@ def main() -> None:
                             ]
                             top = (non_boot or recent)[0]
                             sess_flag = f" --session {shlex.quote(cur_sid)}" if cur_sid else ""
-                            body_parts.append(
+                            priority_parts.append(
                                 "[离线救援提示 (Offline Rescue)]\n"
                                 f"检测到未提交改动或未闭/刚过期租约且存在近 24 小时本地会话 [{top.get('tool')}] {top.get('session_id')} ({top.get('updated_at', '')})。\n"
                                 f"如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool antigravity{sess_flag} --auto\n"
@@ -242,17 +320,13 @@ def main() -> None:
                 except Exception:
                     pass
 
-        # baton recall
         try:
             recall_res = subprocess.run(
-                [BATON, "recall", "--project", root, "--limit", "8"],
-                capture_output=True,
-                text=True,
-                timeout=15,
+                [baton_bin, "recall", "--project", root, "--limit", "8"],
+                capture_output=True, text=True, errors="replace", timeout=6,
             )
             if recall_res.stdout.strip():
-                body_parts.append("[活跃记忆: 全局 + 本项目]")
-                body_parts.append(recall_res.stdout.strip() + "\n")
+                recall_part = "[活跃记忆: 全局 + 本项目]\n" + recall_res.stdout.strip() + "\n"
         except Exception:
             pass
 
@@ -269,25 +343,30 @@ def main() -> None:
             "要记里程碑用 `baton remember --category progress`，或写项目自己的 `docs/milestones.md`。"
         )
     else:
-        body_parts.append(f"当前不在 Git 项目内 (cwd: {cwd})\n")
+        priority_parts.append(f"当前不在 Git 项目内 (cwd: {cwd})\n")
         try:
             recall_res = subprocess.run(
-                [BATON, "recall", "--limit", "8"],
-                capture_output=True,
-                text=True,
-                timeout=15,
+                [baton_bin, "recall", "--limit", "8"],
+                capture_output=True, text=True, errors="replace", timeout=6,
             )
             if recall_res.stdout.strip():
-                body_parts.append("[活跃全局记忆]")
-                body_parts.append(recall_res.stdout.strip() + "\n")
+                recall_part = "[活跃全局记忆]\n" + recall_res.stdout.strip() + "\n"
         except Exception:
             pass
 
         rule = "当前不在 Git 项目内，改动非项目文件时记录: `baton workbench --tool antigravity --file <绝对路径> --summary '<说明>'`。"
 
-    content_body = "\n".join(body_parts)
-    if len(content_body) > 4000:
-        content_body = content_body[:4000] + "\n...(已截断; 需要更多请运行 baton recall)"
+    LIMIT = 4000
+    priority_text = "\n".join(priority_parts)
+    if recall_part:
+        remain = max(0, LIMIT - len(priority_text) - 2)
+        if len(recall_part) > remain:
+            recall_part = recall_part[:remain] + "\n...(已截断; 需要更多请运行 baton recall)"
+        content_body = priority_text + ("\n" + recall_part if recall_part.strip() else "")
+    else:
+        content_body = priority_text
+    if len(content_body) > LIMIT + 120:
+        content_body = content_body[:LIMIT] + "\n...(已截断; 需要更多请运行 baton recall)"
 
     message = (
         "## 🎽 Agent Baton 上下文 (PreInvocation 自动注入)\n\n"

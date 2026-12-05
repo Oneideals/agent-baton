@@ -13,7 +13,11 @@ import sys
 
 # 尊重 AGENT_BATON_HOME(与 CLI 同一契约),launchd plist 里设了这个变量。
 ROOT = pathlib.Path(os.environ.get("AGENT_BATON_HOME", "~/.agent-baton")).expanduser()
-sys.path.insert(0, str(ROOT / "lib"))
+_REPO_LIB = pathlib.Path(__file__).resolve().parents[1] / "lib"
+_RUNTIME_LIB = ROOT / "lib"
+for _lib_cand in (_REPO_LIB, _RUNTIME_LIB):
+    if _lib_cand.is_dir() and str(_lib_cand) not in sys.path:
+        sys.path.insert(0, str(_lib_cand))
 from baton_core import Store
 
 
@@ -34,15 +38,18 @@ def main() -> int:
 
     # Refresh local baton projections across registered projects
     sync_results = store.sync_all_projects_git()
+    sync_errors = 0
     for res in sync_results:
         if res.get("committed") or res.get("pushed"):
             print(f"git sync: {res['project']} (commit={res.get('commit')}, pushed={res.get('pushed')})")
-        if res.get("push_error"):
-            print(f"git sync warning [{res['project']}]: {res['push_error']}")
+        err = res.get("push_error") or res.get("error")
+        if err:
+            sync_errors += 1
+            print(f"git sync warning [{res['project']}]: {err}")
 
     for problem in problems:
         print(f"WARNING: {problem}")
-    return 1 if problems else 0
+    return 1 if (problems or sync_errors) else 0
 
 
 if __name__ == "__main__":

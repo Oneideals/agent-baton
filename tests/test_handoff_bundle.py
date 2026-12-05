@@ -588,6 +588,68 @@ class HandoffBundleCoreTests(unittest.TestCase):
         remaining = self.store.pickup(self.project, "codex", accept=False)
         self.assertEqual([r["handoff_id"] for r in remaining], [graceful["handoff_id"]])
 
+    def test_stream4_handoff_bundle_integrity_and_rescue_guards(self):
+        # 1. Missing/empty bundle_sha256 with bundle_path fails verification AND pickup(accept=True) rejects before accepting
+        ho = self.store.handoff(
+            self.project, tool="claude", summary="tamper guard",
+            to_tool="codex", session_id="s-orig", files=["app.py"], attach_transcript=False,
+        )
+        tampered_env = dict(ho, bundle_sha256="")
+        self.assertFalse(self.store._verify_bundle_checksum(self.project, tampered_env))
+
+        ev_path = self.project / ".agent-baton" / "events.jsonl"
+        events_text = ev_path.read_text(encoding="utf-8")
+        # Tamper bundle.json on disk after handoff
+        bundle_json = pathlib.Path(ho["bundle_dir"]) / "bundle.json"
+        bundle_json.write_text('{"tampered": true}\n', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.store.pickup(self.project, "codex", accept=True, handoff_id=ho["handoff_id"], session_id="cx-bad")
+        # Ensure no pickup event was appended to events.jsonl
+        self.assertNotIn('"kind":"pickup"', ev_path.read_text(encoding="utf-8"))
+        # Clean up pending handoff so subsequent rescue tests stay isolated
+        self.store.dismiss_handoff(self.project, handoff_id=ho["handoff_id"], tool="codex", session_id="cx-bad")
+
+        # 2. _select_rescue_source refuses mismatched from_tool + from_session
+        old_cc = os.environ.get("CLAUDE_CONFIG_DIR")
+        old_cx = os.environ.get("CODEX_HOME")
+        iso = self.home / "s4_iso"
+        cc_dir = iso / "cc"
+        cx_dir = iso / "cx"
+        (cc_dir / "projects" / "-proj").mkdir(parents=True)
+        (cx_dir / "sessions").mkdir(parents=True)
+        (cc_dir / "projects" / "-proj" / "cc-s4-1.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cc-s4-1", "cwd": str(self.project.resolve()),
+                "timestamp": "2026-11-28T10:00:00Z", "message": {"role": "user", "content": "rescue work"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        os.environ["CLAUDE_CONFIG_DIR"] = str(cc_dir)
+        os.environ["CODEX_HOME"] = str(cx_dir)
+        try:
+            sel = self.store._select_rescue_source(self.project, from_tool="codex", from_session="cc-s4-1", exclude_session=None)
+            self.assertFalse(sel["ok"])
+
+            # 3. resume(rescue=True) checks conflicting active lease BEFORE creating rescue handoff
+            self.store.start(self.project, "claude", "busy", ["app.py"], session_id="cc-busy-1")
+            ev_count_before = len(ev_path.read_text(encoding="utf-8").splitlines())
+            with self.assertRaises(hc.ActiveLeaseError):
+                self.store.resume(
+                    self.project, "codex", session_id="cc-busy-1",
+                    rescue=True, from_tool="claude", from_session="cc-s4-1",
+                )
+            ev_count_after = len(ev_path.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(ev_count_before, ev_count_after)
+        finally:
+            if old_cc is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = old_cc
+            if old_cx is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = old_cx
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -90,6 +90,7 @@ _URL_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]{0,15}://)([^/\s:@]{1,128})
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(?:(?:^|_|-)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|private[_-]?key|cookie|authorization|credential)(?:$|_|-|[0-9])|(?:^|_|-)(?:id|auth|access|refresh|session|csrf|bearer|api|private|client|oauth|pat|github|slack|bot)?[_-]?token$)"
 )
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _PROSE_AFTER_COLON = frozenset({
     "the", "a", "an", "this", "that", "is", "are", "was", "were", "represents",
     "contains", "stores", "holds", "means", "returns", "accepts", "requires",
@@ -103,11 +104,28 @@ _UNBOUNDED_SECRET_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,})\b"),
     re.compile(
-        r"""(?i)((?:\\?["'])?\b(?:[A-Z0-9_]*(?:API_?KEY|ACCESS_?TOKEN|SECRET_?KEY|PRIVATE_?KEY|PRIVATE_?TOKEN|TOKEN|SECRET|PASSWORD|PASSWD|COOKIE)[A-Z0-9_]*|api[_-]?key|private[_-]?key|token|password|secret|cookie)(?:\\?["'])?\s*[:=]\s*)(?:\\"[^"\n]{4,}?(?:\\"|$)|"(?:\\.|[^"\\\n]){4,}(?:"|$)|'(?:\\.|[^'\\\n]){4,}(?:'|$)|[^\s,;"'\\}]{4,})"""
+        r"""(?i)((?:\\?["'])?\b(?:[A-Z0-9_]*(?:API_?KEY|ACCESS_?TOKEN|REFRESH_?TOKEN|AUTH_?TOKEN|SESSION_?TOKEN|BEARER_?TOKEN|SECRET_?KEY|CLIENT_?SECRET|PRIVATE_?KEY|PRIVATE_?TOKEN|TOKEN|SECRET|PASSWORD|PASSWD|COOKIE)[A-Z0-9_]*|api[_-]?key|private[_-]?key|token|password|secret|cookie)(?:\\?["'])?\s*[:=]\s*)(?:\\"[^"\n]{4,}?(?:\\"|$)|"(?:\\.|[^"\\\n]){4,}(?:"|$)|'(?:\\.|[^'\\\n]){4,}(?:'|$)|[^\s,;"'\\}]{4,})"""
     ),
 )
 
 _MATCH_RANK = {"exact": 0, "subdir": 1, "sibling_worktree": 2, "all": 3}
+
+
+def _is_sensitive_key(key: str) -> bool:
+    if not key:
+        return False
+    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key)
+    return bool(_SENSITIVE_KEY_RE.search(key) or _SENSITIVE_KEY_RE.search(snake))
+
+
+def _scrub_surrogates(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+    if isinstance(value, list):
+        return [_scrub_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {_scrub_surrogates(str(k)): _scrub_surrogates(v) for k, v in value.items()}
+    return value
 
 
 def canonical_tool_name(tool: str) -> str:
@@ -153,9 +171,10 @@ def redact_unbounded(text: str) -> str:
     return out
 
 
-def _redact_excerpt(text: str, limit: int = 2000) -> str:
+def _redact_excerpt(text: str, limit: Optional[int] = None) -> str:
     """Redact before truncating so truncated secrets cannot survive boundary cuts."""
-    return redact_unbounded(text)[:limit]
+    redacted = redact_unbounded(text)
+    return redacted[:limit] if limit is not None else redacted
 
 
 def _redact_value(value: Any) -> Any:
@@ -168,7 +187,7 @@ def _redact_value(value: Any) -> Any:
         out: Dict[str, Any] = {}
         for k, v in value.items():
             ks = str(k)
-            if _SENSITIVE_KEY_RE.search(ks):
+            if _is_sensitive_key(ks):
                 if isinstance(v, str):
                     out[ks] = "[REDACTED]" if v else v
                 elif isinstance(v, list):
@@ -199,7 +218,7 @@ def normalize_path(raw: Optional[str]) -> Optional[str]:
         return None
     try:
         return str(p.resolve())
-    except OSError:
+    except (OSError, ValueError):
         return s.rstrip("/") or "/"
 
 
@@ -236,12 +255,12 @@ def match_project_path(
     target = str(project_root.expanduser().resolve())
     if norm_sess == target:
         return "exact"
-    if norm_sess.startswith(target.rstrip("/") + "/"):
-        return "subdir"
     for wt in worktree_roots:
         wt_s = str(wt.expanduser().resolve())
         if norm_sess == wt_s or norm_sess.startswith(wt_s.rstrip("/") + "/"):
             return "sibling_worktree"
+    if norm_sess.startswith(target.rstrip("/") + "/"):
+        return "subdir"
     return None
 
 
@@ -250,6 +269,8 @@ def normalize_timestamp(value: Any) -> str:
         return ""
     if isinstance(value, (int, float)):
         raw_num = float(value)
+        if raw_num <= 0:
+            return ""
         mag = abs(raw_num)
         if mag >= 1e17:
             sec = raw_num / 1e9
@@ -272,7 +293,11 @@ def normalize_timestamp(value: Any) -> str:
         except ValueError:
             return ""
     try:
-        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00").replace(" ", "T"))
+        iso_s = re.sub(r"^(\d{4}-\d{2}-\d{2})\s+", r"\1T", s)
+        iso_s = re.sub(r"\s+([+-]\d{2}:?\d{2}|[zZ])$", r"\1", iso_s)
+        if iso_s.endswith(("Z", "z")):
+            iso_s = iso_s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(iso_s)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=dt.timezone.utc)
         return parsed.astimezone(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -409,7 +434,10 @@ class CanonicalTranscript:
 @contextlib.contextmanager
 def sqlite_readonly(db_path: pathlib.Path) -> Iterator[sqlite3.Connection]:
     """Open SQLite strictly read-only without ever mutating or creating sidecars in the source directory."""
-    db_path = pathlib.Path(db_path)
+    try:
+        db_path = pathlib.Path(db_path).expanduser().resolve()
+    except OSError as exc:
+        raise sqlite3.OperationalError(f"cannot resolve sqlite path {db_path}: {exc}") from exc
     if not db_path.is_file():
         raise sqlite3.OperationalError(f"sqlite database file not found: {db_path}")
     tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -425,7 +453,7 @@ def sqlite_readonly(db_path: pathlib.Path) -> Iterator[sqlite3.Connection]:
                 conn = sqlite3.connect(uri, uri=True, timeout=1.0)
                 conn.execute("PRAGMA query_only = ON")
                 conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            except sqlite3.OperationalError:
+            except (sqlite3.Error, OSError):
                 if conn is not None:
                     try:
                         conn.close()
@@ -438,7 +466,7 @@ def sqlite_readonly(db_path: pathlib.Path) -> Iterator[sqlite3.Connection]:
             os.chmod(tmp_dir.name, 0o700)
             snap_db = pathlib.Path(tmp_dir.name) / db_path.name
             shutil.copy2(db_path, snap_db)
-            for suffix in ("-wal", "-shm", "-journal"):
+            for suffix in ("-wal", "-journal"):
                 sidecar = pathlib.Path(str(db_path) + suffix)
                 if sidecar.exists() and sidecar.is_file():
                     try:
@@ -450,14 +478,13 @@ def sqlite_readonly(db_path: pathlib.Path) -> Iterator[sqlite3.Connection]:
                 conn = sqlite3.connect(snap_uri, uri=True, timeout=1.0)
                 conn.execute("PRAGMA query_only = ON")
                 conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            except sqlite3.OperationalError:
+            except sqlite3.Error:
                 if conn is not None:
                     try:
                         conn.close()
                     except Exception:
                         pass
                     conn = None
-                # WAL recovery on private temp copy may need writable shm creation inside tmp_dir only
                 conn = sqlite3.connect(str(snap_db), timeout=1.0)
                 conn.execute("PRAGMA query_only = ON")
                 conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
@@ -620,13 +647,24 @@ def _flatten_text_blocks(content: Any, loss: Optional[LossAccounting] = None) ->
                     if loss is not None:
                         loss.omitted_attachments += 1
                     continue
-                if itype in ("text", "input_text", "output_text", ""):
-                    txt = item.get("text") or item.get("content") or ""
+                if itype in ("text", "input_text", "output_text", "output_value", ""):
+                    txt = item.get("text") or item.get("content") or item.get("value") or item.get("text_delta") or ""
                     if isinstance(txt, str) and txt:
                         parts.append(txt)
         return "\n".join(parts).strip()
     if isinstance(content, dict):
-        return str(content.get("text") or content.get("content") or "")
+        for key in ("text", "content", "value", "text_delta", "message"):
+            v = content.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            if isinstance(v, (list, dict)):
+                nested = _flatten_text_blocks(v, loss)
+                if nested:
+                    return nested
+        try:
+            return json.dumps(content, ensure_ascii=False)
+        except Exception:
+            return str(content)
     return str(content)
 
 
@@ -758,7 +796,9 @@ def _discover_claude(project: pathlib.Path, worktrees: Sequence[pathlib.Path], a
         has_custom_title = False
         updated = _file_mtime_iso(fp)
         lines_scanned = 0
+        saw_valid = False
         for obj in iter_jsonl_safe(fp):
+            saw_valid = True
             lines_scanned += 1
             t = obj.get("type")
             if obj.get("cwd") and not cwd:
@@ -778,6 +818,8 @@ def _discover_claude(project: pathlib.Path, worktrees: Sequence[pathlib.Path], a
                 break
             if cwd and title and lines_scanned >= 100:
                 break
+        if not saw_valid:
+            continue
         # Tail-check the last 32 KiB for a later custom-title event if we stopped early
         if not has_custom_title:
             try:
@@ -809,6 +851,9 @@ def _discover_claude(project: pathlib.Path, worktrees: Sequence[pathlib.Path], a
 
 
 def _load_claude(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
+    session_ref = (session_ref or "").strip()
+    if not session_ref:
+        return None
     fp = pathlib.Path(session_ref).expanduser()
     if not fp.is_file():
         projects_dir = _claude_root() / "projects"
@@ -817,9 +862,7 @@ def _load_claude(session_ref: str, project: Optional[pathlib.Path]) -> Optional[
             key=_safe_mtime,
             reverse=True,
         ) if projects_dir.exists() else []
-        matches = [p for p in all_jsonl if p.name == f"{session_ref}.jsonl"]
-        if not matches:
-            matches = [p for p in all_jsonl if session_ref in p.name]
+        matches = [p for p in all_jsonl if p.stem == session_ref or p.name == session_ref]
         if not matches:
             for cand in all_jsonl[:250]:
                 idx = 0
@@ -828,7 +871,7 @@ def _load_claude(session_ref: str, project: Optional[pathlib.Path]) -> Optional[
                         matches.append(cand)
                         break
                     idx += 1
-                    if idx >= 30:
+                    if idx >= 100:
                         break
                 if matches:
                     break
@@ -911,13 +954,13 @@ def _load_claude(session_ref: str, project: Optional[pathlib.Path]) -> Optional[
                 joined = "\n".join(user_texts).strip()
                 if joined:
                     if not title:
-                        title = joined.splitlines()[0][:140]
+                        title = _extract_claude_title(joined) or joined.splitlines()[0][:140]
                     turns.append(CanonicalTurn(turn=0, role="user", ts=ts, tool_source="claude", text=joined))
             else:
                 txt = _flatten_text_blocks(content, loss)
                 if txt:
                     if not title:
-                        title = txt.splitlines()[0][:140]
+                        title = _extract_claude_title(txt) or txt.splitlines()[0][:140]
                     turns.append(CanonicalTurn(turn=0, role="user", ts=ts, tool_source="claude", text=txt))
         elif otype == "assistant":
             msg = _as_dict(obj.get("message"))
@@ -984,7 +1027,9 @@ def _discover_codex(project: pathlib.Path, worktrees: Sequence[pathlib.Path], al
         session_id = fp.stem
         title = ""
         updated = _file_mtime_iso(fp)
+        saw_valid = False
         for obj in iter_jsonl_safe(fp):
+            saw_valid = True
             t = obj.get("type")
             pl = obj.get("payload") or {}
             if t == "session_meta" and isinstance(pl, dict):
@@ -998,6 +1043,8 @@ def _discover_codex(project: pathlib.Path, worktrees: Sequence[pathlib.Path], al
                         title = cand_title
             if cwd and title:
                 break
+        if not saw_valid:
+            continue
         match_kind = "all" if all_projects else match_project_path(cwd, project, worktrees)
         if not match_kind:
             continue
@@ -1009,11 +1056,17 @@ def _discover_codex(project: pathlib.Path, worktrees: Sequence[pathlib.Path], al
 
 
 def _load_codex(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
+    session_ref = (session_ref or "").strip()
+    if not session_ref:
+        return None
     fp = pathlib.Path(session_ref).expanduser()
     if not fp.is_file():
         sess_dir = _codex_root() / "sessions"
         all_jsonl = sorted(sess_dir.rglob("*.jsonl"), key=_safe_mtime, reverse=True) if sess_dir.exists() else []
-        matches = [p for p in all_jsonl if session_ref in p.name]
+        matches = [
+            p for p in all_jsonl
+            if p.stem == session_ref or p.name == session_ref or p.stem.endswith("-" + session_ref)
+        ]
         if not matches and all_jsonl:
             for cand in all_jsonl[:200]:
                 idx = 0
@@ -1023,7 +1076,7 @@ def _load_codex(session_ref: str, project: Optional[pathlib.Path]) -> Optional[C
                         matches.append(cand)
                         break
                     idx += 1
-                    if idx >= 30:
+                    if idx >= 100:
                         break
                 if matches:
                     break
@@ -1151,10 +1204,22 @@ def _discover_grok(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all
                             title=resolved_title or str(sid), updated_at=normalize_timestamp(updated_at),
                             source_path=src, match_kind=match_kind,
                         ))
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             pass
 
-    for ch in sorted(sess_root.rglob("chat_history.jsonl"), key=_safe_mtime, reverse=True)[:150]:
+    grok_marker_files: List[pathlib.Path] = []
+    seen_sdirs: set[pathlib.Path] = set()
+    for mf in sorted(
+        [*sess_root.rglob("chat_history.jsonl"), *sess_root.rglob("updates.jsonl")],
+        key=_safe_mtime,
+        reverse=True,
+    ):
+        if mf.parent in seen_sdirs:
+            continue
+        seen_sdirs.add(mf.parent)
+        grok_marker_files.append(mf)
+
+    for ch in grok_marker_files[:150]:
         sdir = ch.parent
         sid = sdir.name
         if sid in seen_ids:
@@ -1182,6 +1247,7 @@ def _discover_grok(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all
                 updated = normalize_timestamp(so.get("updated_at") or so.get("last_active_at")) or updated
             except Exception:
                 pass
+        seen_ids.add(sid)
         out.append(SessionDescriptor(
             tool="grok", session_id=sid, cwd=cwd, title=title,
             updated_at=updated, source_path=str(sdir), match_kind=match_kind,
@@ -1190,13 +1256,21 @@ def _discover_grok(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all
 
 
 def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
+    session_ref = (session_ref or "").strip()
+    if not session_ref:
+        return None
     sess_root = _grok_root() / "sessions"
     sdir = pathlib.Path(session_ref).expanduser()
     if sdir.is_file():
         sdir = sdir.parent
     has_grok_files = sdir.is_dir() and any((sdir / fn).is_file() for fn in ("chat_history.jsonl", "updates.jsonl", "summary.json"))
     if not has_grok_files:
-        matches = [p.parent for p in sess_root.rglob("chat_history.jsonl") if p.parent.name == session_ref] if sess_root.exists() else []
+        matches: List[pathlib.Path] = []
+        if sess_root.exists():
+            for pat in ("chat_history.jsonl", "updates.jsonl", "summary.json"):
+                matches = [p.parent for p in sess_root.rglob(pat) if p.parent.name == session_ref]
+                if matches:
+                    break
         if not matches:
             return None
         sdir = matches[0]
@@ -1214,8 +1288,10 @@ def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
         except Exception:
             pass
     recap = ""
-    updated = _file_mtime_iso(sdir / "chat_history.jsonl")
+    ch = sdir / "chat_history.jsonl"
+    up = sdir / "updates.jsonl"
     sf = sdir / "summary.json"
+    updated = _file_mtime_iso(ch if ch.exists() else (up if up.exists() else (sf if sf.exists() else ch)))
     if sf.exists():
         try:
             so = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
@@ -1227,8 +1303,7 @@ def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
 
     title = ""
     pending_calls: Dict[str, CanonicalToolCall] = {}
-    ch = sdir / "chat_history.jsonl"
-    for obj in iter_jsonl_safe(ch, loss):
+    for obj in (iter_jsonl_safe(ch, loss) if ch.exists() else ()):
         role = str(obj.get("role") or obj.get("type") or "")
         ts = normalize_timestamp(obj.get("timestamp"))
         if role == "reasoning" or obj.get("encrypted_content"):
@@ -1333,6 +1408,8 @@ def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
             a_txt = "".join(pending_agent_chunks).strip()
             recovered_any = False
             if u_txt and not any(t.role == "user" and t.text == u_txt for t in turns):
+                if not title:
+                    title = u_txt.splitlines()[0][:140]
                 turns.append(CanonicalTurn(turn=0, role="user", ts=last_up_ts, tool_source="grok", text=u_txt))
                 recovered_any = True
             if a_txt and not any(t.role == "assistant" and t.text == a_txt for t in turns):
@@ -1388,7 +1465,9 @@ def _discover_tree_jsonl(
         has_explicit_title = False
         has_session_header = False
         updated = _file_mtime_iso(fp)
+        lines_scanned = 0
         for obj in iter_jsonl_safe(fp):
+            lines_scanned += 1
             t = obj.get("type")
             if t == "session":
                 has_session_header = True
@@ -1403,10 +1482,32 @@ def _discover_tree_jsonl(
                     txt = _flatten_text_blocks(msg.get("content"))
                     if txt:
                         title = txt.splitlines()[0][:140]
-            if has_session_header and cwd and title:
+            if has_session_header and cwd and has_explicit_title:
+                break
+            if has_session_header and cwd and title and lines_scanned >= 50:
                 break
         if not has_session_header:
             continue
+        if not has_explicit_title:
+            try:
+                size = fp.stat().st_size
+                if size > 0:
+                    with fp.open("rb") as tfh:
+                        if size > 32768:
+                            tfh.seek(size - 32768)
+                            tfh.readline()
+                        for raw_line in tfh:
+                            if b'"title"' not in raw_line:
+                                continue
+                            try:
+                                tobj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(tobj, dict) and tobj.get("type") == "title" and tobj.get("title"):
+                                title = str(tobj["title"])
+                                has_explicit_title = True
+            except OSError:
+                pass
         match_kind = "all" if all_projects else match_project_path(cwd, project, worktrees)
         if not match_kind:
             continue
@@ -1419,6 +1520,9 @@ def _discover_tree_jsonl(
 
 
 def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) -> Optional[CanonicalTranscript]:
+    session_ref = (session_ref or "").strip()
+    if not session_ref:
+        return None
     fp = pathlib.Path(session_ref).expanduser()
     if not fp.is_file():
         all_jsonl = sorted(
@@ -1429,7 +1533,10 @@ def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) ->
             key=_safe_mtime,
             reverse=True,
         ) if sessions_dir.exists() else []
-        matches = [p for p in all_jsonl if session_ref in p.name]
+        matches = [
+            p for p in all_jsonl
+            if p.stem == session_ref or p.name == session_ref or p.stem.endswith("_" + session_ref)
+        ]
         if not matches and all_jsonl:
             for cand in all_jsonl[:200]:
                 for obj in iter_jsonl_safe(cand):
@@ -1501,7 +1608,8 @@ def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) ->
             loss.warnings.append(f"{tool} session tree has missing parentId; fell back to linear record order")
             active_nodes = ordered_nodes
         else:
-            active_nodes = chain
+            idless_nodes = [n for n in ordered_nodes if not (isinstance(n.get("id"), str) and n.get("id"))]
+            active_nodes = chain + idless_nodes
     else:
         active_nodes = ordered_nodes
 
@@ -1604,7 +1712,7 @@ def _discover_omp(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all_
                     for s in found:
                         if not s.extra.get("has_explicit_title") and s.session_id in title_map:
                             s.title = title_map[s.session_id][:140]
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             pass
     return found
 
@@ -1631,7 +1739,7 @@ def _load_omp(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Can
                     ).fetchone()
                     if row and row[0]:
                         tr.title = str(row[0])
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             pass
     return tr
 
@@ -1640,16 +1748,20 @@ def _load_omp(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Can
 # 6. Antigravity Adapter (~/.gemini/antigravity-cli/conversation_summaries.db)
 # ---------------------------------------------------------------------------
 
-def _antigravity_root() -> pathlib.Path:
+def _antigravity_roots() -> List[pathlib.Path]:
     if "ANTIGRAVITY_HOME" in os.environ:
-        return pathlib.Path(os.environ["ANTIGRAVITY_HOME"]).expanduser()
+        return [pathlib.Path(os.environ["ANTIGRAVITY_HOME"]).expanduser()]
     cli_root = pathlib.Path("~/.gemini/antigravity-cli").expanduser()
-    if (cli_root / "conversation_summaries.db").exists():
-        return cli_root
     ide_root = pathlib.Path("~/.gemini/antigravity").expanduser()
-    if (ide_root / "conversation_summaries.db").exists():
-        return ide_root
-    return cli_root
+    roots: List[pathlib.Path] = []
+    for cand in (cli_root, ide_root):
+        if (cand / "conversation_summaries.db").exists() or (cand / "brain").is_dir():
+            roots.append(cand)
+    return roots or [cli_root]
+
+
+def _antigravity_root() -> pathlib.Path:
+    return _antigravity_roots()[0]
 
 
 def _parse_ag_workspace_uris(raw: Any) -> List[str]:
@@ -1669,40 +1781,46 @@ def _parse_ag_workspace_uris(raw: Any) -> List[str]:
 
 
 def _discover_antigravity(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all_projects: bool) -> List[SessionDescriptor]:
-    db_path = _antigravity_root() / "conversation_summaries.db"
-    if not db_path.exists():
-        return []
     out: List[SessionDescriptor] = []
-    try:
-        with sqlite_readonly(db_path) as con:
-            if not _table_exists(con, "conversation_summaries"):
-                return []
-            rows = con.execute(
-                "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris "
-                "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 300"
-            ).fetchall()
-            for cid, title, preview, steps, lmt, uris_raw in rows:
-                uris = _parse_ag_workspace_uris(uris_raw)
-                matched_cwd = ""
-                match_kind: Optional[str] = "all" if all_projects else None
-                for u in uris:
-                    mk = match_project_path(u, project, worktrees)
-                    if mk:
-                        match_kind = mk
-                        matched_cwd = normalize_path(u) or u
-                        break
-                if not matched_cwd and uris:
-                    matched_cwd = normalize_path(uris[0]) or uris[0]
-                if not match_kind:
+    seen_cids: set[str] = set()
+    for root in _antigravity_roots():
+        db_path = root / "conversation_summaries.db"
+        if not db_path.exists():
+            continue
+        try:
+            with sqlite_readonly(db_path) as con:
+                if not _table_exists(con, "conversation_summaries"):
                     continue
-                out.append(SessionDescriptor(
-                    tool="antigravity", session_id=str(cid), cwd=matched_cwd,
-                    title=str(title or preview or cid)[:140],
-                    updated_at=normalize_timestamp(lmt), source_path=str(db_path),
-                    match_kind=match_kind, turn_count=int(steps) if steps is not None else None,
-                ))
-    except sqlite3.Error:
-        return []
+                rows = con.execute(
+                    "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris "
+                    "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 300"
+                ).fetchall()
+                for cid, title, preview, steps, lmt, uris_raw in rows:
+                    cid_s = str(cid)
+                    if cid_s in seen_cids:
+                        continue
+                    uris = _parse_ag_workspace_uris(uris_raw)
+                    matched_cwd = ""
+                    match_kind: Optional[str] = "all" if all_projects else None
+                    for u in uris:
+                        mk = match_project_path(u, project, worktrees)
+                        if mk:
+                            match_kind = mk
+                            matched_cwd = normalize_path(u) or u
+                            break
+                    if not matched_cwd and uris:
+                        matched_cwd = normalize_path(uris[0]) or uris[0]
+                    if not match_kind:
+                        continue
+                    seen_cids.add(cid_s)
+                    out.append(SessionDescriptor(
+                        tool="antigravity", session_id=cid_s, cwd=matched_cwd,
+                        title=str(title or preview or cid_s)[:140],
+                        updated_at=normalize_timestamp(lmt), source_path=str(db_path),
+                        match_kind=match_kind, turn_count=int(steps) if steps is not None else None,
+                    ))
+        except (sqlite3.Error, OSError):
+            continue
     return out
 
 
@@ -1762,9 +1880,24 @@ def _parse_antigravity_brain_logs(
                     ))
                 continue
 
+            if otype == "ERROR_MESSAGE":
+                loss.source_aborted = True
+                err_msg = content or str(obj.get("error") or "")
+                if err_msg.strip():
+                    turns.append(CanonicalTurn(
+                        turn=0, role="system", ts=ts, tool_source="antigravity",
+                        text=f"[error] {err_msg}".strip(), item_type="error",
+                    ))
+                continue
+
             if otype == "PLANNER_RESPONSE":
                 if obj.get("thinking"):
                     loss.omitted_reasoning_blocks += 1
+                err_obj = obj.get("error")
+                if status == "ERROR" or err_obj:
+                    loss.source_aborted = True
+                    if not content.strip() and err_obj:
+                        content = f"[error] {err_obj}"
                 tcalls: List[CanonicalToolCall] = []
                 raw_tcs = obj.get("tool_calls") or []
                 if isinstance(raw_tcs, list):
@@ -1796,7 +1929,10 @@ def _parse_antigravity_brain_logs(
                     m_bg = _AG_TASK_RUN_RE.search(content)
                     if m_bg:
                         bg_tasks[m_bg.group(1)] = tc
-                        continue
+                    else:
+                        tc.status = "dangling"
+                        loss.source_aborted = True
+                    continue
                 is_err, code = _detect_shell_error(content, tc.name)
                 if status == "ERROR":
                     is_err = True
@@ -1856,83 +1992,90 @@ def _collect_antigravity_brain_artifacts(brain_dir: pathlib.Path) -> Tuple[List[
 
 
 def _load_antigravity(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
-    root = _antigravity_root()
-    db_path = root / "conversation_summaries.db"
-    brain_dir = root / "brain" / session_ref
-    loss = LossAccounting()
-    turns: List[CanonicalTurn] = []
-    fts_turns: List[CanonicalTurn] = []
-    cwd = ""
-    title = session_ref
-    updated = ""
-    recap = ""
-    found_in_db = False
-
-    if db_path.exists():
-        try:
-            with sqlite_readonly(db_path) as con:
-                if _table_exists(con, "conversation_summaries"):
-                    meta = con.execute(
-                        "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, raw_summary "
-                        "FROM conversation_summaries WHERE conversation_id = ?",
-                        (session_ref,),
-                    ).fetchone()
-                    if meta:
-                        found_in_db = True
-                        cid, title_v, preview, lmt, uris_raw, raw_summary = meta
-                        uris = _parse_ag_workspace_uris(uris_raw)
-                        cwd = normalize_path(uris[0]) or "" if uris else ""
-                        title = str(title_v or preview or cid)
-                        updated = normalize_timestamp(lmt)
-                        if isinstance(raw_summary, (bytes, bytearray, memoryview)):
-                            recap = str(preview or "")
-                        else:
-                            recap = str(raw_summary or preview or "")
-                        if _table_exists(con, "conversations_fts"):
-                            chunks = con.execute(
-                                "SELECT chunk_index, user_body, agent_body FROM conversations_fts WHERE conversation_id = ? ORDER BY CAST(chunk_index AS INTEGER) ASC",
-                                (session_ref,),
-                            ).fetchall()
-                            for _, ub, ab in chunks:
-                                if ub and str(ub).strip():
-                                    fts_turns.append(CanonicalTurn(turn=0, role="user", ts=updated, tool_source="antigravity", text=str(ub).strip()))
-                                if ab and str(ab).strip():
-                                    fts_turns.append(CanonicalTurn(turn=0, role="assistant", ts=updated, tool_source="antigravity", text=str(ab).strip()))
-        except sqlite3.Error as exc:
-            loss.warnings.append(f"antigravity db read error: {exc}")
-            if not brain_dir.is_dir():
-                return None
-
-    brain_turns, brain_log_path = _parse_antigravity_brain_logs(brain_dir, loss)
-    if not found_in_db and not brain_turns:
+    session_ref = (session_ref or "").strip()
+    if not session_ref:
         return None
+    for root in _antigravity_roots():
+        db_path = root / "conversation_summaries.db"
+        brain_dir = root / "brain" / session_ref
+        loss = LossAccounting()
+        turns: List[CanonicalTurn] = []
+        fts_turns: List[CanonicalTurn] = []
+        cwd = ""
+        title = session_ref
+        updated = ""
+        recap = ""
+        found_in_db = False
 
-    if brain_turns:
-        turns = brain_turns
-        if not updated:
-            updated = brain_turns[-1].ts or _file_mtime_iso(pathlib.Path(brain_log_path))
-        if not cwd and project is not None:
-            cwd = str(pathlib.Path(project).expanduser().resolve())
-        source_path = brain_log_path
-    else:
-        turns = fts_turns
-        source_path = str(db_path)
-        if not turns:
-            loss.warnings.append("no FTS transcript chunks available in conversation_summaries.db; recovered summary/preview and brain artifacts only")
+        if db_path.exists():
+            try:
+                with sqlite_readonly(db_path) as con:
+                    if _table_exists(con, "conversation_summaries"):
+                        meta = con.execute(
+                            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, raw_summary "
+                            "FROM conversation_summaries WHERE conversation_id = ?",
+                            (session_ref,),
+                        ).fetchone()
+                        if meta:
+                            found_in_db = True
+                            cid, title_v, preview, lmt, uris_raw, raw_summary = meta
+                            uris = _parse_ag_workspace_uris(uris_raw)
+                            cwd = normalize_path(uris[0]) or "" if uris else ""
+                            title = str(title_v or preview or cid)
+                            updated = normalize_timestamp(lmt)
+                            if isinstance(raw_summary, (bytes, bytearray, memoryview)):
+                                recap = str(preview or "")
+                            else:
+                                recap = str(raw_summary or preview or "")
+                            if _table_exists(con, "conversations_fts"):
+                                try:
+                                    chunks = con.execute(
+                                        "SELECT chunk_index, user_body, agent_body FROM conversations_fts WHERE conversation_id = ? ORDER BY CAST(chunk_index AS INTEGER) ASC",
+                                        (session_ref,),
+                                    ).fetchall()
+                                    for _, ub, ab in chunks:
+                                        if ub and str(ub).strip():
+                                            fts_turns.append(CanonicalTurn(turn=0, role="user", ts=updated, tool_source="antigravity", text=str(ub).strip()))
+                                        if ab and str(ab).strip():
+                                            fts_turns.append(CanonicalTurn(turn=0, role="assistant", ts=updated, tool_source="antigravity", text=str(ab).strip()))
+                                except sqlite3.Error:
+                                    pass
+            except (sqlite3.Error, OSError) as exc:
+                loss.warnings.append(f"antigravity db read error: {exc}")
+                if not brain_dir.is_dir():
+                    continue
 
-    brain_files, brain_artifacts = _collect_antigravity_brain_artifacts(brain_dir)
-    meta_out: Dict[str, Any] = {}
-    if brain_files:
-        meta_out["brain_files"] = brain_files
-    if brain_artifacts:
-        meta_out["brain_artifacts"] = brain_artifacts
+        brain_turns, brain_log_path = _parse_antigravity_brain_logs(brain_dir, loss)
+        if not found_in_db and not brain_turns:
+            continue
 
-    return CanonicalTranscript(
-        tool="antigravity", session_id=session_ref, cwd=cwd, source_path=source_path,
-        title=title, updated_at=updated, recap=recap,
-        turns=_finalize_turns(turns, loss), loss=loss,
-        metadata=meta_out,
-    )
+        if brain_turns:
+            turns = brain_turns
+            if not updated:
+                updated = brain_turns[-1].ts or _file_mtime_iso(pathlib.Path(brain_log_path))
+            if not cwd and project is not None:
+                cwd = str(pathlib.Path(project).expanduser().resolve())
+            source_path = brain_log_path
+        else:
+            turns = fts_turns
+            source_path = str(db_path)
+            if not turns:
+                loss.warnings.append("no FTS transcript chunks available in conversation_summaries.db; recovered summary/preview and brain artifacts only")
+
+        brain_files, brain_artifacts = _collect_antigravity_brain_artifacts(brain_dir)
+        meta_out: Dict[str, Any] = {}
+        if brain_files:
+            meta_out["brain_files"] = brain_files
+        if brain_artifacts:
+            meta_out["brain_artifacts"] = brain_artifacts
+
+        return CanonicalTranscript(
+            tool="antigravity", session_id=session_ref, cwd=cwd, source_path=source_path,
+            title=title, updated_at=updated, recap=recap,
+            turns=_finalize_turns(turns, loss), loss=loss,
+            metadata=meta_out,
+        )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1984,7 +2127,7 @@ def _discover_opencode(project: pathlib.Path, worktrees: Sequence[pathlib.Path],
                         title=str(title or sid)[:140], updated_at=normalize_timestamp(t_upd),
                         source_path=str(db_path), match_kind=match_kind,
                     ))
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return []
     return out
 
@@ -2075,6 +2218,12 @@ def _load_opencode(session_ref: str, project: Optional[pathlib.Path]) -> Optiona
                         txt_parts: List[str] = []
                         if obj.get("content"):
                             txt_parts.append(_flatten_text_blocks(obj.get("content"), loss))
+                        if obj.get("error"):
+                            loss.source_aborted = True
+                            err_obj = _as_dict(obj.get("error"))
+                            err_msg = str(err_obj.get("message") or obj.get("error") or "").strip()
+                            if err_msg:
+                                txt_parts.append(f"[error] {redact_unbounded(err_msg)}")
                         tcalls: List[CanonicalToolCall] = []
                         for ptype, pdata in parts_by_msg.get(str(mid), []):
                             try:
@@ -2138,6 +2287,10 @@ def _load_opencode(session_ref: str, project: Optional[pathlib.Path]) -> Optiona
                     was_compacted = bool(time_obj.get("compacted") or obj.get("compacted"))
                     if role in ("user", "assistant"):
                         txt_parts = []
+                        if obj.get("text"):
+                            txt_parts.append(str(obj["text"]))
+                        elif obj.get("content"):
+                            txt_parts.append(_flatten_text_blocks(obj.get("content"), loss))
                         tcalls = []
                         saw_part_compaction = False
                         for _, pdata in parts_by_msg.get(str(mid), []):
@@ -2146,8 +2299,10 @@ def _load_opencode(session_ref: str, project: Optional[pathlib.Path]) -> Optiona
                             except json.JSONDecodeError:
                                 continue
                             pt = pobj.get("type")
-                            if pt == "text" and pobj.get("text"):
-                                txt_parts.append(str(pobj["text"]))
+                            if pt in ("text", "input_text", "output_text"):
+                                ptxt = pobj.get("text") or pobj.get("content")
+                                if ptxt:
+                                    txt_parts.append(_flatten_text_blocks(ptxt, loss))
                             elif pt == "reasoning":
                                 loss.omitted_reasoning_blocks += 1
                             elif pt == "compaction":
@@ -2172,15 +2327,21 @@ def _load_opencode(session_ref: str, project: Optional[pathlib.Path]) -> Optiona
                                     exit_code=code_shell if is_err else None,
                                     error_excerpt=_redact_excerpt(err_excerpt),
                                 ))
+                        if role == "assistant" and obj.get("error"):
+                            loss.source_aborted = True
+                            err_obj = _as_dict(obj.get("error"))
+                            err_msg = str(err_obj.get("message") or obj.get("error") or "").strip()
+                            if err_msg:
+                                txt_parts.append(f"[error] {redact_unbounded(err_msg)}")
                         turns.append(CanonicalTurn(
                             turn=0, role=role, ts=ts, tool_source="opencode",
-                            text="\n".join(txt_parts).strip(), tool_calls=tcalls,
+                            text="\n".join(x for x in txt_parts if x).strip(), tool_calls=tcalls,
                         ))
                         if saw_part_compaction or was_compacted:
                             turns.append(CanonicalTurn(turn=0, role="system", ts=ts, tool_source="opencode", text="[compaction boundary]", is_compaction=True))
                     elif was_compacted:
                         turns.append(CanonicalTurn(turn=0, role="system", ts=ts, tool_source="opencode", text="[compaction boundary]", is_compaction=True))
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         loss.warnings.append(f"opencode db read error: {exc}")
         return None
 
@@ -2224,7 +2385,7 @@ def _discover_alma(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all
                     title=str(title or tid)[:140], updated_at=normalize_timestamp(upd),
                     source_path=str(db_path), match_kind=match_kind,
                 ))
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return []
     return out
 
@@ -2263,25 +2424,31 @@ def _load_alma(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
             updated = normalize_timestamp(upd)
 
             if _table_exists(con, "thread_briefs"):
-                br = con.execute("SELECT brief FROM thread_briefs WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1", (session_ref,)).fetchone()
-                if br and br[0]:
-                    recap = str(br[0])
+                try:
+                    br = con.execute("SELECT brief FROM thread_briefs WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1", (session_ref,)).fetchone()
+                    if br and br[0]:
+                        recap = str(br[0])
+                except sqlite3.Error:
+                    pass
 
             agent_handoffs: List[Dict[str, Any]] = []
             if _table_exists(con, "agent_handoffs") and _table_exists(con, "agent_missions"):
-                for hid_a, hst, hpkt in con.execute(
-                    "SELECT h.id, h.status, h.packet FROM agent_handoffs h "
-                    "JOIN agent_missions m ON h.mission_id = m.id "
-                    "WHERE m.thread_id = ? ORDER BY h.created_at DESC LIMIT 10",
-                    (session_ref,),
-                ).fetchall():
-                    pkt_obj: Any = hpkt
-                    if isinstance(hpkt, str):
-                        try:
-                            pkt_obj = json.loads(hpkt)
-                        except json.JSONDecodeError:
-                            pass
-                    agent_handoffs.append({"id": str(hid_a), "status": str(hst or ""), "packet": pkt_obj})
+                try:
+                    for hid_a, hst, hpkt in con.execute(
+                        "SELECT h.id, h.status, h.packet FROM agent_handoffs h "
+                        "JOIN agent_missions m ON h.mission_id = m.id "
+                        "WHERE m.thread_id = ? ORDER BY h.created_at DESC LIMIT 10",
+                        (session_ref,),
+                    ).fetchall():
+                        pkt_obj: Any = hpkt
+                        if isinstance(hpkt, str):
+                            try:
+                                pkt_obj = json.loads(hpkt)
+                            except json.JSONDecodeError:
+                                pass
+                        agent_handoffs.append({"id": str(hid_a), "status": str(hst or ""), "packet": pkt_obj})
+                except sqlite3.Error:
+                    pass
 
             if _table_exists(con, "chat_messages"):
                 for mstr, ts_raw in con.execute(
@@ -2313,10 +2480,11 @@ def _load_alma(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
                             tname = ptype[len("tool-"):]
                             inp = pt.get("input")
                             out_val = pt.get("output")
+                            err_text = str(pt.get("errorText") or pt.get("error") or "").strip()
                             state = str(pt.get("state", "")).lower()
                             out_str = json.dumps(out_val, ensure_ascii=False) if isinstance(out_val, (dict, list)) else str(out_val or "")
                             is_dangling = state in ("input-streaming", "input-available", "pending", "running", "call")
-                            is_err = "error" in state
+                            is_err = "error" in state or bool(err_text)
                             code = None
                             if isinstance(out_val, dict):
                                 ec = out_val.get("exitCode") if "exitCode" in out_val else out_val.get("exit_code")
@@ -2328,6 +2496,9 @@ def _load_alma(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
                             if not is_err and not is_dangling:
                                 is_err, code = _detect_shell_error(out_str, tname)
                             tc_status = "error" if is_err else ("dangling" if is_dangling else "ok")
+                            err_body = err_text if err_text and err_text not in out_str else out_str
+                            if err_text and out_str and err_text not in out_str:
+                                err_body = f"{err_text}\n{out_str}"
                             tcalls.append(CanonicalToolCall(
                                 id=str(pt.get("toolCallId", "")),
                                 name=tname,
@@ -2335,13 +2506,13 @@ def _load_alma(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
                                 files=_extract_files_from_args(inp),
                                 status=tc_status,
                                 exit_code=code,
-                                error_excerpt=_redact_excerpt(out_str) if is_err else "",
+                                error_excerpt=_redact_excerpt(err_body) if is_err else "",
                             ))
                     turns.append(CanonicalTurn(
                         turn=0, role=role, ts=ts, tool_source="alma",
                         text="\n".join(text_parts).strip(), tool_calls=tcalls,
                     ))
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         loss.warnings.append(f"alma db read error: {exc}")
         return None
 
@@ -2395,7 +2566,7 @@ def _discover_openbot(project: pathlib.Path, worktrees: Sequence[pathlib.Path], 
                     source_path=str(db_path), match_kind=match_kind,
                     extra={"agent_id": str(aid or "")},
                 ))
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return []
     return out
 
@@ -2424,34 +2595,46 @@ def _load_openbot(session_ref: str, project: Optional[pathlib.Path]) -> Optional
             title = str(title_v or tid)
             updated = normalize_timestamp(upd)
             if aid and _table_exists(con, "projection_agents"):
-                arow = con.execute("SELECT agent_json FROM projection_agents WHERE agent_id = ?", (aid,)).fetchone()
-                if arow and arow[0]:
-                    try:
-                        ao = _as_dict(json.loads(arow[0]))
-                        cwd = str(ao.get("workspacePath") or ao.get("cwd") or "")
-                    except json.JSONDecodeError:
-                        pass
+                try:
+                    arow = con.execute("SELECT agent_json FROM projection_agents WHERE agent_id = ?", (aid,)).fetchone()
+                    if arow and arow[0]:
+                        try:
+                            ao = _as_dict(json.loads(arow[0]))
+                            cwd = str(ao.get("workspacePath") or ao.get("cwd") or "")
+                        except json.JSONDecodeError:
+                            pass
+                except sqlite3.Error:
+                    pass
             if _table_exists(con, "projection_provider_sessions"):
-                for prov, ext_id, st in con.execute(
-                    "SELECT provider, external_session_id, state FROM projection_provider_sessions WHERE thread_id = ?",
-                    (session_ref,),
-                ).fetchall():
-                    provider_sessions.append({"provider": str(prov or ""), "external_session_id": str(ext_id or ""), "state": str(st or "")})
+                try:
+                    for prov, ext_id, st in con.execute(
+                        "SELECT provider, external_session_id, state FROM projection_provider_sessions WHERE thread_id = ?",
+                        (session_ref,),
+                    ).fetchall():
+                        provider_sessions.append({"provider": str(prov or ""), "external_session_id": str(ext_id or ""), "state": str(st or "")})
+                except sqlite3.Error:
+                    pass
             if _table_exists(con, "projection_turns"):
-                for turn_id, t_status in con.execute(
-                    "SELECT turn_id, status FROM projection_turns WHERE thread_id = ?",
-                    (session_ref,),
-                ).fetchall():
-                    st_l = str(t_status or "").lower()
-                    if st_l in ("interrupted", "aborted", "failed", "error"):
-                        loss.source_aborted = True
+                try:
+                    for turn_id, t_status in con.execute(
+                        "SELECT turn_id, status FROM projection_turns WHERE thread_id = ?",
+                        (session_ref,),
+                    ).fetchall():
+                        st_l = str(t_status or "").lower()
+                        if st_l in ("interrupted", "aborted", "failed", "error"):
+                            loss.source_aborted = True
+                except sqlite3.Error:
+                    pass
             activities_count = 0
             if _table_exists(con, "projection_thread_activities"):
-                row_act = con.execute(
-                    "SELECT COUNT(*) FROM projection_thread_activities WHERE thread_id = ?",
-                    (session_ref,),
-                ).fetchone()
-                activities_count = int(row_act[0]) if row_act else 0
+                try:
+                    row_act = con.execute(
+                        "SELECT COUNT(*) FROM projection_thread_activities WHERE thread_id = ?",
+                        (session_ref,),
+                    ).fetchone()
+                    activities_count = int(row_act[0]) if row_act else 0
+                except sqlite3.Error:
+                    pass
             if _table_exists(con, "projection_thread_messages"):
                 for mid, author, item_type, created_at, mjson in con.execute(
                     "SELECT message_id, author, item_type, created_at, message_json "
@@ -2477,7 +2660,7 @@ def _load_openbot(session_ref: str, project: Optional[pathlib.Path]) -> Optional
                         turn=0, role=role, ts=ts, tool_source="openbot",
                         text=txt, item_type=str(item_type or ""),
                     ))
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         loss.warnings.append(f"openbot db read error: {exc}")
         return None
 
@@ -2513,7 +2696,10 @@ assert set(ADAPTERS.keys()) == set(SUPPORTED_TOOLS), "Adapter registry must cove
 
 
 _BOOTSTRAP_RESUME_RE = re.compile(r"^(?:/baton-resume\b|baton\s+resume\b)", re.I)
-_WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "write", "edit", "multiedit", "apply_patch", "notebookedit"})
+_WRITE_TOOL_NAMES = frozenset({
+    "write_file", "edit_file", "write", "edit", "multiedit", "apply_patch", "notebookedit",
+    "write_to_file", "replace_file_content", "multi_replace_file_content",
+})
 
 
 def is_bootstrap_resume_session(
@@ -2526,14 +2712,19 @@ def is_bootstrap_resume_session(
     title_looks_bootstrap = (
         bool(_BOOTSTRAP_RESUME_RE.match(title_s))
         or title_low.startswith("baton resume")
+        or not title_s
         or title_s == desc.session_id
     )
     if desc.turn_count is not None and desc.turn_count > 120:
         return False
     if not title_looks_bootstrap and (desc.turn_count is None or desc.turn_count > 20):
         return False
+    ref = desc.session_id
+    sp = pathlib.Path(desc.source_path) if desc.source_path else None
+    if sp is not None and sp.suffix not in (".db", ".sqlite") and sp.exists():
+        ref = str(sp)
     try:
-        tr = load_transcript(desc.tool, desc.session_id, project_root)
+        tr = load_transcript(desc.tool, ref, project_root)
     except Exception:
         return title_looks_bootstrap
     if tr is None:
@@ -2542,7 +2733,7 @@ def is_bootstrap_resume_session(
         return False
     user_turns = [t.text.strip() for t in tr.turns if t.role == "user" and t.text.strip()]
     if not user_turns:
-        return title_looks_bootstrap
+        return title_looks_bootstrap and (desc.turn_count is None or desc.turn_count <= 2)
     return len(user_turns) <= 2 and all(_BOOTSTRAP_RESUME_RE.match(u) for u in user_turns)
 
 
@@ -2729,16 +2920,24 @@ def write_canonical_transcript_jsonl(transcript: CanonicalTranscript, dest: path
     dest.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}-", suffix=".tmp", dir=str(dest.parent))
+    fd_owned = True
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd_owned = False
             for t in transcript.turns:
-                fh.write(json.dumps(t.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n")
+                row = _scrub_surrogates(t.to_dict())
+                fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                 count += 1
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, dest)
     finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if os.path.exists(tmp):
             os.unlink(tmp)
     return count

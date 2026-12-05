@@ -442,6 +442,98 @@ class LifecycleHookTests(unittest.TestCase):
         self.assertIn("--auto", ctx_sh)
         self.assertIn("ag-real-1", ctx_sh)
 
+    def test_stream2_hooks_payload_schemas_missing_gate_and_truncation_priority(self):
+        import shutil
+        import sqlite3
+
+        baton_bin = str(ROOT / "bin" / "baton")
+        # 1. Missing sibling agent_push_gate.py must NOT DoS read-only commands, but still block push!
+        iso_hooks = self.home / "iso_hooks"
+        codex_copy = iso_hooks / "codex"
+        codex_copy.mkdir(parents=True)
+        for p in (ROOT / "hooks" / "codex").iterdir():
+            if p.is_file():
+                shutil.copy2(p, codex_copy / p.name)
+                if p.suffix == ".sh":
+                    (codex_copy / p.name).chmod(0o755)
+
+        r_ls = subprocess.run(
+            ["sh", str(codex_copy / "pre_tool_use.sh")],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls -la"}, "cwd": str(self.repo)}),
+            capture_output=True, text=True, env=self.env, cwd=self.repo,
+        )
+        self.assertEqual(r_ls.returncode, 0, r_ls.stdout + r_ls.stderr)
+        r_push = subprocess.run(
+            ["sh", str(codex_copy / "pre_tool_use.sh")],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "git push origin main"}, "cwd": str(self.repo)}),
+            capture_output=True, text=True, env=self.env, cwd=self.repo,
+        )
+        self.assertEqual(r_push.returncode, 2)
+        self.assertTrue(r_push.stderr.strip(), "exit-2 block must emit reason to stderr as well as stdout")
+
+        # 2. PreToolUse/PostToolUse with toolName/arguments/conversationId/cwd (subprocess cwd=/tmp)
+        subprocess.run([
+            baton_bin, "start", "--project", str(self.repo),
+            "--tool", "claude", "--summary", "lock", "--file", "src/locked.py", "--session", "s-lock",
+        ], env=self.env, capture_output=True, text=True, check=True)
+        r_ext = subprocess.run(
+            ["sh", str(ROOT / "hooks" / "codex" / "pre_tool_use.sh")],
+            input=json.dumps({
+                "toolName": "write_file",
+                "conversationId": "cx-conv-1",
+                "cwd": str(self.repo),
+                "arguments": {"targetFile": "src/locked.py"},
+            }),
+            capture_output=True, text=True,
+            env=dict(self.env, BATON_STRICT_LEASE="1", BATON_BIN=baton_bin),
+            cwd=str(self.home),
+        )
+        self.assertEqual(r_ext.returncode, 2)
+        self.assertIn("conflict", (r_ext.stdout + r_ext.stderr).lower())
+        self.assertTrue(r_ext.stderr.strip())
+
+        # 3. Huge dirty tree (>4000 chars) + file:// workspaceURI + Pending Handoff must NOT truncate handoff!
+        for idx in range(70):
+            (self.repo / f"very_long_dirty_module_name_{idx:03d}_for_truncation_test.py").write_text("1\n", encoding="utf-8")
+        subprocess.run([
+            baton_bin, "handoff", "--project", str(self.repo), "--tool", "claude",
+            "--to", "any", "--session", "s-lock", "--summary", "CRITICAL_HANDOFF_MUST_SURVIVE",
+            "--no-transcript", "--json",
+        ], env=self.env, capture_output=True, text=True, check=True)
+
+        ag_res = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({"invocationNum": 1, "workspacePaths": [f"file://{self.repo.resolve()}"]}),
+            capture_output=True, text=True,
+            env=dict(self.env, BATON_BIN=baton_bin),
+            cwd=str(self.home),
+        )
+        self.assertEqual(ag_res.returncode, 0, ag_res.stderr)
+        ag_msg = json.loads(ag_res.stdout)["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("CRITICAL_HANDOFF_MUST_SURVIVE", ag_msg)
+
+        # Malformed list payload on antigravity hook stdin must not crash
+        ag_bad = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps(["bad"]),
+            capture_output=True, text=True, env=dict(self.env, BATON_BIN=baton_bin), cwd=str(self.home),
+        )
+        self.assertEqual(ag_bad.returncode, 0)
+
+        # 4. session-context.sh: invalid TOOL sanitized, stdin cwd honored, handoff survives >4000-char dirty tree
+        sc_res = subprocess.run(
+            ["sh", str(ROOT / "hooks" / "session-context.sh"), "claude;id"],
+            input=json.dumps({"cwd": str(self.repo)}),
+            capture_output=True, text=True,
+            env={k: v for k, v in dict(self.env, BATON_BIN=baton_bin).items() if k != "CLAUDE_PROJECT_DIR"},
+            cwd=str(self.home),
+        )
+        self.assertEqual(sc_res.returncode, 0, sc_res.stderr)
+        ctx = json.loads(sc_res.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("CRITICAL_HANDOFF_MUST_SURVIVE", ctx)
+        self.assertIn("--tool claude", ctx)
+        self.assertNotIn("claude;id", ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

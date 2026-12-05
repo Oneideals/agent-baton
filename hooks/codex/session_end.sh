@@ -1,5 +1,11 @@
 #!/bin/sh
 set -u
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-python3 "$DIR/_common.py" session_end 2>/dev/null || echo "baton: session_end context captured; run baton status and baton checkpoints before continuing."
+PY=$(command -v python3 2>/dev/null || true)
+[ -n "$PY" ] || [ ! -x /opt/homebrew/bin/python3 ] || PY=/opt/homebrew/bin/python3
+if [ -n "$PY" ] && "$PY" "$DIR/_common.py" session_end; then
+  exit 0
+fi
+echo "baton: warning: session_end hook failed; run baton status and baton checkpoints manually." >&2
+echo "baton: warning: session_end hook failed; run baton status and baton checkpoints manually."
 exit 0

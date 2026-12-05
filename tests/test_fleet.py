@@ -1375,6 +1375,50 @@ while True:
             with self.assertRaises(RuntimeError):
                 pt.attach_worker({"name": "stale", "sock_path": str(stale_sock)})
 
+    def test_stream4_sandbox_rollback_on_failure_and_apply_symlink_guard(self):
+        from unittest import mock
+        # 1. _create_rw_sandbox cleans up created git worktree if overlay copy fails midway
+        store = bf.Store(self.home / ".agent-baton")
+        orch = bf.FleetManager(store)
+        sbox_cleanup = self.home / "sbox-cleanup-err"
+        with mock.patch("baton_fleet.shutil.copy2", side_effect=OSError("disk full")):
+            (self.repo / "overlay_untracked.txt").write_text("u\n", encoding="utf-8")
+            with self.assertRaises(OSError):
+                orch._create_rw_sandbox(self.repo, sbox_cleanup, "worktree")
+        wt_list = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.repo, text=True)
+        self.assertNotIn("sbox-cleanup-err", wt_list)
+
+        # 2. apply_worker does NOT copy backup through a symlink escaping project root
+        outside = self.home / "outside_secret.txt"
+        outside.write_text("top-secret\n", encoding="utf-8")
+        esc_link = self.repo / "escape_link.txt"
+        esc_link.symlink_to(outside)
+        rdir = self.repo / ".agent-baton" / "fleets" / "run-sym"
+        sbox = rdir / "sandboxes" / "w1"
+        sbox.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=sbox, check=True)
+        subprocess.run(["git", "config", "user.email", "f@local"], cwd=sbox, check=True)
+        subprocess.run(["git", "config", "user.name", "Fleet"], cwd=sbox, check=True)
+        (sbox / "escape_link.txt").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "add", "escape_link.txt"], cwd=sbox, check=True)
+        subprocess.run(
+            ["git", "commit", "-qm", "wip: base"],
+            cwd=sbox, check=True, env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull),
+        )
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=sbox, text=True).strip()
+        (sbox / "escape_link.txt").write_text("modified\n", encoding="utf-8")
+        manifest = {
+            "run_id": "run-sym", "status": "running", "isolation": "worktree",
+            "workers": [{"name": "w1", "agent": "codex", "mode": "rw", "sandbox": str(sbox), "baseline_sha": base_sha, "terminal": "t1"}],
+        }
+        bf.atomic_write(rdir / "manifest.json", json.dumps(manifest))
+        with self.assertRaises(RuntimeError):
+            orch.apply_worker(self.repo, run_id="run-sym", worker_name="w1")
+        backup_file = rdir / "pre-apply-backup-w1" / "escape_link.txt"
+        # Either not backed up as regular file from outside target, or symlink itself copied without dereferencing outside target
+        if backup_file.exists():
+            self.assertTrue(backup_file.is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

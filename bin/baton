@@ -7,7 +7,9 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from typing import Any, Dict, List
@@ -92,6 +94,13 @@ def release_note_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def commit_section_arg(flag: str):
+    """Commit body sections 4 & 5 reject U+FFFD mojibake but permit tests/, hooks/, pytest."""
+    def _parse(value: str) -> str:
+        return _reject_mojibake(value, flag)
+    return _parse
+
+
 def summary_arg(value: str) -> str:
     """summary 进提交标题与事件流 —— 和提交正文一样是永久历史,入口拦 U+FFFD。"""
     return _reject_mojibake(value, "--summary")
@@ -143,11 +152,11 @@ def add_commit_body_args(x) -> None:
                    metavar="TEXT", help="五段式第 3 段：官网/用户端发布日志，可重复")
     x.add_argument("--file-note", action="append", default=[], type=file_note_arg,
                    metavar="PATH=说明", help="五段式第 4 段：实现与验证中的逐文件说明，可重复")
-    x.add_argument("--verification", action="append", default=[], type=release_note_arg,
+    x.add_argument("--verification", action="append", default=[], type=commit_section_arg("--verification"),
                    metavar="TEXT", help="五段式第 4 段：验证证据，可重复")
-    x.add_argument("--risk", action="append", default=[], type=release_note_arg,
+    x.add_argument("--risk", action="append", default=[], type=commit_section_arg("--risk"),
                    metavar="TEXT", help="五段式第 5 段：风险、回滚与待办中的风险说明，可重复")
-    x.add_argument("--rollback", default="", type=release_note_arg,
+    x.add_argument("--rollback", default="", type=commit_section_arg("--rollback"),
                    metavar="TEXT", help="五段式第 5 段：风险、回滚与待办中的回滚说明")
 
 
@@ -295,8 +304,9 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--session", required=True)
     x.add_argument("--issue", action="append", default=[], type=issue_arg)
     x.add_argument("--push", action="store_true", help="automatically stage, commit, and push to GitHub")
-    x.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
-    x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
+    sq_grp = x.add_mutually_exclusive_group()
+    sq_grp.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
+    sq_grp.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     add_commit_body_args(x)
 
     x = sub.add_parser("heartbeat")
@@ -326,8 +336,9 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--summary", default="sync project progress", type=summary_arg)
     x.add_argument("--all", action="store_true", help="refresh all registered projects' local projections only; no commit or push")
     x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
-    x.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
-    x.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
+    sq_sync = x.add_mutually_exclusive_group()
+    sq_sync.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
+    sq_sync.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
 
@@ -456,7 +467,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--tool", required=True)
     x.add_argument("--file", required=True, action="append")
     x.add_argument("--session")
-    x.add_argument("--summary", default="Touched file")
+    x.add_argument("--summary", default="Touched file", type=summary_arg)
 
     x = sub.add_parser("remember", help="record or supersede a scoped long-term memory")
     x.add_argument("--tool", required=True)
@@ -638,35 +649,23 @@ def main(argv: List[str] = None) -> int:
 
             baton_root = pathlib.Path(__file__).resolve().parents[1]
 
+            install_failed = False
             if target_git:
                 try:
                     proj = st.project_root(pathlib.Path(args.project))
-                    # 钩子装到哪,取决于 git 真正会去哪看。三种现实:
-                    #   1) 仓库级 core.hooksPath → 装在它指的目录(仓库自有,安全)。
-                    #   2) 没有本地配置 → 装在 git-common-dir/hooks:普通仓库就是
-                    #      .git/hooks;linked worktree 的 .git 是文件,且钩子实际
-                    #      从主仓 hooks 读取 —— 拼 proj/".git"/hooks 两头都错。
-                    #   3) 全局(core.hooksPath 在 ~/.gitconfig)→ 那个目录是全机
-                    #      共享的,repo 级安装绝不能无声覆盖它(2026-10-31 实测:
-                    #      一次 install-hooks 把用户 ~/.githooks 全部劫持,连带
-                    #      其他仓库与测试的提交被误拦)。仍装到 common-dir,同时
-                    #      明确警告它当前不会生效,并给出显式接管全局的入口。
                     origin = subprocess.run(["git", "-C", str(proj), "config", "--show-origin", "--get", "core.hooksPath"],
                                             capture_output=True, text=True)
-                    # --show-origin 用 TAB 分隔 "<file:路径>\t<值>";本地仓库配置的文件名
-                    # 恒为 config(含 linked worktree 的 .../worktrees/x/config),全局是
-                    # .gitconfig、系统 gitconfig,据此区分,不能按 ".git/config" 子串猜。
                     hp_val = hp_origin = ""
                     if origin.returncode == 0 and origin.stdout.strip():
                         hp_origin, _, hp_val = origin.stdout.strip().partition("\t")
                     hp_val = hp_val.strip()
                     origin_file = pathlib.PurePosixPath(hp_origin.split(":", 1)[1]).name if ":" in hp_origin else ""
-                    is_local_hp = bool(hp_val) and origin_file == "config"
+                    is_local_hp = bool(hp_val) and origin_file in ("config", "config.worktree")
                     warned_global = bool(hp_val) and not is_local_hp
                     hooks_dir = None
                     if args.hooks_dir:
                         hd = pathlib.Path(args.hooks_dir).expanduser()
-                        hooks_dir = hd / "hooks" if (hd / "hooks").is_dir() else hd
+                        hooks_dir = hd / "hooks" if ((hd / "HEAD").is_file() and (hd / "hooks").is_dir()) else hd
                     elif is_local_hp:
                         p_hp = pathlib.Path(hp_val).expanduser()
                         hooks_dir = p_hp if p_hp.is_absolute() else (proj / p_hp)
@@ -684,43 +683,53 @@ def main(argv: List[str] = None) -> int:
                         dst = hooks_dir / hname
                         if not src.exists():
                             continue
-                        # 已有同名钩子且内容不同 → 先备份再覆盖。直接写死会把
-                        # 用户自己的 husky/lefthook 钩子无声吃掉。
-                        if dst.exists() and dst.read_text(encoding="utf-8", errors="replace") != src.read_text(encoding="utf-8"):
+                        src_text = src.read_text(encoding="utf-8")
+                        if dst.is_symlink() or (dst.exists() and dst.read_text(encoding="utf-8", errors="replace") != src_text):
                             bak = dst.with_name(hname + ".pre-baton.bak")
-                            shutil.copyfile(dst, bak)
-                            print(f"git hook backed up: {bak}")
-                        dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-                        dst.chmod(0o755)
+                            if dst.exists():
+                                shutil.copyfile(dst, bak)
+                                print(f"git hook backed up: {bak}")
+                            if dst.is_symlink():
+                                dst.unlink()
+                        atomic_write(dst, src_text, mode=0o755)
                         print(f"git hook installed: {dst}")
                     if warned_global:
                         print(f"WARNING: git 当前从 {hp_val} 读取钩子 (core.hooksPath),刚安装到 {hooks_dir} 的钩子不会生效。", file=sys.stderr)
                         print("         若要显式接管该全局目录: baton install-hooks --git --hooks-dir <path> (会先备份原文件)", file=sys.stderr)
                 except Exception as exc:
                     print(f"failed to install git hooks: {exc}", file=sys.stderr)
+                    install_failed = True
 
             if target_agy:
                 try:
                     config_dir = pathlib.Path.home() / ".gemini" / "config"
                     config_dir.mkdir(parents=True, exist_ok=True)
                     hooks_json = config_dir / "hooks.json"
-                    data = {}
+                    data: Dict[str, Any] = {}
                     if hooks_json.exists():
+                        raw_cfg = hooks_json.read_text(encoding="utf-8", errors="replace")
+                        parsed_cfg = None
                         try:
-                            data = json.loads(hooks_json.read_text(encoding="utf-8"))
+                            parsed_cfg = json.loads(raw_cfg)
                         except Exception:
-                            data = {}
+                            parsed_cfg = None
+                        if isinstance(parsed_cfg, dict):
+                            data = parsed_cfg
+                        else:
+                            bak = hooks_json.with_name(f"hooks.json.bak-{now_utc().replace(':', '')}")
+                            shutil.copy2(hooks_json, bak)
+                            print(f"backed up invalid/non-object antigravity hooks config: {bak}", file=sys.stderr)
 
                     hook_script = baton_root / "hooks" / "antigravity-baton-hook.py"
                     python_bin = "/opt/homebrew/bin/python3" if pathlib.Path("/opt/homebrew/bin/python3").exists() else (sys.executable or "python3")
-                    cmd_str = f"{python_bin} {hook_script}"
+                    cmd_str = f"{shlex.quote(python_bin)} {shlex.quote(str(hook_script))}"
 
                     data["baton"] = {
                         "PreInvocation": [
                             {
                                 "type": "command",
                                 "command": cmd_str,
-                                "timeout": 15,
+                                "timeout": 25,
                             }
                         ],
                         "Stop": [
@@ -735,6 +744,9 @@ def main(argv: List[str] = None) -> int:
                     print(f"antigravity hook registered: {hooks_json}")
                 except Exception as exc:
                     print(f"failed to register antigravity hook: {exc}", file=sys.stderr)
+                    install_failed = True
+            if install_failed:
+                return 1
         elif args.command == "status":
             status = st.project_status(pathlib.Path(args.path))
             print(json.dumps(status, ensure_ascii=False, indent=2) if args.json else "", end="") if args.json else print_status(status)
@@ -777,19 +789,17 @@ def main(argv: List[str] = None) -> int:
         elif args.command == "sync-git":
             if args.all:
                 results = st.sync_all_projects_git(push=args.push)
+                failed = any(r.get("push_error") or r.get("error") for r in results)
                 if args.json:
                     print(json.dumps(results, ensure_ascii=False, indent=2))
                 else:
-                    failed = False
                     for r in results:
                         c = f"commit={r.get('commit')}" if r.get("committed") else "clean"
                         err = r.get("push_error") or r.get("error")
                         p = "pushed" if r.get("pushed") else (f"push-error: {err}" if err else "not-pushed")
                         print(f"- {r['project']}: {c}, {p}")
-                        if err:
-                            failed = True
-                    if failed:
-                        return 3
+                if failed:
+                    return 3
             else:
                 res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push,
                                   root_causes=args.root_cause, release_notes=args.release_note,
@@ -804,8 +814,8 @@ def main(argv: List[str] = None) -> int:
                     print(f"git-sync: {res['project']} ({c}, {p})")
                     if res.get("note"):
                         print(f"note: {res['note']}")
-                    if res.get("push_error"):
-                        return 3
+                if res.get("push_error"):
+                    return 3
         elif args.command == "checkpoint":
             res = st.checkpoint(pathlib.Path(args.project), args.tool, args.summary, session_id=args.session, files=args.file, mode=args.mode)
             if args.json:
@@ -1062,25 +1072,20 @@ def main(argv: List[str] = None) -> int:
             if event.get("lease_drift"):
                 print("lease drift detected")
         elif args.command == "lease-drift":
-            root = None
-            detected_ts = None
-            try:
-                root = st.project_root(pathlib.Path(args.project))
-                ld_payload: Dict[str, Any] = {
-                    "kind": "workbench", "tool": args.tool, "summary": f"{args.summary}: {', '.join(args.file)}",
-                    "files": args.file, "project": str(root),
-                }
-                if args.session:
-                    ld_payload["session_id"] = args.session
-                event = st.append_event(ld_payload)
-                if event.get("lease_drift"):
-                    print("lease drift detected")
-                    return 0
-                detected_ts = event.get("ts")
-            except Exception:
-                pass
-            if root is None:
+            root = st.project_root(pathlib.Path(args.project))
+            files_joined = ", ".join(args.file)
+            ld_summary = args.summary if (args.summary and files_joined in args.summary) else f"{args.summary}: {files_joined}"
+            ld_payload: Dict[str, Any] = {
+                "kind": "workbench", "tool": args.tool, "summary": ld_summary,
+                "files": args.file, "project": str(root),
+            }
+            if args.session:
+                ld_payload["session_id"] = args.session
+            event = st.append_event(ld_payload)
+            if event.get("lease_drift"):
+                print("lease drift detected")
                 return 0
+            detected_ts = event.get("ts")
             # Only look back to matching timestamp window (e.g. post_tool_use.sh calling workbench then lease-drift within 5s dedup)
             req_tool = canon_tool_name(args.tool)
             ref_dt = parse_ts(detected_ts) if detected_ts else None
@@ -1152,8 +1157,9 @@ def main(argv: List[str] = None) -> int:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
                 print(result["daily"])
-                all_page = pathlib.Path(result["pages"][0]).read_text()
-                print(all_page)
+                if result.get("pages"):
+                    all_page = pathlib.Path(result["pages"][0]).read_text(encoding="utf-8", errors="replace")
+                    print(all_page)
                 print(result["landing"])
         elif args.command == "log":
             if args.project:
@@ -1323,7 +1329,7 @@ def main(argv: List[str] = None) -> int:
                     for r in rows:
                         print(f"{r['run_id']}  [{r.get('backend', 'hc')}:{r['status']}]  {r['created_at']}  workers={','.join(r['workers'])}  goal={r['goal']}")
         return 0
-    except (ValueError, ActiveLeaseError, FileNotFoundError, RuntimeError, OSError, TimeoutError) as exc:
+    except (ValueError, ActiveLeaseError, FileNotFoundError, RuntimeError, OSError, TimeoutError, subprocess.SubprocessError, sqlite3.Error) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

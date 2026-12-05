@@ -98,15 +98,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
 
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-    data = {
+    expires_str = (now + dt.timedelta(minutes=args.minutes)).isoformat().replace("+00:00", "Z")
+    entry = {
         "repo": root,
         "head": head,
         "approved_at": now.isoformat().replace("+00:00", "Z"),
-        "expires_at": (now + dt.timedelta(minutes=args.minutes)).isoformat().replace("+00:00", "Z"),
+        "expires_at": expires_str,
         "source": "tty" if sys.stdin.isatty() else "dialog_or_test",
     }
     target = approval_path()
     target.parent.mkdir(parents=True, exist_ok=True)
+    approvals = {}
+    try:
+        prev = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(prev, dict):
+            if isinstance(prev.get("approvals"), dict):
+                approvals.update({str(k): v for k, v in prev["approvals"].items() if isinstance(v, dict)})
+            prev_repo = prev.get("repo") or prev.get("root") or prev.get("path")
+            prev_head = prev.get("head") or prev.get("sha") or prev.get("git_head")
+            if isinstance(prev_repo, str) and isinstance(prev_head, str):
+                prev_key = str(pathlib.Path(os.path.expanduser(prev_repo)).resolve())
+                approvals.setdefault(prev_key, {
+                    "repo": prev_repo,
+                    "head": prev_head,
+                    "approved_at": prev.get("approved_at"),
+                    "expires_at": prev.get("expires_at"),
+                    "source": prev.get("source"),
+                })
+    except Exception:
+        pass
+    norm_key = str(pathlib.Path(os.path.expanduser(root)).resolve())
+    approvals[norm_key] = entry
+    data = dict(entry, approvals=approvals)
     fd, tmp = tempfile.mkstemp(prefix=".push-approved-", suffix=".tmp", dir=str(target.parent))
     try:
         os.fchmod(fd, 0o600)

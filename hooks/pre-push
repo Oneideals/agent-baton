@@ -14,44 +14,54 @@ if [ -n "$BATON_TEST" ]; then
 fi
 
 # 2. Read ref updates from stdin: <local ref> <local sha1> <remote ref> <remote sha1>
+reject_push() {
+  msg=$(cat <<'EOF'
+
+🚫 [PUSH REJECTED] 防抢跑物理安全门禁已生效！
+---------------------------------------------------------------
+❌ 拦截原因：检测到待推送的代码变更、强推回退或删分支操作尚未获得用户的明确验收授权。
+💡 规范要求：
+   1. 修改代码后，必须先请用户在前端 UI / 真实环境中完成实测验收；
+   2. 严禁 AI Agent 自作主张直接执行 git push 或 baton finish --push；
+   3. 仅在收到用户明确指令（如'验证通过'、'提交推送'）后，方可带授权标志推送：
+      👉 USER_APPROVED=1 git push
+      👉 USER_APPROVED=1 baton sync-git <root> --tool <tool> --summary '...' ...
+---------------------------------------------------------------
+EOF
+)
+  printf '%s\n' "$msg"
+  printf '%s\n' "$msg" >&2
+  exit 1
+}
+
 while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "$local_sha" ] && continue
+
   if [ "$local_sha" = "0000000000000000000000000000000000000000" ]; then
-    # Branch deletion
+    # Remote branch deletion can destroy history: require USER_APPROVED=1
+    if [ "$USER_APPROVED" != "1" ]; then
+      reject_push
+    fi
     continue
   fi
 
-  # Check if the commits being pushed are just baton projection syncs.
-  # --grep 默认是 BRE:'(' 在 BRE 里就是字面量,所以模式必须写未转义的
-  # '^chore(baton):' —— 误写成 \(baton\) 会被当作分组,匹配 'chorebaton:'
-  # 从而永不命中,投影提交反被当成代码提交。
+  NEEDS_APPROVAL=""
   if [ -n "$remote_sha" ] && [ "$remote_sha" != "0000000000000000000000000000000000000000" ]; then
-    NON_PROJECTION_COMMITS=$(git log "${remote_sha}..${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null || true)
+    # Force-push rewind / non-fast-forward (remote_sha not ancestor of local_sha) must require USER_APPROVED=1
+    if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+      NEEDS_APPROVAL="force-rewind"
+    else
+      NON_PROJECTION_COMMITS=$(git log "${remote_sha}..${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null) || NEEDS_APPROVAL="git-log-failed"
+      [ -n "$NON_PROJECTION_COMMITS" ] && NEEDS_APPROVAL="commits"
+    fi
   else
     # New branch (remote_sha is all zeros): compare against ALL remotes.
-    # 旧版只看最近 5 条 —— 首发分支带 50 条真实提交时,只要最新 5 条恰好
-    # 是 WIP 就会被放行。--not --remotes 覆盖完整差集。
-    NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not --remotes 2>/dev/null || true)
+    NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not --remotes 2>/dev/null) || NEEDS_APPROVAL="git-log-failed"
+    [ -n "$NON_PROJECTION_COMMITS" ] && NEEDS_APPROVAL="commits"
   fi
 
-  # 只认 USER_APPROVED=1。早期全局副本曾额外接受 ALLOW_PUSH=1，那是漂移，
-  # 已收回：多一个等价开关就多一条不需要解释的旁路，且本项目测试明确要求
-  # ALLOW_PUSH 不得放行（tests/test_optimizations.py::test_pre_push_gate_blocks_without_approval）。
-  if [ -n "$NON_PROJECTION_COMMITS" ]; then
-    if [ "$USER_APPROVED" != "1" ]; then
-      echo ""
-      echo "🚫 [PUSH REJECTED] 防抢跑物理安全门禁已生效！"
-      echo "---------------------------------------------------------------"
-      echo "❌ 拦截原因：检测到待推送的代码变更尚未获得用户的明确验收授权。"
-      echo "💡 规范要求："
-      echo "   1. 修改代码后，必须先请用户在前端 UI / 真实环境中完成实测验收；"
-      echo "   2. 严禁 AI Agent 自作主张直接执行 git push 或 baton finish --push；"
-      echo "   3. 仅在收到用户明确指令（如'验证通过'、'提交推送'）后，方可带授权标志推送："
-      echo "      👉 USER_APPROVED=1 git push"
-      echo "      👉 USER_APPROVED=1 baton finish ... --push"
-      echo "---------------------------------------------------------------"
-      echo ""
-      exit 1
-    fi
+  if [ -n "$NEEDS_APPROVAL" ] && [ "$USER_APPROVED" != "1" ]; then
+    reject_push
   fi
 done
 

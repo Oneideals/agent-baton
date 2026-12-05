@@ -2,6 +2,7 @@ import json
 import multiprocessing
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -893,6 +894,146 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(tracked, "")
         self.assertTrue((self.project / "PROGRESS.md").exists())
         self.assertIn("PROGRESS.md", (self.project / ".gitignore").read_text())
+
+    def test_stream4_core_hardening(self):
+        from unittest import mock
+
+        # 1. Unborn HEAD in git_facts reports clean/dirty instead of 'unknown'
+        unborn = self.home / "unborn-repo"
+        unborn.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=unborn, check=True)
+        (unborn / "first.py").write_text("print(1)\n", encoding="utf-8")
+        uf = self.store.git_facts(unborn)
+        self.assertEqual(uf["state"], "dirty")
+        self.assertTrue(any(c.get("path") == "first.py" for c in uf["changes"]))
+
+        # 2. redact() does not silently drop >100 files, atomic_write & events tolerate lone surrogates
+        many_files = [f"f_{i:03d}.py" for i in range(120)]
+        red_many = hc.redact(many_files)
+        self.assertEqual(len(red_many), 120)
+        hc.atomic_write(self.home / "surr.txt", "ok\ud800end")
+        self.assertIn("ok", (self.home / "surr.txt").read_text(encoding="utf-8"))
+
+        # 3. _lease_states canonical tool aliases & break_lease(stale_only=True) with multiple dead PIDs
+        self.store.register_project(self.project)
+        self.store.start(self.project, "claude", "work a", ["a.py"], session_id="s-alias-1", pid=999991)
+        self.store.heartbeat(self.project, "cc", "s-alias-1")
+        self.store.finish(self.project, "cc", "done alias", "s-alias-1")
+        self.assertEqual(self.store.active_leases(self.project), [])
+
+        with mock.patch("os.kill", side_effect=ProcessLookupError):
+            self.store.start(self.project, "claude", "dead 1", ["d1.py"], session_id="s-dead-1", pid=999992)
+            self.store.start(self.project, "codex", "dead 2", ["d2.py"], session_id="s-dead-2", pid=999993)
+            bk = self.store.break_lease(self.project, tool="codex", stale_only=True)
+        self.assertTrue(bk["broken"])
+        self.assertEqual(sorted(bk["cleared_sessions"]), ["s-dead-1", "s-dead-2"])
+
+        # 4. Non-ASCII paths in filter_staged_sensitive_files & _extract_git_changes, and bare '<' secret scan
+        sub_cjk = self.project / "中文目录"
+        sub_cjk.mkdir()
+        (sub_cjk / ".env").write_text("API_" + "KEY=real_value_123456\n", encoding="utf-8")
+        (sub_cjk / "代码.py").write_text("TOKEN='" + "ghp_" + "abcdefghijklmnopqrstuvwxyz1234' # a < b\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=self.project, check=True)
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        unstaged = self.store.filter_staged_sensitive_files(self.project, env)
+        self.assertIn("中文目录/.env", unstaged)
+        chg = self.store._extract_git_changes(self.project, env)
+        self.assertIn("中文目录/代码.py", [p for _, p in chg["all_files"]])
+        violation = self.store.scan_staged_diff_for_secrets(self.project, env)
+        self.assertIsNotNone(violation)
+        # Code call assignments must NOT false-positive, while unquoted raw tokens still trigger
+        (sub_cjk / "代码.py").write_text(
+            "secret_violation = self.scan_staged_diff_for_secrets(project, git_env)\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", str(sub_cjk / "代码.py")], cwd=self.project, check=True)
+        self.assertIsNone(self.store.scan_staged_diff_for_secrets(self.project, env))
+        (sub_cjk / "代码.py").write_text("TO" + "KEN=raw_unquoted_token_value_987654\n", encoding="utf-8")
+        subprocess.run(["git", "add", str(sub_cjk / "代码.py")], cwd=self.project, check=True)
+        self.assertIsNotNone(self.store.scan_staged_diff_for_secrets(self.project, env))
+        subprocess.run(["git", "reset", "HEAD"], cwd=self.project, check=True)
+        (sub_cjk / "代码.py").write_text("x = 1\n", encoding="utf-8")
+
+        # 5. git_sync(auto_stage=False) secret failure preserves pre-staged files
+        (self.project / "good.py").write_text("ok = True\n", encoding="utf-8")
+        (self.project / "bad.py").write_text("MY_TO" + "KEN = 'sk-" + "real-secret-abcdef123456'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "good.py", "bad.py"], cwd=self.project, check=True)
+        gs_bad = self.store.git_sync(self.project, tool="codex", summary="test", push=False, auto_stage=False)
+        self.assertTrue(gs_bad.get("push_error"))
+        still_staged = subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=self.project, text=True).splitlines()
+        self.assertEqual(sorted(still_staged), ["bad.py", "good.py"])
+        subprocess.run(["git", "reset", "HEAD"], cwd=self.project, check=True)
+        (self.project / "bad.py").unlink()
+        (self.project / "good.py").unlink()
+        (sub_cjk / ".env").unlink()
+        (sub_cjk / "代码.py").unlink()
+
+        # 6. Diverged --squash does NOT wipe local base onto non-ancestor origin/main
+        remote_div = self.home / "div_remote.git"
+        subprocess.run(["git", "init", "--bare", str(remote_div)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote_div)], cwd=self.project, check=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.project, check=True)
+        # Create a diverged commit on origin/main from a separate clone
+        peer = self.home / "peer_clone"
+        subprocess.run(["git", "clone", str(remote_div), str(peer)], check=True)
+        subprocess.run(["git", "config", "user.email", "p@example.com"], cwd=peer, check=True)
+        subprocess.run(["git", "config", "user.name", "Peer"], cwd=peer, check=True)
+        (peer / "remote_only.txt").write_text("r\n", encoding="utf-8")
+        subprocess.run(["git", "add", "remote_only.txt"], cwd=peer, check=True)
+        subprocess.run(["git", "commit", "-qm", "remote advance"], cwd=peer, check=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=peer, check=True)
+        subprocess.run(["git", "fetch", "origin"], cwd=self.project, check=True)
+
+        (self.project / "local_feat.py").write_text("v = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "local_feat.py"], cwd=self.project, check=True)
+        subprocess.run(["git", "commit", "-qm", "wip(core): local work"], cwd=self.project, check=True)
+        head_before_div = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.project, text=True).strip()
+        (self.project / "local_feat2.py").write_text("v = 2\n", encoding="utf-8")
+        gs_div = self.store.git_sync(self.project, tool="codex", summary="feat(core)!: breaking [DONE]", push=False, squash=True)
+        self.assertTrue(gs_div["committed"])
+        log_subjects = subprocess.check_output(["git", "log", "--format=%s"], cwd=self.project, text=True).splitlines()
+        self.assertEqual(log_subjects[0], "feat(core)!: breaking [DONE]")
+        self.assertIn("wip(core): local work", log_subjects)
+
+        # 7. Detached HEAD git_sync(push=True) MUST fail closed instead of pushing to main
+        subprocess.run(["git", "checkout", "--detach", "HEAD"], cwd=self.project, check=True, capture_output=True)
+        (self.project / "det.py").write_text("d = 1\n", encoding="utf-8")
+        gs_det = self.store.git_sync(self.project, tool="codex", summary="feat(core): detached", push=True)
+        self.assertFalse(gs_det["pushed"])
+        self.assertIn("detached HEAD", gs_det.get("push_error", ""))
+        subprocess.run(["git", "checkout", "main"], cwd=self.project, check=True, capture_output=True)
+
+        # 8. rollback --file validates all targets before mutating worktree; ref rollback backs up non-ASCII untracked
+        (self.project / "local_feat.py").write_text("MODIFIED_DIRTY\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.store.rollback(self.project, steps=1, files=["local_feat.py", "does_not_exist.py"])
+        self.assertEqual((self.project / "local_feat.py").read_text(encoding="utf-8"), "MODIFIED_DIRTY\n")
+
+        (self.project / "ref_snap.py").write_text("ref = 1\n", encoding="utf-8")
+        cp_ref = self.store.checkpoint(self.project, tool="codex", summary="ref cp", mode="ref")
+        cjk_untracked = self.project / "未跟踪中文.txt"
+        cjk_untracked.write_text("important draft\n", encoding="utf-8")
+        rb_ref = self.store.rollback(self.project, checkpoint=cp_ref["ref"], tool="codex", force=True)
+        self.assertTrue(rb_ref["rolled_back"])
+        backup_dir = pathlib.Path(rb_ref["backed_up_untracked"])
+        try:
+            self.assertEqual((backup_dir / "未跟踪中文.txt").read_text(encoding="utf-8"), "important draft\n")
+        finally:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+        # 9. prune_project_heartbeats refuses if archive.jsonl is malformed, and hooks timeouts are >= 60/20
+        arch_path = self.project / ".agent-baton" / "archive.jsonl"
+        arch_path.write_text("{corrupt\n", encoding="utf-8")
+        self.store.append_project_event(self.project, {"kind": "heartbeat", "tool": "codex", "ts": "2020-01-01T00:00:00Z", "session_id": "old"})
+        with self.assertRaises(ValueError):
+            self.store.prune_project_heartbeats(self.project, keep_days=1)
+        arch_path.unlink()
+
+        root_repo = pathlib.Path(__file__).resolve().parents[1]
+        self.store.doctor_fix(self.project, source_root=root_repo)
+        hj = json.loads((self.project / ".agent-baton" / "hooks" / "codex" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(hj["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 60)
+        self.assertGreaterEqual(hj["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 20)
 
 
 if __name__ == "__main__":

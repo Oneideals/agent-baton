@@ -126,3 +126,44 @@ def test_wrapper_cli_accept_reject_and_baton_test_bypass(tmp_path):
     env["BATON_TEST"] = "1"
     bypassed = subprocess.run(["sh", str(WRAPPER), str(msg)], env=env, capture_output=True, text=True)
     assert bypassed.returncode == 0
+
+
+def test_lint_rejects_merge_prefix_lookalike_wip_mojibake_and_misplaced_markers(tmp_path):
+    assert lint_message("Merged broken PR\n")[0] is False
+    assert lint_message("wip: 损坏\ufffd\n")[0] is False
+    assert lint_message("wip: ok\n\nCo-Authored-By: Claude <c@example.com>\n")[0] is False
+    assert lint_message("checkpoint: ok\nAgent Tool: claude\n")[0] is False
+
+    # Markers only in Section 3 (missing from Section 2) must fail
+    bad_markers = (
+        "feat(lint): test\n\n"
+        "## 1. 变更摘要\nok\n\n"
+        "## 2. 根因与决策\n没有标记\n\n"
+        "## 3. 官网/用户端发布日志\n🔴 问题现象\n🔍 根本原因\n💡 解决方案\n\n"
+        "## 4. 实现与验证\nok\n\n"
+        "## 5. 风险、回滚与待办\nok\n"
+    )
+    assert lint_message(bad_markers)[0] is False
+
+    # Verbose git commit comments / >8 diff block must not trigger false Section 3 or U+FFFD rejection
+    with_verbose = (
+        VALID
+        + "\n# 请为您的变更输入提交说明。\n"
+        + "# ------------------------ >8 ------------------------\n"
+        + "# Do not modify or remove the line above.\n"
+        + "+ modified hooks/pre-push and pytest\n"
+        + "+ bad \ufffd byte in diff\n"
+    )
+    assert lint_message(with_verbose) == (True, [])
+
+    # Non-UTF-8 bytes in commit message file return exit 1 cleanly without unhandled UnicodeDecodeError
+    raw_msg = tmp_path / "RAW_BAD"
+    raw_msg.write_bytes(b"feat: bad\n\xff\xfe")
+    res = subprocess.run(
+        [os.environ.get("PYTHON", "python3"), str(LINT_PATH), str(raw_msg)],
+        env={k: v for k, v in os.environ.items() if k != "BATON_TEST"},
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 1
+    assert "Traceback" not in res.stderr

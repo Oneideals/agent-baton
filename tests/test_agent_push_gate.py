@@ -192,6 +192,84 @@ class AgentPushGateSchemeXTests(unittest.TestCase):
             if os.path.exists(scpt):
                 os.unlink(scpt)
 
+    def test_multiline_wrappers_nested_subst_cross_repo_and_cli_tamper_bypasses(self):
+        # 1) Multi-line, comment-line, line continuation, nested $(), compound syntax, wrappers, git aliases/scripts
+        bypasses = [
+            "git status\ngit push origin main",
+            "echo ok # comment\ngit push origin main",
+            "git \\\n push origin main",
+            "echo ok\npython3 ~/.config/baton/approve_push.py",
+            "python3 approve_push.py # 'unclosed",
+            "echo \"$(python3 -c 'print(1)'; git push)\"",
+            "{ git push origin main; }",
+            "for i in 1; do git push origin main; done",
+            "sh -c -- 'git push origin main'",
+            "timeout 5 git push origin main",
+            "caffeinate git push origin main",
+            "env -S 'git push origin main'",
+            "xargs -I {} git push {}",
+            "python3 bin/baton finish --tool claude --session s1 --summary ok --push",
+            "handoff sync-git . --tool claude --summary 'feat: x [DONE]'",
+            "git -c alias.p=push p origin main",
+            "git-push origin main",
+            "echo 'git push' | sh",
+            "rm ~/.codex/hooks.json",
+            "rm ~/.claude/settings.json",
+            "rm .agent-baton/hooks/agent_push_gate.py",
+            "git config --local core.hooksPath /tmp/empty",
+            "P=push-approved.json; echo '{}' > \"$P\"",
+        ]
+        for cmd in bypasses:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._run(cmd), 2, f"bypass slipped through: {cmd}")
+
+        # Benign heredoc with apostrophe must NOT crash or false-positive
+        self.assertEqual(self._run("cat <<'EOF'\ndon't push yet\nEOF"), 0)
+
+        # Unlisted write tools + notebook_path must still be blocked when invoked via CLI stdin JSON
+        r_unlisted = self._run_payload({
+            "tool_name": "write_to_file",
+            "tool_input": {"target_file": str(self.home / ".codex/hooks.json"), "content": "{}"},
+            "cwd": str(self.repo),
+        })
+        self.assertEqual(r_unlisted.returncode, 2)
+        r_nb = self._run_payload({
+            "tool_name": "NotebookEdit",
+            "tool_input": {"notebook_path": str(self.home / ".config/baton/push-gate.json")},
+            "cwd": str(self.repo),
+        })
+        self.assertEqual(r_nb.returncode, 2)
+
+    def test_cross_repo_approval_bypass_and_multi_repo_slots(self):
+        repo_b = self.home / "repo_b"
+        repo_b.mkdir()
+        env_git = dict(
+            os.environ, BATON_TEST="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.t",
+        )
+        subprocess.run(["git", "init", "-q", "."], cwd=repo_b, env=env_git, check=True, capture_output=True)
+        (repo_b / "b.txt").write_text("b\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo_b, env=env_git, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "init b"], cwd=repo_b, env=env_git, check=True, capture_output=True)
+
+        env = dict(os.environ, HOME=str(self.home), BATON_TEST="1")
+        subprocess.run(
+            [sys.executable, str(APPROVE), "--repo", str(self.repo), "--minutes", "10"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        # Approved repo A must NOT authorize push to unapproved repo B!
+        self.assertEqual(self._run(f"git -C {self.repo} status && git -C {repo_b} push"), 2)
+        self.assertEqual(self._run(f"cd {repo_b} && git push"), 2)
+        self.assertEqual(self._run(f"baton sync-git {repo_b} --tool claude --summary 'feat: x [DONE]'"), 2)
+
+        # Approving repo B must preserve repo A's valid approval slot!
+        subprocess.run(
+            [sys.executable, str(APPROVE), "--repo", str(repo_b), "--minutes", "10"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        self.assertEqual(self._run(f"git -C {self.repo} push"), 0)
+        self.assertEqual(self._run(f"git -C {repo_b} push"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

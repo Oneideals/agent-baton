@@ -16,13 +16,16 @@ import sqlite3
 import subprocess
 import tempfile
 import uuid
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 try:
     import baton_transcripts as _bt
 except ImportError:
-    _bt = None  # type: ignore[assignment]
+    try:
+        from . import baton_transcripts as _bt
+    except ImportError:
+        _bt = None  # type: ignore[assignment]
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
@@ -134,7 +137,7 @@ DIFF_SECRET_PATTERNS = [
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{16,}"), "Bearer Token"),
     (re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}\b"), "Basic Auth Token"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "JWT Token"),
-    (re.compile(r"(?i)(?:api_key|access_token|secret_key|private_token|private_key|password|passwd|secret|token)(?:_[a-z0-9_]+)?\s*[:=]\s*(?:['\"][^'\"\s]{12,}['\"]|[A-Za-z0-9_\-+/=!@#$%^&*.]{16,})"), "Generic API Token Assignment"),
+    (re.compile(r"(?i)(?:api_key|access_token|secret_key|private_token|private_key|password|passwd|secret|token)(?:_[a-z0-9_]+)?\s*[:=]\s*(?:['\"][^'\"\s]{12,}['\"]|(?!(?:self|cls|os|sys|arguments|params|kwargs)\.)(?![A-Za-z_][A-Za-z0-9_.]*\s*\()[A-Za-z0-9_\-+/=!@#$%^&*.]{16,})"), "Generic API Token Assignment"),
 ]
 
 _FALLBACK_TOOL_ALIASES = {
@@ -227,15 +230,26 @@ def now_utc() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _scrub_surrogates(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+    if isinstance(value, list):
+        return [_scrub_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {_scrub_surrogates(str(k)): _scrub_surrogates(v) for k, v in value.items()}
+    return value
+
+
 def redact(value: Any) -> Any:
     if isinstance(value, str):
+        clean = _scrub_surrogates(value)
         if _bt is not None:
-            return _bt.redact_unbounded(value)[:MAX_FIELD]
-        return SECRET_RE.sub("[REDACTED]", value)[:MAX_FIELD]
+            return _bt.redact_unbounded(clean)[:MAX_FIELD]
+        return SECRET_RE.sub("[REDACTED]", clean)[:MAX_FIELD]
     if isinstance(value, list):
-        return [redact(x) for x in value[:100]]
+        return [redact(x) for x in value]
     if isinstance(value, dict):
-        return {str(k): redact(v) for k, v in list(value.items())[:100]}
+        return {_scrub_surrogates(str(k)): redact(v) for k, v in value.items()}
     return value
 
 
@@ -252,16 +266,24 @@ def locked(path: pathlib.Path):
 
 def atomic_write(path: pathlib.Path, text: str, mode: int = 0o600) -> pathlib.Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    safe_text = _scrub_surrogates(text)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
+    fd_owned = True
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+            fd_owned = False
+            fh.write(safe_text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
         return path
     finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if os.path.exists(tmp):
             os.unlink(tmp)
 
@@ -301,7 +323,7 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             os.chmod(path, 0o600)
-            fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+            fh.write(json.dumps(_scrub_surrogates(event), ensure_ascii=False, separators=(",", ":")) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
         return event
@@ -561,7 +583,7 @@ class Store:
         if not path.exists():
             return []
         result = []
-        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if not line.strip():
                 continue
             try:
@@ -582,7 +604,11 @@ class Store:
     def register_project(self, project: pathlib.Path) -> pathlib.Path:
         project = self.project_root(project)
         with locked(self.lock_path):
-            data = json.loads(self.projects_path.read_text(encoding="utf-8"))
+            try:
+                loaded = json.loads(self.projects_path.read_text(encoding="utf-8", errors="replace"))
+                data = loaded if isinstance(loaded, dict) else {}
+            except (OSError, json.JSONDecodeError):
+                data = {}
             data[str(project)] = {"path": str(project), "registered_at": now_utc()}
             atomic_write(self.projects_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         return project
@@ -670,12 +696,18 @@ class Store:
     def git_facts(self, project: pathlib.Path) -> Dict[str, Any]:
         project = pathlib.Path(project)
         try:
-            head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
+            head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, errors="replace", timeout=15)
             status = subprocess.run(["git", "-C", str(project), "status", "--porcelain=v2", "-z"], capture_output=True, timeout=15)
-            branch = subprocess.run(["git", "-C", str(project), "branch", "--show-current"], capture_output=True, text=True, timeout=15)
-            if head.returncode or status.returncode:
-                raise RuntimeError((head.stderr or status.stderr).strip())
-            fields = status.stdout.decode("utf-8", "surrogateescape").split("\0")
+            branch = subprocess.run(["git", "-C", str(project), "branch", "--show-current"], capture_output=True, text=True, errors="replace", timeout=15)
+            if status.returncode:
+                raise RuntimeError(status.stderr.decode("utf-8", "replace").strip() or head.stderr.strip())
+            branch_name = branch.stdout.strip()
+            if not branch_name and head.returncode != 0:
+                sym = subprocess.run(["git", "-C", str(project), "symbolic-ref", "--short", "HEAD"], capture_output=True, text=True, errors="replace", timeout=15)
+                if sym.returncode == 0:
+                    branch_name = sym.stdout.strip()
+            head_sha = _scrub_surrogates(head.stdout.strip()) if head.returncode == 0 else ""
+            fields = _scrub_surrogates(status.stdout.decode("utf-8", "surrogateescape")).split("\0")
             changes = []
             i = 0
             while i < len(fields) and fields[i]:
@@ -698,7 +730,7 @@ class Store:
                     changes.append({"status": "!!", "path": item[2:]})
                 i += 1
             changes = [c for c in changes if not _is_baton_meta(c.get("path"))]
-            return {"state": "dirty" if changes else "clean", "head": head.stdout.strip(), "branch": branch.stdout.strip(), "changes": changes}
+            return {"state": "dirty" if changes else "clean", "head": head_sha, "branch": branch_name, "changes": changes}
         except (IndexError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
             return {"state": "unknown", "error": str(exc)}
 
@@ -761,10 +793,10 @@ class Store:
                 # 为空时登记,复用的 start 事件会落盘但租约永远打不开,
                 # 后续 heartbeat/finish 全部 no active lease。
                 sessions[sid] = {"lease": e, "open": True}
-            elif kind == "heartbeat" and state is not None and state["open"] and e.get("tool") == state["lease"].get("tool"):
+            elif kind == "heartbeat" and state is not None and state["open"] and _canon_tool_name(str(e.get("tool", ""))) == _canon_tool_name(str(state["lease"].get("tool", ""))):
                 summary = e.get("summary") or state["lease"].get("summary")
                 state["lease"] = dict(state["lease"], ts=e.get("ts"), summary=summary)
-            elif kind in ("finish", "abort") and state is not None and e.get("tool") == state["lease"].get("tool"):
+            elif kind in ("finish", "abort") and state is not None and _canon_tool_name(str(e.get("tool", ""))) == _canon_tool_name(str(state["lease"].get("tool", ""))):
                 state["open"] = False
         return sessions
 
@@ -823,7 +855,11 @@ class Store:
         return cls._pid_alive(lease.get("pid"))
 
     def active_leases(self, project: pathlib.Path) -> List[Dict[str, Any]]:
-        events = self.read_jsonl(pathlib.Path(project) / ".agent-baton" / "events.jsonl")
+        try:
+            proj = self.project_root(project)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            proj = pathlib.Path(project).expanduser()
+        events = self.read_jsonl(proj / ".agent-baton" / "events.jsonl")
         leases = self._active_from_events(events)
         for lease in leases:
             lease["pid_alive"] = self._lease_pid_alive(lease)
@@ -863,18 +899,20 @@ class Store:
                 "project": str(project),
             })))
         same_leases = [l for l in active if _canon_tool_name(str(l.get("tool", ""))) == touched_tool]
-        if same_leases:
+        touched_sid = str(touched.get("session_id") or "")
+        scoped_same = [l for l in same_leases if touched_sid and l.get("session_id") == touched_sid] or same_leases
+        if scoped_same:
             outside = [
                 f for f in touched_files
-                if not any(self.paths_overlap([f], l.get("files", [])) for l in same_leases)
+                if not any(self.paths_overlap([f], l.get("files", [])) for l in scoped_same)
             ]
             if outside:
                 drifts.append(self._append_unlocked(path, self._event({
                     "kind": "lease_drift",
                     "tool": touched.get("tool", "agent"),
-                    "session_id": same_leases[0].get("session_id", ""),
-                    "owner_tool": same_leases[0].get("tool", ""),
-                    "intent": same_leases[0].get("intent", "write"),
+                    "session_id": scoped_same[0].get("session_id", ""),
+                    "owner_tool": scoped_same[0].get("tool", ""),
+                    "intent": scoped_same[0].get("intent", "write"),
                     "summary": f"Touched files outside active lease: {', '.join(outside)}",
                     "files": outside,
                     "project": str(project),
@@ -984,7 +1022,7 @@ class Store:
                 if not target:
                     raise ValueError(f"session_id not found in active leases: {session_id}")
             else:
-                if len(active) > 1 and not force:
+                if len(active) > 1 and not force and not stale_only:
                     raise ValueError(f"multiple active leases ({len(active)}), specify --session or pass --force")
                 target = active
 
@@ -1645,53 +1683,10 @@ class Store:
         missing_slots = prep["missing_slots"]
         brief_md = prep["brief_md"]
 
-        # Write full unbounded bundle under .agent-baton/handoffs/<hid>/ (0700 / 0600)
-        handoffs_root = project / ".agent-baton" / "handoffs"
-        handoffs_root.mkdir(parents=True, exist_ok=True)
-        os.chmod(handoffs_root, 0o700)
-        bundle_dir = handoffs_root / hid
-        bundle_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(bundle_dir, 0o700)
-
-        transcript_turns_written = 0
-        transcript_path = bundle_dir / "transcript.jsonl"
-        if transcript_obj is not None and _bt is not None:
-            transcript_turns_written = _bt.write_canonical_transcript_jsonl(transcript_obj, transcript_path)
-        else:
-            atomic_write(transcript_path, "", mode=0o600)
-
-        handoff_md_path = bundle_dir / "HANDOFF.md"
-        atomic_write(handoff_md_path, brief_md, mode=0o600)
-
-        bundle_payload = {
-            "schema": 1,
-            "handoff_id": hid,
-            "mode": mode,
-            "workstream": ws_name,
-            "project": str(project),
-            "tool": canon_src_tool,
-            "from_account": acct,
-            "to_tool": target_tool,
-            "session_id": session_id or "",
-            "summary": self._redact_unbounded(summary),
-            "context_full": context_full,
-            "files": norm_files,
-            "l2": l2,
-            "l1": l1,
-            "distilled": distilled,
-            "transcript_turns": transcript_turns_written,
-            "missing_slots": missing_slots,
-            "created_at": now_utc(),
-        }
-        bundle_json_text = json.dumps(bundle_payload, ensure_ascii=False, indent=2) + "\n"
-        bundle_json_path = bundle_dir / "bundle.json"
-        atomic_write(bundle_json_path, bundle_json_text, mode=0o600)
-        bundle_sha = hashlib.sha256(bundle_json_text.encode("utf-8")).hexdigest()
-        rel_bundle_path = f".agent-baton/handoffs/{hid}"
-
-        # Record lightweight index event in events.jsonl (respects MAX_FIELD=4000)
+        # Pre-validate envelope structure before creating persistent bundle files on disk
         redacted_summary = self._redact_unbounded(summary)
-        envelope = {
+        rel_bundle_path = f".agent-baton/handoffs/{hid}"
+        preliminary_ev = {
             "kind": "handoff",
             "handoff_id": hid,
             "tool": canon_src_tool,
@@ -1704,43 +1699,117 @@ class Store:
             "files": norm_files,
             "session_id": session_id or "",
             "bundle_path": rel_bundle_path,
-            "bundle_sha256": bundle_sha,
+            "bundle_sha256": "0" * 64,
             "source_transcript": transcript_obj.source_path if transcript_obj is not None else "",
             "source_transcript_session": transcript_obj.session_id if transcript_obj is not None else "",
-            "transcript_turns": transcript_turns_written,
+            "transcript_turns": 0,
             "status": "pending",
+            "project": str(project),
         }
-        event = self.append_project_event(project, envelope)
+        pre_problems = validate_event(self._event(preliminary_ev))
+        if pre_problems:
+            raise ValueError("invalid event: " + "; ".join(pre_problems))
 
-        # Update workstreams.json lineage
-        ws_lock = self._lock_for(project / ".agent-baton" / "events.jsonl")
-        with locked(ws_lock):
-            ws_data = self._load_workstreams(project)
-            ws_entry = ws_data["workstreams"].setdefault(ws_name, {"chain": [], "tool_cursors": {}, "updated_at": ""})
-            ws_entry["chain"].append({
+        # Write full unbounded bundle under .agent-baton/handoffs/<hid>/ (0700 / 0600)
+        handoffs_root = project / ".agent-baton" / "handoffs"
+        handoffs_root.mkdir(parents=True, exist_ok=True)
+        os.chmod(handoffs_root, 0o700)
+        bundle_dir = handoffs_root / hid
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(bundle_dir, 0o700)
+
+        try:
+            transcript_turns_written = 0
+            transcript_path = bundle_dir / "transcript.jsonl"
+            if transcript_obj is not None and _bt is not None:
+                transcript_turns_written = _bt.write_canonical_transcript_jsonl(transcript_obj, transcript_path)
+            else:
+                atomic_write(transcript_path, "", mode=0o600)
+
+            handoff_md_path = bundle_dir / "HANDOFF.md"
+            atomic_write(handoff_md_path, brief_md, mode=0o600)
+
+            bundle_payload = {
+                "schema": 1,
                 "handoff_id": hid,
                 "mode": mode,
-                "from_tool": canon_src_tool,
+                "workstream": ws_name,
+                "project": str(project),
+                "tool": canon_src_tool,
                 "from_account": acct,
-                "from_session": session_id or "",
                 "to_tool": target_tool,
-                "summary": redacted_summary[:500],
+                "session_id": session_id or "",
+                "summary": redacted_summary,
+                "context_full": context_full,
                 "files": norm_files,
-                "git_head": (l1.get("git") or {}).get("head", ""),
-                "source_transcript": transcript_obj.source_path if transcript_obj is not None else "",
-                "source_turn_end": transcript_turns_written,
-                "created_at": event.get("ts") or now_utc(),
-                "created_seq": int(event.get("seq", 0) or 0),
-                "accepted_by": None,
-            })
-            ck = self._cursor_key(canon_src_tool, acct)
-            ws_entry["tool_cursors"][ck] = {
-                "last_handoff_id": hid,
-                "last_ts": event.get("ts") or now_utc(),
-                "last_seq": int(event.get("seq", 0) or 0),
+                "l2": l2,
+                "l1": l1,
+                "distilled": distilled,
+                "transcript_turns": transcript_turns_written,
+                "missing_slots": missing_slots,
+                "created_at": now_utc(),
             }
-            ws_entry["updated_at"] = event.get("ts") or now_utc()
-            self._save_workstreams(project, ws_data)
+            bundle_json_text = json.dumps(bundle_payload, ensure_ascii=False, indent=2) + "\n"
+            bundle_json_path = bundle_dir / "bundle.json"
+            atomic_write(bundle_json_path, bundle_json_text, mode=0o600)
+            bundle_sha = hashlib.sha256(bundle_json_path.read_bytes()).hexdigest()
+
+            envelope = {
+                "kind": "handoff",
+                "handoff_id": hid,
+                "tool": canon_src_tool,
+                "from_account": acct,
+                "to_tool": target_tool,
+                "workstream": ws_name,
+                "mode": mode,
+                "summary": redacted_summary,
+                "context": context_full[:MAX_FIELD],
+                "files": norm_files,
+                "session_id": session_id or "",
+                "bundle_path": rel_bundle_path,
+                "bundle_sha256": bundle_sha,
+                "source_transcript": transcript_obj.source_path if transcript_obj is not None else "",
+                "source_transcript_session": transcript_obj.session_id if transcript_obj is not None else "",
+                "transcript_turns": transcript_turns_written,
+                "status": "pending",
+            }
+            ev_path = project / ".agent-baton" / "events.jsonl"
+            with locked(self._lock_for(ev_path)):
+                event = self._append_unlocked(ev_path, self._event(dict(envelope, project=str(project))))
+                ws_data = self._load_workstreams(project)
+                ws_entry = ws_data["workstreams"].setdefault(ws_name, {"chain": [], "tool_cursors": {}, "updated_at": ""})
+                ws_entry["chain"].append({
+                    "handoff_id": hid,
+                    "mode": mode,
+                    "from_tool": canon_src_tool,
+                    "from_account": acct,
+                    "from_session": session_id or "",
+                    "to_tool": target_tool,
+                    "summary": redacted_summary[:500],
+                    "files": norm_files,
+                    "git_head": (l1.get("git") or {}).get("head", ""),
+                    "source_transcript": transcript_obj.source_path if transcript_obj is not None else "",
+                    "source_turn_end": transcript_turns_written,
+                    "created_at": event.get("ts") or now_utc(),
+                    "created_seq": int(event.get("seq", 0) or 0),
+                    "accepted_by": None,
+                })
+                ck = self._cursor_key(canon_src_tool, acct)
+                ws_entry["tool_cursors"][ck] = {
+                    "last_handoff_id": hid,
+                    "last_ts": event.get("ts") or now_utc(),
+                    "last_seq": int(event.get("seq", 0) or 0),
+                }
+                ws_entry["updated_at"] = event.get("ts") or now_utc()
+                self._save_workstreams(project, ws_data)
+        except Exception:
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+            raise
+
+        try:
+            self.write_project_view(project)
+        except Exception:
+            pass
 
         result = dict(envelope, id=event.get("id"), ts=event.get("ts"), summary=event.get("summary", redacted_summary))
         result["bundle_dir"] = str(bundle_dir)
@@ -1795,11 +1864,13 @@ class Store:
     @classmethod
     def _verify_bundle_checksum(cls, project: pathlib.Path, envelope: Dict[str, Any]) -> bool:
         bpath = envelope.get("bundle_path")
-        if bpath and cls._resolve_bundle_dir(project, bpath) is None:
+        if not bpath:
+            return True
+        if cls._resolve_bundle_dir(project, bpath) is None:
             return False
         expected = str(envelope.get("bundle_sha256") or "").strip()
         if not expected:
-            return True
+            return False
         bjson = cls._resolve_bundle_file(project, bpath, "bundle.json")
         if bjson is None or not bjson.exists() or not bjson.is_file():
             return False
@@ -1977,6 +2048,8 @@ class Store:
                 return []
             accepted_envelope = pending[0]
             hid = accepted_envelope["handoff_id"]
+            if accepted_envelope.get("bundle_path") and not self._verify_bundle_checksum(project, accepted_envelope):
+                raise ValueError(f"handoff bundle integrity check failed for {hid}")
             ws_name = accepted_envelope.get("workstream") or "default"
             delta = self._compute_workstream_delta(project, ws_name, req_tool, account)
 
@@ -1999,13 +2072,14 @@ class Store:
                     if any(self.paths_overlap(transferred_files, lease.get("files", [])) for lease in other_active):
                         raise ActiveLeaseError("transferred handoff lease overlaps another active lease")
 
+            pickup_session = new_sid if source_active is not None else (session_id or "")
             pickup_ev = self._append_unlocked(path, self._event({
                 "kind": "pickup",
                 "tool": req_tool,
                 "account": (account or "").strip(),
                 "handoff_id": hid,
                 "workstream": ws_name,
-                "session_id": session_id or "",
+                "session_id": pickup_session,
                 "summary": f"Accepted handoff {hid}: {accepted_envelope.get('summary')}",
                 "project": str(project),
             }))
@@ -2048,7 +2122,7 @@ class Store:
                     item["accepted_by"] = {
                         "tool": req_tool,
                         "account": (account or "").strip(),
-                        "session": session_id or "",
+                        "session": pickup_session,
                         "ts": now_s,
                     }
                     break
@@ -2166,6 +2240,14 @@ class Store:
                     }
                 src_tool = best_cand.tool
                 src_sid = best_cand.session_id
+        else:
+            if src_tool not in _bt.ADAPTERS or _bt.load_transcript(src_tool, src_sid, project) is None:
+                cands = self._rescue_candidates(project, tools=[src_tool] if src_tool else None, exclude_sessions=exclude_list, limit=5)
+                return {
+                    "ok": False,
+                    "rescue_candidates": [s.to_dict() for s in cands],
+                    "hint": f"Requested source session {src_sid!r} was not found for tool {src_tool!r}.",
+                }
 
         return {"ok": True, "src_tool": src_tool, "src_sid": src_sid}
 
@@ -2263,7 +2345,12 @@ class Store:
                     "delta": delta,
                 }
                 if _bt is not None and not handoff_id:
-                    newer_cands = self._rescue_candidates(project, exclude_sessions=exclude_self, limit=3)
+                    newer_cands = self._rescue_candidates(
+                        project,
+                        tools=[from_tool] if from_tool else None,
+                        exclude_sessions=exclude_self,
+                        limit=3,
+                    )
                     if newer_cands:
                         top_c = newer_cands[0]
                         top_dt = parse_ts(top_c.updated_at)
@@ -2387,6 +2474,17 @@ class Store:
                 "delta": delta,
             }
 
+        ev_path_pre = project / ".agent-baton" / "events.jsonl"
+        active_pre = self._active_from_events(self.read_jsonl(ev_path_pre))
+        other_active_pre = [lease for lease in active_pre if lease.get("session_id") != src_sid]
+        if session_id and any(lease.get("session_id") == session_id for lease in other_active_pre):
+            raise ActiveLeaseError(f"active session_id already exists: {session_id}")
+        src_active_pre = next((lease for lease in active_pre if lease.get("session_id") == src_sid), None)
+        if src_active_pre is not None and any(
+            self.paths_overlap(src_active_pre.get("files", []), lease.get("files", [])) for lease in other_active_pre
+        ):
+            raise ActiveLeaseError("transferred handoff lease overlaps another active lease")
+
         created = self.handoff(
             project,
             tool=src_tool,
@@ -2414,7 +2512,9 @@ class Store:
             pid=pid,
             pid_ephemeral=pid_ephemeral,
         )
-        env = picked[0] if picked else created
+        if not picked:
+            raise RuntimeError(f"failed to claim synthesized rescue handoff {hid}")
+        env = picked[0]
         # Auto-dismiss any older unclaimed rescue previews/envelopes for the same source session
         try:
             events_now = self.read_jsonl(project / ".agent-baton" / "events.jsonl")
@@ -2828,84 +2928,118 @@ class Store:
         )
         # add 之前用户自己的暂存集。密钥中止的 reset 会把整棵暂存树清空,
         # 这里先记下来,中止后原样恢复 —— 快照失败不能顺带毁掉人的暂存状态。
-        pre_staged_res = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--name-only"],
-                                        capture_output=True, text=True, env=git_env, timeout=timeout)
-        pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
-        pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
-        if files:
-            failed = []
-            for f in files:
-                res = subprocess.run(["git", "-C", str(project), "add", "--", f], capture_output=True, text=True, env=git_env, timeout=timeout)
-                if res.returncode != 0:
-                    failed.append(f + ": " + (res.stderr or "").strip())
-            # add 失败必须立刻报错:路径拼错 / 被 .gitignore 忽略时静默跳过,
-            # 快照就悄悄少了一批文件,回退时才发现「回丢」了内容。
-            if failed:
-                # 循环里前面的文件可能已经 add 成功 —— 失败路径同样要把用户的
-                # 暂存区完整还原到进来之前的样子。
+        ev_path = project / ".agent-baton" / "events.jsonl"
+        with locked(self._lock_for(ev_path)):
+            pre_staged_res = subprocess.run(["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-only"],
+                                            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+            pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
+            pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
+            if files:
+                failed = []
+                for f in files:
+                    res = subprocess.run(["git", "-C", str(project), "add", "--", f], capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+                    if res.returncode != 0:
+                        failed.append(f + ": " + (res.stderr or "").strip())
+                if failed:
+                    self._reset_and_restore_staged(project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree)
+                    raise ValueError("cannot stage checkpoint files: " + "; ".join(failed))
+            else:
+                add_res = subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+                if add_res.returncode != 0:
+                    self._reset_and_restore_staged(project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree)
+                    raise ValueError("cannot stage files for checkpoint: " + (add_res.stderr or "").strip())
+
+            unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
+            self._unstage_baton_meta(project, git_env, timeout=timeout)
+            secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout)
+            if secret_violation:
                 self._reset_and_restore_staged(project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree)
-                raise ValueError("cannot stage checkpoint files: " + "; ".join(failed))
-        else:
-            add_res = subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, text=True, env=git_env, timeout=timeout)
-            if add_res.returncode != 0:
+                rule_name, redacted, filepath = secret_violation
+                raise ValueError(f"SECURITY ALERT: Checkpoint aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. Staging area was reset; your previously staged files have been re-staged. Un-stage the secret and retry.")
+
+            staged_check = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"], capture_output=True, env=git_env, timeout=timeout)
+            if staged_check.returncode == 0:
+                if pre_staged and not unstaged:
+                    self._reset_and_restore_staged(project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree)
+                return {"project": str(project), "committed": False, "commit": None, "summary": summary, "message": "no changes to checkpoint"}
+
+            change_info = self._extract_git_changes(project, git_env, timeout=timeout)
+            top_scopes = change_info.get("top_scopes") or ["core"]
+            primary_scope = top_scopes[0] if top_scopes else "core"
+
+            clean_summary = summary.strip()
+            if not re.match(r"^(?:wip|checkpoint)(?:\([^)]*\))?:", clean_summary, re.I):
+                commit_subject = f"wip({primary_scope}): {clean_summary}"
+            else:
+                commit_subject = clean_summary
+
+            body_lines = [
+                commit_subject,
+                "",
+                f"Timestamp: {now_utc()}",
+                "",
+                "### 📌 Local Checkpoint Snapshot (Safe Rollback Point)",
+                f"- 摘要: {clean_summary}",
+            ]
+            if change_info.get("stat_summary"):
+                body_lines.append(f"- 变动统计: {self._translate_stat_summary(change_info['stat_summary'])}")
+
+            commit_msg = "\n".join(body_lines) + "\n"
+            commit_res = subprocess.run(["git", "-C", str(project), "commit", "-m", commit_msg], capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+            if commit_res.returncode != 0:
                 self._reset_and_restore_staged(project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree)
-                raise ValueError("cannot stage files for checkpoint: " + (add_res.stderr or "").strip())
+                raise ValueError(f"git commit failed: {commit_res.stderr.strip()}")
 
-        unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
-        self._unstage_baton_meta(project, git_env, timeout=timeout)
-        secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout)
-        if secret_violation:
-            self._reset_and_restore_staged(project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree)
-            rule_name, redacted, filepath = secret_violation
-            raise ValueError(f"SECURITY ALERT: Checkpoint aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. Staging area was reset; your previously staged files have been re-staged. Un-stage the secret and retry.")
+            head_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+            sha = head_res.stdout.strip()
 
-        staged_check = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"], capture_output=True, env=git_env, timeout=timeout)
-        if staged_check.returncode == 0:
-            return {"project": str(project), "committed": False, "commit": None, "summary": summary, "message": "no changes to checkpoint"}
-
-        change_info = self._extract_git_changes(project, git_env, timeout=timeout)
-        top_scopes = change_info.get("top_scopes") or ["core"]
-        primary_scope = top_scopes[0] if top_scopes else "core"
-
-        clean_summary = summary.strip()
-        if not re.match(r"^(?:wip|checkpoint)(?:\([^)]*\))?:", clean_summary, re.I):
-            commit_subject = f"wip({primary_scope}): {clean_summary}"
-        else:
-            commit_subject = clean_summary
-
-        body_lines = [
-            commit_subject,
-            "",
-            f"Timestamp: {now_utc()}",
-            "",
-            "### 📌 Local Checkpoint Snapshot (Safe Rollback Point)",
-            f"- 摘要: {clean_summary}",
-        ]
-        if change_info.get("stat_summary"):
-            body_lines.append(f"- 变动统计: {self._translate_stat_summary(change_info['stat_summary'])}")
-
-        commit_msg = "\n".join(body_lines) + "\n"
-        commit_res = subprocess.run(["git", "-C", str(project), "commit", "-m", commit_msg], capture_output=True, text=True, env=git_env, timeout=timeout)
-        if commit_res.returncode != 0:
-            self._reset_and_restore_staged(project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree)
-            raise ValueError(f"git commit failed: {commit_res.stderr.strip()}")
-
-        head_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, env=git_env, timeout=timeout)
-        sha = head_res.stdout.strip()
-
-        event = self.append_project_event(project, {
-            "kind": "checkpoint",
-            "tool": tool,
-            "session_id": session_id,
-            "summary": clean_summary,
-            "commit": sha,
-            "files": [f[1] for f in change_info.get("all_files", [])],
-        })
+            event = self._append_unlocked(ev_path, self._event({
+                "kind": "checkpoint",
+                "tool": tool,
+                "session_id": session_id,
+                "summary": clean_summary,
+                "commit": sha,
+                "files": [f[1] for f in change_info.get("all_files", [])],
+                "project": str(project),
+            }))
+        try:
+            self.write_project_view(project)
+        except Exception as exc:
+            event = dict(event, projection_error=str(exc))
         event["committed"] = True
         event["commit"] = sha
         if unstaged:
             event["unstaged_sensitive"] = unstaged
         return event
+
+    def _checkout_rollback_files(
+        self,
+        project: pathlib.Path,
+        target: str,
+        files: List[str],
+        git_env: Dict[str, str],
+        timeout: int,
+        err_prefix: str,
+    ) -> List[str]:
+        normalized_files = self.normalize_files(project, files)
+        missing = []
+        for f in normalized_files:
+            chk = subprocess.run(
+                ["git", "-C", str(project), "cat-file", "-e", f"{target}:{f}"],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+            if chk.returncode != 0:
+                missing.append(f)
+        if missing:
+            raise ValueError(f"{err_prefix}: target {target} does not contain {', '.join(missing)}")
+        for f in normalized_files:
+            res = subprocess.run(
+                ["git", "-C", str(project), "checkout", target, "--", f],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+            if res.returncode != 0:
+                raise ValueError(f"{err_prefix} for {f}: {res.stderr.strip()}")
+        return normalized_files
 
     def _rollback_ref_checkpoint(
         self,
@@ -2963,14 +3097,9 @@ class Store:
         # `git read-tree -um` moves tracked files AND removes files that the
         # worktree gained since the snapshot (unlike `git checkout <ref> -- .`).
         if files:
-            normalized_files = self.normalize_files(project, files)
-            for f in normalized_files:
-                res = subprocess.run(
-                    ["git", "-C", str(project), "checkout", target, "--", f],
-                    capture_output=True, text=True, env=git_env, timeout=timeout,
-                )
-                if res.returncode != 0:
-                    raise ValueError(f"ref checkpoint rollback failed for {f}: {res.stderr.strip()}")
+            normalized_files = self._checkout_rollback_files(
+                project, target, files, git_env, timeout, "ref checkpoint rollback failed",
+            )
             event = self.append_project_event(project, {
                 "kind": "rollback",
                 "tool": tool,
@@ -2991,6 +3120,8 @@ class Store:
 
         if not force:
             facts = self.git_facts(project)
+            if facts.get("state") == "unknown":
+                raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
             non_meta = [
                 c.get("path", str(c)) if isinstance(c, dict) else (c.split(" ", 1)[1] if " " in c else str(c))
                 for c in facts.get("changes", [])
@@ -3001,29 +3132,28 @@ class Store:
                     "Stash or checkpoint them first, or pass force=True."
                 )
 
-        res = subprocess.run(
-            ["git", "-C", str(project), "read-tree", "--reset", "-u", target],
-            capture_output=True, text=True, env=git_env, timeout=timeout,
-        )
-        if res.returncode != 0:
-            raise ValueError(f"ref checkpoint rollback failed: {res.stderr.strip()}")
-        # 先把即将被 git clean 移除的未跟踪文件自动备份到 ~/.local/state，避免物理误删不可恢复。
+        # Back up any untracked files BEFORE read-tree / git clean removes or overwrites them
         backed_up_dir: Optional[str] = None
         dry_clean = subprocess.run(
-            ["git", "-C", str(project), "clean", "-fdn", "--", ".", ":(exclude).agent-baton",
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "clean", "-fdn", "--", ".", ":(exclude).agent-baton",
              ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
-            capture_output=True, text=True, env=git_env, timeout=timeout,
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
         )
-        if dry_clean.returncode == 0 and dry_clean.stdout.strip():
+        if dry_clean.returncode == 0 and dry_clean.stdout:
             trash_root = (pathlib.Path.home() / ".local" / "state" / "baton-rollback-trash" /
                           f"{project.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}")
-            for line in dry_clean.stdout.splitlines():
+            for item in dry_clean.stdout.splitlines():
                 prefix = "Would remove "
-                if not line.startswith(prefix):
+                if not item.startswith(prefix):
                     continue
-                rel_p = line[len(prefix):].rstrip("/")
+                rel_p = item[len(prefix):].rstrip("/")
+                if not rel_p:
+                    continue
+                rel_parts = pathlib.PurePosixPath(rel_p).parts
+                if ".." in rel_parts:
+                    continue
                 src_p = project / rel_p
-                if not src_p.exists():
+                if not (src_p.exists() or src_p.is_symlink()):
                     continue
                 dst_p = trash_root / rel_p
                 dst_p.parent.mkdir(parents=True, exist_ok=True)
@@ -3033,6 +3163,13 @@ class Store:
                     shutil.copy2(src_p, dst_p, follow_symlinks=False)
             if trash_root.exists():
                 backed_up_dir = str(trash_root)
+
+        res = subprocess.run(
+            ["git", "-C", str(project), "read-tree", "--reset", "-u", target],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        if res.returncode != 0:
+            raise ValueError(f"ref checkpoint rollback failed: {res.stderr.strip()}")
 
         clean_res = subprocess.run(
             ["git", "-C", str(project), "clean", "-fdq", "--", ".", ":(exclude).agent-baton",
@@ -3100,11 +3237,9 @@ class Store:
         target_sha = check.stdout.strip()[:7]
 
         if files:
-            normalized_files = self.normalize_files(project, files)
-            for f in normalized_files:
-                res = subprocess.run(["git", "-C", str(project), "checkout", target, "--", f], capture_output=True, text=True, env=git_env, timeout=timeout)
-                if res.returncode != 0:
-                    raise ValueError(f"rollback failed for {f}: {res.stderr.strip()}")
+            normalized_files = self._checkout_rollback_files(
+                project, target, files, git_env, timeout, "rollback failed",
+            )
             event = self.append_project_event(project, {
                 "kind": "rollback",
                 "tool": tool,
@@ -3121,6 +3256,8 @@ class Store:
 
         if not force:
             facts = self.git_facts(project)
+            if facts.get("state") == "unknown":
+                raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
             non_meta = [
                 c.get("path", str(c)) if isinstance(c, dict) else (c.split(" ", 1)[1] if " " in c else str(c))
                 for c in facts.get("changes", [])
@@ -3277,11 +3414,22 @@ class Store:
 
     def all_events(self, include_private: bool = False) -> List[Dict[str, Any]]:
         events = []
-        for path in sorted((self.root / "archive").glob("workbench-*.jsonl")):
-            events.extend(self.read_jsonl(path))
-        events.extend(self.read_jsonl(self.workbench_path))
+        archive_dir = self.root / "archive"
+        if archive_dir.is_dir():
+            for path in sorted(archive_dir.glob("workbench-*.jsonl")):
+                try:
+                    events.extend(self.read_jsonl(path))
+                except OSError:
+                    continue
+        try:
+            events.extend(self.read_jsonl(self.workbench_path))
+        except OSError:
+            pass
         for project in self.registered_projects():
-            events.extend(self.read_jsonl(project / ".agent-baton" / "events.jsonl"))
+            try:
+                events.extend(self.read_jsonl(project / ".agent-baton" / "events.jsonl"))
+            except OSError:
+                continue
         return sorted(
             (
                 e for e in events
@@ -3367,7 +3515,7 @@ class Store:
                 hits = sum(1 for g in grams if g in haystack)
                 # 覆盖过半,或命中两个以上 bigram —— 长查询与目标只共享两个
                 # 实词 bigram(如「登录」+「竞态」)也算相关;单个 bigram 是噪音。
-                if len(grams) * hits and (hits / len(grams) >= 0.5 or hits >= 2):
+                if hits / len(grams) >= 0.5 or hits >= 2:
                     return True, hits / len(grams)
         return False, 0.0
 
@@ -3779,12 +3927,18 @@ class Store:
             rows = self.read_jsonl(path)
             if any("_malformed" in x for x in rows):
                 raise ValueError(f"refusing to prune malformed JSONL: {path}")
-            stale = [x for x in rows if x.get("kind") == "heartbeat" and (x.get("ts", "") or "9999") < cutoff]
-            if not stale:
+            stale_pairs = [
+                (idx, x) for idx, x in enumerate(rows)
+                if x.get("kind") == "heartbeat" and (x.get("ts", "") or "9999") < cutoff
+            ]
+            if not stale_pairs:
                 return 0
-            stale_ids = {x.get("id") for x in stale}
-            kept = [x for x in rows if x.get("id") not in stale_ids]
             existing = self.read_jsonl(archive_path) if archive_path.exists() else []
+            if any("_malformed" in x for x in existing):
+                raise ValueError(f"refusing to append to malformed archive JSONL: {archive_path}")
+            stale_indices = {idx for idx, _ in stale_pairs}
+            stale = [x for _, x in stale_pairs]
+            kept = [x for idx, x in enumerate(rows) if idx not in stale_indices]
             merged = existing + stale
             atomic_write(archive_path, "\n".join(json.dumps(x, ensure_ascii=False) for x in merged) + "\n")
             atomic_write(
@@ -3820,8 +3974,12 @@ class Store:
     def _install_link(self, source: pathlib.Path, target: pathlib.Path, force: bool) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists() or target.is_symlink():
-            if target.is_symlink() and target.resolve() == source.resolve():
-                return "unchanged"
+            if target.is_symlink():
+                try:
+                    if target.resolve() == source.resolve():
+                        return "unchanged"
+                except OSError:
+                    pass
             if not force:
                 raise ValueError(f"refusing to overwrite {target}; use --force")
             backup = target.with_name(target.name + ".bak")
@@ -3923,12 +4081,16 @@ class Store:
                     return True
             return False
 
+        event_timeouts = {
+            "PreToolUse": 60,
+            "SessionStart": 20,
+        }
         for event_name, cmd in desired.items():
             entries = hooks_map.get(event_name)
             if not isinstance(entries, list):
                 entries = []
             preserved = [e for e in entries if not _is_baton_entry(e)]
-            preserved.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+            preserved.append({"hooks": [{"type": "command", "command": cmd, "timeout": event_timeouts.get(event_name, 15)}]})
             hooks_map[event_name] = preserved
 
         new_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
@@ -4016,12 +4178,21 @@ class Store:
                     dst.chmod(0o755)
                 if "codex_hooks" not in fixed:
                     fixed.append("codex_hooks")
+            elif hook.suffix == ".sh" and dst.exists() and (dst.stat().st_mode & 0o777) != 0o755:
+                dst.chmod(0o755)
+                if "codex_hooks" not in fixed:
+                    fixed.append("codex_hooks")
 
         for extra_name in ("session-context.sh", "agent_push_gate.py", "approve_push.py"):
             extra_src = source_root / "hooks" / extra_name
             extra_dst = hooks_dir / extra_name
             if extra_src.exists() and (not check_diff or not extra_dst.exists() or extra_dst.read_bytes() != extra_src.read_bytes()):
                 self._install_file(extra_src, extra_dst, force=force_hooks)
+                extra_dst.chmod(0o755)
+                tag = "session_context_hook" if extra_name == "session-context.sh" else f"hook_helper:{extra_name}"
+                if tag not in fixed:
+                    fixed.append(tag)
+            elif extra_src.exists() and extra_dst.exists() and (extra_dst.stat().st_mode & 0o777) != 0o755:
                 extra_dst.chmod(0o755)
                 tag = "session_context_hook" if extra_name == "session-context.sh" else f"hook_helper:{extra_name}"
                 if tag not in fixed:
@@ -4037,6 +4208,10 @@ class Store:
             dst = hooks_dir / git_hook
             if src.exists() and (not check_diff or not dst.exists() or dst.read_bytes() != src.read_bytes()):
                 self._install_file(src, dst, force=force_hooks)
+                dst.chmod(0o755)
+                if f"git_hook:{git_hook}" not in fixed:
+                    fixed.append(f"git_hook:{git_hook}")
+            elif src.exists() and dst.exists() and (dst.stat().st_mode & 0o777) != 0o755:
                 dst.chmod(0o755)
                 if f"git_hook:{git_hook}" not in fixed:
                     fixed.append(f"git_hook:{git_hook}")
@@ -4341,19 +4516,22 @@ class Store:
                             hook_paths.append((cp, False))
 
             # Suspected secret files tracked or unignored in project worktree
-            ls_res = subprocess.run(
-                ["git", "-C", str(project), "ls-files", "--cached", "--others", "--exclude-standard"],
-                capture_output=True, text=True,
-            )
-            if ls_res.returncode == 0:
-                for rel in ls_res.stdout.splitlines():
-                    rel_s = rel.strip()
-                    if not rel_s or _is_baton_meta(rel_s):
-                        continue
-                    if any(w.search(rel_s) for w in SENSITIVE_WHITELIST_PATTERNS):
-                        continue
-                    if any(pat.search(rel_s) for pat in SECRET_WORKTREE_PATTERNS):
-                        issues.append(f"suspected secret file in project: {project / rel_s}")
+            try:
+                ls_res = subprocess.run(
+                    ["git", "-C", str(project), "-c", "core.quotePath=false", "ls-files", "--cached", "--others", "--exclude-standard"],
+                    capture_output=True, text=True, errors="replace", timeout=10,
+                )
+                if ls_res.returncode == 0:
+                    for rel in ls_res.stdout.splitlines():
+                        rel_s = rel.strip()
+                        if not rel_s or _is_baton_meta(rel_s):
+                            continue
+                        if any(w.search(rel_s) for w in SENSITIVE_WHITELIST_PATTERNS):
+                            continue
+                        if any(pat.search(rel_s) for pat in SECRET_WORKTREE_PATTERNS):
+                            issues.append(f"suspected secret file in project: {project / rel_s}")
+            except (OSError, subprocess.SubprocessError):
+                pass
 
         for path in paths:
             if path.is_symlink():
@@ -4620,18 +4798,30 @@ class Store:
         return problems
 
     def _extract_git_changes(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> Dict[str, Any]:
-        out_status = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--name-status"], capture_output=True, text=True, env=env, timeout=timeout)
-        raw_lines = [line.strip() for line in out_status.stdout.splitlines() if line.strip()]
+        out_status = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-status", "-z"],
+            capture_output=True, env=env, timeout=timeout,
+        )
+        tokens = _scrub_surrogates(out_status.stdout.decode("utf-8", "surrogateescape")).split("\0")
 
         files_by_status = {"A": [], "M": [], "D": [], "R": []}
         all_files = []
         scope_counts: Dict[str, int] = {}
 
-        for line in raw_lines:
-            parts = line.split(maxsplit=1)
-            if len(parts) != 2:
+        idx = 0
+        while idx < len(tokens) and tokens[idx]:
+            status_code = tokens[idx]
+            st = status_code[0]
+            if st in ("R", "C") and idx + 2 < len(tokens):
+                filepath = tokens[idx + 2]
+                idx += 3
+            elif idx + 1 < len(tokens):
+                filepath = tokens[idx + 1]
+                idx += 2
+            else:
+                break
+            if not filepath:
                 continue
-            st, filepath = parts[0][0], parts[1]
             all_files.append((st, filepath))
             if st in files_by_status:
                 files_by_status[st].append(filepath)
@@ -4648,7 +4838,10 @@ class Store:
             if filepath not in ("PROGRESS.md", ".agent-baton/current.md"):
                 scope_counts[scope] = scope_counts.get(scope, 0) + 1
 
-        out_stat = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--stat"], capture_output=True, text=True, env=env, timeout=timeout)
+        out_stat = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--stat"],
+            capture_output=True, text=True, errors="replace", env=env, timeout=timeout,
+        )
         stat_text = out_stat.stdout.strip()
         stat_summary = stat_text.splitlines()[-1].strip() if stat_text.splitlines() else ""
 
@@ -4671,14 +4864,19 @@ class Store:
         }
 
     def filter_staged_sensitive_files(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> List[str]:
-        out = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--name-only"], capture_output=True, text=True, env=env, timeout=timeout)
-        staged = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+        out = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "-z"],
+            capture_output=True, env=env, timeout=timeout,
+        )
+        staged = [
+            p for p in _scrub_surrogates(out.stdout.decode("utf-8", "surrogateescape")).split("\0")
+            if p
+        ]
         unstaged = []
         for path in staged:
             if any(w.search(path) for w in SENSITIVE_WHITELIST_PATTERNS):
                 continue
             if any(p.search(path) for p in SENSITIVE_FILE_PATTERNS):
-                # Try git reset HEAD first; if unborn commit, fallback to git rm --cached
                 res = subprocess.run(["git", "-C", str(project), "reset", "HEAD", "--", path], capture_output=True, env=env, timeout=timeout)
                 if res.returncode != 0:
                     subprocess.run(["git", "-C", str(project), "rm", "--cached", "-f", "--", path], capture_output=True, env=env, timeout=timeout)
@@ -4686,12 +4884,21 @@ class Store:
         return unstaged
 
     def scan_staged_diff_for_secrets(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> Optional[tuple[str, str, str]]:
-        dummy_markers = ("example", "placeholder", "your_", "dummy", "test_", "sample", "replace", "changeme", "${", "<", "fake")
-        out = subprocess.run(["git", "-C", str(project), "diff", "--cached"], capture_output=True, text=True, env=env, timeout=timeout)
+        dummy_markers = ("example", "placeholder", "your_", "dummy", "test_", "sample", "replace", "changeme", "${", "fake")
+        out = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached"],
+            capture_output=True, text=True, errors="replace", env=env, timeout=timeout,
+        )
+        if out.returncode != 0:
+            raise RuntimeError(f"git diff --cached failed: {out.stderr.strip()}")
         current_file = "unknown"
         for line in out.stdout.splitlines():
-            if line.startswith("+++ b/"):
-                current_file = line[6:].strip()
+            if line.startswith("+++ "):
+                hdr = line[4:].strip().strip('"')
+                if hdr.startswith("b/"):
+                    hdr = hdr[2:]
+                if hdr != "/dev/null":
+                    current_file = hdr
                 continue
             if line.startswith("+") and not line.startswith("+++"):
                 added_content = line[1:]
@@ -4699,12 +4906,9 @@ class Store:
                 for pat, name in DIFF_SECRET_PATTERNS:
                     m = pat.search(added_content)
                     if m:
-                        # If dummy placeholder indicator present in a generic token line, skip false alarm
                         if name == "Generic API Token Assignment" and any(d in lower_added for d in dummy_markers):
                             continue
                         snippet = m.group(0)
-                        # 旧实现掐头去尾各留 4 字符 —— 40 位的真 token 等于把
-                        # 8 个原文字符写进了事件与日志。只留前 2 位 + 长度。
                         redacted = snippet[:2] + "***" + f"(len={len(snippet)})" if len(snippet) > 8 else "[REDACTED]"
                         return (name, redacted, current_file)
         return None
@@ -4926,11 +5130,11 @@ class Store:
 
         status = self.project_status(project)
         git_info = status.get("git", {})
-        branch = git_info.get("branch") or "main"
+        branch = git_info.get("branch") or ""
 
         result: Dict[str, Any] = {
             "project": str(project),
-            "branch": branch,
+            "branch": branch or "HEAD",
             "committed": False,
             "commit": None,
             "pushed": False,
@@ -4954,7 +5158,7 @@ class Store:
         if scope == "projection":
             return {
                 "project": str(project),
-                "branch": branch,
+                "branch": branch or "HEAD",
                 "committed": False,
                 "commit": None,
                 "pushed": False,
@@ -4962,14 +5166,14 @@ class Store:
                 "unstaged_sensitive": [],
                 "reason": "projections are local-only",
             }
-        elif auto_stage:
-            # Capture user's original staging state & HEAD BEFORE any soft-reset squash so abort restores both cleanly
-            pre_staged_res = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--name-only"],
-                                            capture_output=True, text=True, env=git_env, timeout=timeout)
-            pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
-            pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
-            # 当显式指定 --squash 时，将本地累积的未推送 WIP 快照提交压缩 (Soft Reset) 回上游基线，
-            # 确保最终只生成一个五段式发版 Commit（无论 push=True 还是 --no-push）。
+        # Always capture user's original staging state BEFORE any auto-staging or squash reset
+        pre_staged_res = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-only"],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
+        pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
+        if auto_stage:
             if effective_squash:
                 head_before = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
                                              capture_output=True, text=True, env=git_env, timeout=timeout)
@@ -4979,7 +5183,7 @@ class Store:
                 upstream_sha = None
                 if upstream_res.returncode == 0:
                     upstream_sha = upstream_res.stdout.strip()
-                else:
+                elif branch:
                     origin_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", f"origin/{branch}"],
                                                 capture_output=True, text=True, env=git_env, timeout=timeout)
                     if origin_res.returncode == 0:
@@ -4987,25 +5191,23 @@ class Store:
 
                 wip_subject = re.compile(r"^(?:wip|checkpoint)(?:\([^)]*\))?!?:|^chore\(baton\):", re.I)
                 if upstream_sha:
-                    # 压缩判定只看**标题前缀**,不看整行有没有这些词。旧正则
-                    # \b(wip|checkpoint|chore\(baton\))\b 两个方向都出错:
-                    #   漏 —— "chore(baton):" 的 ')' 与 ':' 都是非词字符,\b 永不成立,
-                    #         投影快照混在未推送集合里时整体压缩失效;
-                    #   误 —— 真提交 "fix(core): checkpoint loader broke tests" 只因
-                    #         标题含 checkpoint 就被误判为 WIP,连同用户要保留的历史
-                    #         一起被 soft reset 压掉。
-                    unpushed_log = subprocess.run(["git", "-C", str(project), "log", f"{upstream_sha}..HEAD", "--pretty=format:%s"],
-                                                  capture_output=True, text=True, env=git_env, timeout=timeout)
-                    subjects = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
-                    if subjects and all(wip_subject.search(s) for s in subjects):
-                        rst = subprocess.run(["git", "-C", str(project), "reset", "--soft", upstream_sha],
-                                             capture_output=True, env=git_env, timeout=timeout)
-                        if rst.returncode == 0 and saved_head:
-                            orig_head_before_squash = saved_head
+                    # Only squash onto upstream_sha when upstream_sha is a strict ancestor of HEAD (not diverged)
+                    anc_res = subprocess.run(
+                        ["git", "-C", str(project), "merge-base", "--is-ancestor", upstream_sha, "HEAD"],
+                        capture_output=True, env=git_env, timeout=timeout,
+                    )
+                    if anc_res.returncode == 0:
+                        unpushed_log = subprocess.run(["git", "-C", str(project), "log", f"{upstream_sha}..HEAD", "--pretty=format:%s"],
+                                                      capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+                        subjects = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
+                        if subjects and all(wip_subject.search(s) for s in subjects):
+                            rst = subprocess.run(["git", "-C", str(project), "reset", "--soft", upstream_sha],
+                                                 capture_output=True, env=git_env, timeout=timeout)
+                            if rst.returncode == 0 and saved_head:
+                                orig_head_before_squash = saved_head
                 else:
-                    # No upstream tracking branch yet: walk consecutive leading WIP commits ahead of remotes
                     local_log = subprocess.run(["git", "-C", str(project), "log", "HEAD", "--not", "--remotes", "--pretty=format:%H\t%s"],
-                                               capture_output=True, text=True, env=git_env, timeout=timeout)
+                                               capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
                     pairs = [l.split("\t", 1) for l in local_log.stdout.splitlines() if "\t" in l]
                     wip_tail: List[str] = []
                     for sha_v, subj_v in pairs:
@@ -5021,7 +5223,14 @@ class Store:
                                                  capture_output=True, env=git_env, timeout=timeout)
                             if rst.returncode == 0 and saved_head:
                                 orig_head_before_squash = saved_head
-            subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, env=git_env, timeout=timeout)
+            add_res = subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+            if add_res.returncode != 0:
+                self._reset_and_restore_staged(
+                    project, git_env, pre_staged, timeout=timeout,
+                    pre_index_tree=pre_index_tree, orig_head=orig_head_before_squash,
+                )
+                result["push_error"] = f"git add -A failed: {add_res.stderr.strip()}"
+                return result
 
         return self._git_sync_staged(
             project, git_env, result, tool=tool, summary=summary,
@@ -5087,14 +5296,15 @@ class Store:
 
             top_scopes = change_info["top_scopes"]
             clean_summary = (summary or "").strip() or "Update project state"
-            if re.match(r"^[a-zA-Z]+(\([^\)]+\))?:", clean_summary):
-                if "[DONE]" not in clean_summary and "[TODO]" not in clean_summary:
+            subject_line = clean_summary.splitlines()[0]
+            if re.match(r"^[a-zA-Z]+(\([^\)]+\))?!?:", subject_line):
+                if "[DONE]" not in subject_line and "[TODO]" not in subject_line:
                     subject = f"{clean_summary} {tag}"
                 else:
                     subject = clean_summary
             else:
                 primary_scope = top_scopes[0] if top_scopes else "core"
-                if "[DONE]" not in clean_summary and "[TODO]" not in clean_summary:
+                if "[DONE]" not in subject_line and "[TODO]" not in subject_line:
                     subject = f"feat({primary_scope}): {clean_summary} {tag}"
                 else:
                     subject = f"feat({primary_scope}): {clean_summary}"
@@ -5170,28 +5380,24 @@ class Store:
 
             remote_name = "origin" if "origin" in remotes else remotes[0]
 
+            has_tracking = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            ).returncode == 0
+            push_cmd = ["git", "-C", str(project), "push"] + ([] if has_tracking else ["-u"]) + [remote_name, branch]
             push_res = subprocess.run(
-                ["git", "-C", str(project), "push", remote_name, branch],
+                push_cmd,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 env=git_env,
                 timeout=timeout,
             )
             if push_res.returncode == 0:
                 result["pushed"] = True
             else:
-                push_u_res = subprocess.run(
-                    ["git", "-C", str(project), "push", "-u", remote_name, branch],
-                    capture_output=True,
-                    text=True,
-                    env=git_env,
-                    timeout=timeout,
-                )
-                if push_u_res.returncode == 0:
-                    result["pushed"] = True
-                else:
-                    err_msg = (push_res.stderr or push_u_res.stderr or "").strip()
-                    result["push_error"] = f"git push failed: {err_msg}"
+                err_msg = (push_res.stderr or "").strip()
+                result["push_error"] = f"git push failed: {err_msg}"
 
         return result
 

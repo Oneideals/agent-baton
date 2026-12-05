@@ -2337,90 +2337,104 @@ class FleetManager:
         sandbox_dir.parent.mkdir(parents=True, exist_ok=True)
         chosen = isolation
 
-        # CRITICAL: If `project` is itself a linked git worktree, `.git` is a pointer file
-        # (`gitdir: .../.git/worktrees/<name>`). Raw `cp -cR` of that `.git` file would make
-        # the sandbox share and corrupt the host worktree's HEAD and index! In that case we
-        # MUST allocate an independent git worktree first, then CoW-copy working files over it.
-        if is_linked_worktree:
-            wt_res = self._git(project, "worktree", "add", "--detach", str(sandbox_dir), "HEAD", timeout=60)
-            if wt_res.returncode != 0:
-                raise RuntimeError(f"git worktree add failed for linked worktree: {wt_res.stderr.strip()}")
-            chosen = "worktree"
-            overlay_entries = [
-                project / name
-                for name in os.listdir(project)
-                if name not in SKIP_CLONE_ENTRIES and name != ".git"
-            ]
-            if overlay_entries:
-                cp_res = subprocess.run(
-                    ["/bin/cp", "-cR", *[str(e) for e in overlay_entries], str(sandbox_dir) + "/"],
-                    capture_output=True, text=True, timeout=60,
-                )
-                if cp_res.returncode != 0:
-                    for item in overlay_entries:
-                        dst_item = sandbox_dir / item.name
-                        if item.is_dir() and not item.is_symlink():
-                            shutil.copytree(item, dst_item, symlinks=True, dirs_exist_ok=True)
-                        else:
-                            shutil.copy2(item, dst_item, follow_symlinks=False)
-        else:
-            if chosen in ("auto", "cow"):
-                entries = [
-                    project / name
-                    for name in os.listdir(project)
-                    if name not in SKIP_CLONE_ENTRIES
-                ]
-                sandbox_dir.mkdir(parents=True, exist_ok=True)
-                if entries:
-                    cp_res = subprocess.run(
-                        ["/bin/cp", "-cR", *[str(e) for e in entries], str(sandbox_dir) + "/"],
-                        capture_output=True, text=True, timeout=60,
-                    )
-                    if cp_res.returncode == 0:
-                        chosen = "cow"
-                    elif isolation == "cow":
-                        shutil.rmtree(sandbox_dir, ignore_errors=True)
-                        raise RuntimeError(f"APFS CoW clone (`cp -cR`) failed: {cp_res.stderr.strip()}")
-                    else:
-                        shutil.rmtree(sandbox_dir, ignore_errors=True)
-                        chosen = "worktree"
-                else:
-                    chosen = "cow"
-
-            if chosen == "worktree":
+        try:
+            # CRITICAL: If `project` is itself a linked git worktree, `.git` is a pointer file
+            # (`gitdir: .../.git/worktrees/<name>`). Raw `cp -cR` of that `.git` file would make
+            # the sandbox share and corrupt the host worktree's HEAD and index! In that case we
+            # MUST allocate an independent git worktree first, then CoW-copy working files over it.
+            if is_linked_worktree:
                 wt_res = self._git(project, "worktree", "add", "--detach", str(sandbox_dir), "HEAD", timeout=60)
                 if wt_res.returncode != 0:
-                    raise RuntimeError(f"git worktree add failed: {wt_res.stderr.strip()}")
-                # Overlay dirty/untracked working tree files (excluding .git and baton metadata)
-                for name in os.listdir(project):
-                    if name in SKIP_CLONE_ENTRIES or name == ".git":
-                        continue
-                    src_item = project / name
-                    dst_item = sandbox_dir / name
-                    if src_item.is_dir() and not src_item.is_symlink():
-                        shutil.copytree(src_item, dst_item, symlinks=True, dirs_exist_ok=True)
+                    raise RuntimeError(f"git worktree add failed for linked worktree: {wt_res.stderr.strip()}")
+                chosen = "worktree"
+                overlay_entries = [
+                    project / name
+                    for name in os.listdir(project)
+                    if name not in SKIP_CLONE_ENTRIES and name != ".git"
+                ]
+                if overlay_entries:
+                    cp_res = subprocess.run(
+                        ["/bin/cp", "-cR", *[str(e) for e in overlay_entries], str(sandbox_dir) + "/"],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    if cp_res.returncode != 0:
+                        for item in overlay_entries:
+                            dst_item = sandbox_dir / item.name
+                            if item.is_dir() and not item.is_symlink():
+                                shutil.copytree(item, dst_item, symlinks=True, dirs_exist_ok=True)
+                            else:
+                                shutil.copy2(item, dst_item, follow_symlinks=False)
+            else:
+                if chosen in ("auto", "cow"):
+                    entries = [
+                        project / name
+                        for name in os.listdir(project)
+                        if name not in SKIP_CLONE_ENTRIES
+                    ]
+                    sandbox_dir.mkdir(parents=True, exist_ok=True)
+                    if entries:
+                        cp_res = subprocess.run(
+                            ["/bin/cp", "-cR", *[str(e) for e in entries], str(sandbox_dir) + "/"],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        if cp_res.returncode == 0:
+                            chosen = "cow"
+                        elif isolation == "cow":
+                            shutil.rmtree(sandbox_dir, ignore_errors=True)
+                            raise RuntimeError(f"APFS CoW clone (`cp -cR`) failed: {cp_res.stderr.strip()}")
+                        else:
+                            shutil.rmtree(sandbox_dir, ignore_errors=True)
+                            chosen = "worktree"
                     else:
-                        shutil.copy2(src_item, dst_item, follow_symlinks=False)
+                        chosen = "cow"
 
-        # Record a deterministic local baseline commit inside the sandbox (filtering sensitive files first)
-        # so pre-dispatch dirty edits are cleanly separated from the worker's own delta!
-        iso_env = dict(
-            os.environ,
-            BATON_TEST="1",
-            GIT_CONFIG_GLOBAL=os.devnull,
-            GIT_CONFIG_SYSTEM=os.devnull,
-            GIT_AUTHOR_NAME="baton-fleet",
-            GIT_AUTHOR_EMAIL="fleet@local",
-            GIT_COMMITTER_NAME="baton-fleet",
-            GIT_COMMITTER_EMAIL="fleet@local",
-        )
-        self._git(sandbox_dir, "add", "-A", env=iso_env)
-        self.store.filter_staged_sensitive_files(sandbox_dir, iso_env, timeout=15)
-        self._git(sandbox_dir, "commit", "--allow-empty", "-qm", "wip(fleet-base): pre-dispatch baseline", env=iso_env)
-        head_res = self._git(sandbox_dir, "rev-parse", "--verify", "HEAD", env=iso_env)
-        if head_res.returncode != 0:
-            raise RuntimeError(f"failed to resolve sandbox HEAD: {head_res.stderr.strip()}")
-        return chosen, head_res.stdout.strip()
+                if chosen == "worktree":
+                    wt_res = self._git(project, "worktree", "add", "--detach", str(sandbox_dir), "HEAD", timeout=60)
+                    if wt_res.returncode != 0:
+                        raise RuntimeError(f"git worktree add failed: {wt_res.stderr.strip()}")
+                    # Overlay dirty/untracked working tree files (excluding .git and baton metadata)
+                    for name in os.listdir(project):
+                        if name in SKIP_CLONE_ENTRIES or name == ".git":
+                            continue
+                        src_item = project / name
+                        dst_item = sandbox_dir / name
+                        if src_item.is_dir() and not src_item.is_symlink():
+                            shutil.copytree(src_item, dst_item, symlinks=True, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(src_item, dst_item, follow_symlinks=False)
+
+            # Record a deterministic local baseline commit inside the sandbox (filtering sensitive files first)
+            # so pre-dispatch dirty edits are cleanly separated from the worker's own delta!
+            iso_env = dict(
+                os.environ,
+                BATON_TEST="1",
+                GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_SYSTEM=os.devnull,
+                GIT_AUTHOR_NAME="baton-fleet",
+                GIT_AUTHOR_EMAIL="fleet@local",
+                GIT_COMMITTER_NAME="baton-fleet",
+                GIT_COMMITTER_EMAIL="fleet@local",
+            )
+            self._git(sandbox_dir, "add", "-A", env=iso_env)
+            self.store.filter_staged_sensitive_files(sandbox_dir, iso_env, timeout=15)
+            self._git(sandbox_dir, "commit", "--allow-empty", "-qm", "wip(fleet-base): pre-dispatch baseline", env=iso_env)
+            head_res = self._git(sandbox_dir, "rev-parse", "--verify", "HEAD", env=iso_env)
+            if head_res.returncode != 0:
+                raise RuntimeError(f"failed to resolve sandbox HEAD: {head_res.stderr.strip()}")
+            return chosen, head_res.stdout.strip()
+        except Exception:
+            if chosen == "worktree" or is_linked_worktree:
+                try:
+                    self._git(project, "worktree", "remove", "--force", str(sandbox_dir), timeout=20)
+                except Exception:
+                    pass
+                try:
+                    self._git(project, "worktree", "prune", timeout=10)
+                except Exception:
+                    pass
+            if sandbox_dir.exists():
+                shutil.rmtree(sandbox_dir, ignore_errors=True)
+            raise
 
     def _build_brief_markdown(
         self,
@@ -3055,17 +3069,7 @@ class FleetManager:
         patch_file = atomic_write(rdir / f"apply-{worker_name}.patch", patch_text, mode=0o600)
 
         touched_paths = self._sandbox_touched_paths(sandbox, target["baseline_sha"])
-        backup_dir = rdir / f"pre-apply-backup-{worker_name}"
-        backed_up: List[str] = []
-        for rel in touched_paths:
-            src_f = (project / rel).resolve()
-            if src_f.is_relative_to(project) and (src_f.is_file() or src_f.is_symlink()):
-                dst_f = backup_dir / rel
-                dst_f.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_f, dst_f, follow_symlinks=False)
-                backed_up.append(rel)
-
-        # Pre-flight `--check` before mutating the working tree so conflicts never leave half-applied edits!
+        # Pre-flight `--check` before creating backups or mutating the working tree
         use_3way = True
         chk3 = self._git(project, "apply", "--check", "--3way", "--whitespace=nowarn", str(patch_file), timeout=30)
         if chk3.returncode != 0:
@@ -3077,6 +3081,27 @@ class FleetManager:
                     f"git apply check failed for worker {worker_name!r}: {(chk3.stderr or chk_plain.stderr).strip()} "
                     f"(main worktree untouched; patch saved at {patch_file})"
                 )
+
+        backup_dir = rdir / f"pre-apply-backup-{worker_name}"
+        backed_up: List[str] = []
+        for rel in touched_paths:
+            rel_p = pathlib.PurePosixPath(rel)
+            if rel_p.is_absolute() or ".." in rel_p.parts:
+                continue
+            norm_p = pathlib.Path(os.path.normpath(str(project / rel)))
+            cur = project
+            parent_symlink = False
+            for part in rel_p.parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    parent_symlink = True
+                    break
+            src_f = project / rel
+            if not parent_symlink and norm_p.is_relative_to(project) and (src_f.is_symlink() or src_f.is_file()):
+                dst_f = backup_dir / rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f, follow_symlinks=False)
+                backed_up.append(rel)
 
         apply_args = ["apply", "--whitespace=nowarn"] + (["--3way"] if use_3way else []) + [str(patch_file)]
         apply_res = self._git(project, *apply_args, timeout=30)
@@ -3129,7 +3154,11 @@ class FleetManager:
             if sbox_s:
                 sbox = pathlib.Path(sbox_s)
                 if w.get("isolation") == "worktree":
-                    self._git(project, "worktree", "remove", "--force", str(sbox), timeout=20)
+                    wt_rm = self._git(project, "worktree", "remove", "--force", str(sbox), timeout=20)
+                    if wt_rm.returncode != 0:
+                        if sbox.exists():
+                            shutil.rmtree(sbox, ignore_errors=True)
+                        self._git(project, "worktree", "prune", timeout=10)
                 elif sbox.exists():
                     shutil.rmtree(sbox, ignore_errors=True)
 

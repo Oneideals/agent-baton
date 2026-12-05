@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -925,6 +926,212 @@ class NineToolsAdaptersTests(unittest.TestCase):
         self.assertLess(len(d_std["user_spine"][0]["text"]), 1400)
         self.assertIn("truncated in brief", d_std["user_spine"][0]["text"])
         self.assertEqual(len(d_full["user_spine"][0]["text"]), 5000)
+
+    def test_stream3_transcripts_hardening(self):
+        # T1/T2: sqlite_readonly through symlink to WAL DB & corrupt DB tolerance
+        real_dir = self.root / "wal_real"
+        real_dir.mkdir()
+        real_db = real_dir / "state.db"
+        con = sqlite3.connect(real_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE t (k TEXT)")
+        con.execute("INSERT INTO t VALUES ('from_wal')")
+        con.commit()
+        con_wal_writer = sqlite3.connect(real_db)
+        con_wal_writer.execute("PRAGMA journal_mode=WAL")
+        con_wal_writer.execute("INSERT INTO t VALUES ('uncheckpointed_wal')")
+        con_wal_writer.commit()
+        link_db = self.root / "wal_link.db"
+        link_db.symlink_to(real_db)
+        try:
+            with bt.sqlite_readonly(link_db) as ro:
+                vals = [r[0] for r in ro.execute("SELECT k FROM t").fetchall()]
+            self.assertEqual(sorted(vals), ["from_wal", "uncheckpointed_wal"])
+        finally:
+            con_wal_writer.close()
+            con.close()
+
+        # T3: write_canonical_transcript_jsonl survives unpaired surrogates
+        surr_tr = bt.CanonicalTranscript(
+            tool="claude", session_id="surr-1", cwd=str(self.project), source_path="/tmp/s.jsonl",
+            turns=[bt.CanonicalTurn(turn=1, role="user", ts="2026-11-30T10:00:00Z", tool_source="claude", text="hello \ud800 world")],
+        )
+        surr_out = self.root / "surr.jsonl"
+        bt.write_canonical_transcript_jsonl(surr_tr, surr_out)
+        written = surr_out.read_text(encoding="utf-8")
+        self.assertIn("hello", written)
+
+        # T4: session_ref empty or tiny substring must NOT accidentally load unrelated file
+        cc_dir = self.root / "t4_cc"
+        cc_proj = cc_dir / "projects" / "-proj"
+        cc_proj.mkdir(parents=True)
+        (cc_proj / "other-123.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "other-123", "cwd": str(self.project),
+                "timestamp": "2026-11-30T10:00:00Z",
+                "message": {"role": "user", "content": "<pasted_content>clip</pasted_content>\nreal issue"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        # T5: >2500-char tool error preserved losslessly in L0 error_excerpt
+        long_err = "E" * 2600
+        (cc_proj / "err-long-1.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "type": "user", "sessionId": "err-long-1", "cwd": str(self.project),
+                    "timestamp": "2026-11-30T10:00:00Z", "message": {"role": "user", "content": "run"},
+                }),
+                json.dumps({
+                    "type": "assistant", "timestamp": "2026-11-30T10:00:01Z",
+                    "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "pytest"}}]},
+                }),
+                json.dumps({
+                    "type": "user", "timestamp": "2026-11-30T10:00:02Z",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "is_error": True, "content": long_err}]},
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        # T7: empty/corrupt file skipped cleanly even under all_projects=True
+        (cc_proj / "empty-ghost.jsonl").write_text("", encoding="utf-8")
+
+        old_cc = os.environ.get("CLAUDE_CONFIG_DIR")
+        os.environ["CLAUDE_CONFIG_DIR"] = str(cc_dir)
+        try:
+            self.assertIsNone(bt.load_transcript("claude", "", self.project))
+            self.assertIsNone(bt.load_transcript("claude", "1", self.project))
+            # T8: _load_claude strips <pasted_content> from title
+            loaded_other = bt.load_transcript("claude", "other-123", self.project)
+            self.assertIsNotNone(loaded_other)
+            self.assertEqual(loaded_other.title, "real issue")
+            loaded_err = bt.load_transcript("claude", "err-long-1", self.project)
+            self.assertEqual(len(loaded_err.turns[1].tool_calls[0].error_excerpt), 2600)
+            all_cc = bt.discover_sessions(self.project, tools=["claude"], all_projects=True, limit=20)
+            self.assertNotIn("empty-ghost", [s.session_id for s in all_cc])
+        finally:
+            if old_cc is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = old_cc
+
+        # T6: Antigravity interrupted RUNNING non-task tool call -> dangling, ERROR -> source_aborted
+        ag_dir = self.root / "t6_ag"
+        logs_dir = ag_dir / "brain" / "ag-err-1" / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        (logs_dir / "transcript.jsonl").write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-11-30T10:00:00Z", "content": "check"}),
+                json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-11-30T10:00:01Z", "content": "calling", "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/x"}}]}),
+                json.dumps({"step_index": 2, "source": "TOOL", "type": "GENERIC", "status": "RUNNING", "created_at": "2026-11-30T10:00:02Z", "content": "aborted mid call"}),
+                json.dumps({"step_index": 3, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE", "created_at": "2026-11-30T10:00:03Z", "content": "quota exhausted"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        old_ag = os.environ.get("ANTIGRAVITY_HOME")
+        os.environ["ANTIGRAVITY_HOME"] = str(ag_dir)
+        try:
+            tr_ag = bt.load_transcript("antigravity", "ag-err-1", self.project)
+            self.assertIsNotNone(tr_ag)
+            self.assertEqual(tr_ag.turns[1].tool_calls[0].status, "dangling")
+            self.assertTrue(tr_ag.loss.source_aborted)
+            self.assertTrue(any("quota exhausted" in t.text for t in tr_ag.turns))
+        finally:
+            if old_ag is None:
+                os.environ.pop("ANTIGRAVITY_HOME", None)
+            else:
+                os.environ["ANTIGRAVITY_HOME"] = old_ag
+
+        # T9: tree JSONL discovers late explicit title & preserves id-less trailing node
+        pi_dir = self.root / "t9_pi"
+        pi_sess = pi_dir / "sessions"
+        pi_sess.mkdir(parents=True)
+        rows = [json.dumps({"type": "session", "id": "pi-late-1", "cwd": str(self.project)})]
+        for idx in range(25):
+            rows.append(json.dumps({
+                "type": "message", "id": f"n{idx}",
+                **({"parentId": f"n{idx - 1}"} if idx > 0 else {}),
+                "message": {"role": "user", "content": f"msg {idx}"},
+            }))
+        rows.append(json.dumps({"type": "title", "title": "Late Explicit Title"}))
+        rows.append(json.dumps({"type": "message", "message": {"role": "assistant", "content": "idless tail"}}))
+        (pi_sess / "pi-late-1.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        old_pi = os.environ.get("PI_HOME")
+        os.environ["PI_HOME"] = str(pi_dir)
+        try:
+            pi_list = bt.discover_sessions(self.project, tools=["pi"], limit=10)
+            self.assertEqual(pi_list[0].title, "Late Explicit Title")
+            pi_tr = bt.load_transcript("pi", "pi-late-1", self.project)
+            self.assertTrue(any("idless tail" in t.text for t in pi_tr.turns))
+        finally:
+            if old_pi is None:
+                os.environ.pop("PI_HOME", None)
+            else:
+                os.environ["PI_HOME"] = old_pi
+
+        # T10: Grok updates.jsonl-only session discovered & loaded cleanly without false warning
+        grok_dir = self.root / "t10_grok"
+        enc = urllib.parse.quote(str(self.project.resolve()), safe="")
+        gsdir = grok_dir / "sessions" / enc / "grok-up-1"
+        gsdir.mkdir(parents=True)
+        (gsdir / "updates.jsonl").write_text(
+            json.dumps({
+                "timestamp": "2026-11-30T10:00:00Z",
+                "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "aborted prompt"}}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        old_grok = os.environ.get("GROK_HOME")
+        os.environ["GROK_HOME"] = str(grok_dir)
+        try:
+            g_list = bt.discover_sessions(self.project, tools=["grok"], limit=10)
+            self.assertEqual([s.session_id for s in g_list], ["grok-up-1"])
+            g_tr = bt.load_transcript("grok", "grok-up-1", self.project)
+            self.assertIsNotNone(g_tr)
+            self.assertTrue(g_tr.loss.source_aborted)
+            self.assertFalse(any("cannot read" in w for w in g_tr.loss.warnings))
+        finally:
+            if old_grok is None:
+                os.environ.pop("GROK_HOME", None)
+            else:
+                os.environ["GROK_HOME"] = old_grok
+
+        # T11: Alma errorText & OpenCode v1 user part & assistant error
+        alma_dir = self.root / "t11_alma"
+        alma_dir.mkdir()
+        acon = sqlite3.connect(alma_dir / "chat_threads.db")
+        acon.execute("CREATE TABLE workspaces (id TEXT, path TEXT)")
+        acon.execute("CREATE TABLE chat_threads (id TEXT, title TEXT, updated_at INT, workspace_id TEXT)")
+        acon.execute("CREATE TABLE chat_messages (thread_id TEXT, message TEXT, timestamp INT)")
+        acon.execute("INSERT INTO workspaces VALUES ('w1', ?)", (str(self.project.resolve()),))
+        acon.execute("INSERT INTO chat_threads VALUES ('al-err-1', 'Alma Err', 1795520200000, 'w1')")
+        acon.execute("INSERT INTO chat_messages VALUES ('al-err-1', ?, 1795520201000)", (json.dumps({
+            "role": "assistant",
+            "parts": [{"type": "tool-bash", "toolCallId": "tc1", "input": {}, "state": "output-error", "errorText": "alma secret command failed"}],
+        }),))
+        acon.commit()
+        acon.close()
+        old_alma = os.environ.get("ALMA_DATA_DIR")
+        os.environ["ALMA_DATA_DIR"] = str(alma_dir)
+        try:
+            al_tr = bt.load_transcript("alma", "al-err-1", self.project)
+            self.assertEqual(al_tr.turns[0].tool_calls[0].status, "error")
+            self.assertIn("alma secret command failed", al_tr.turns[0].tool_calls[0].error_excerpt)
+        finally:
+            if old_alma is None:
+                os.environ.pop("ALMA_DATA_DIR", None)
+            else:
+                os.environ["ALMA_DATA_DIR"] = old_alma
+
+        # T12/T13/T15: _flatten_text_blocks, camelCase secret redaction, normalize_timestamp space+offset & worktree priority
+        self.assertIn("abc", bt._flatten_text_blocks({"value": "abc"}))
+        red = bt.redact_unbounded('{"apiKey": "sk-test-secret-12345", "accessToken": "tok_xyz_999"}')
+        self.assertNotIn("sk-test-secret-12345", red)
+        self.assertNotIn("tok_xyz_999", red)
+        self.assertEqual(bt.normalize_timestamp("2026-11-30 10:00:00 +08:00"), "2026-11-30T02:00:00Z")
+        self.assertEqual(bt.normalize_timestamp(0), "")
+        nested_wt = self.project / ".worktrees" / "w1"
+        nested_wt.mkdir(parents=True)
+        self.assertEqual(bt.match_project_path(str(nested_wt), self.project, [nested_wt]), "sibling_worktree")
 
 
 if __name__ == "__main__":

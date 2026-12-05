@@ -11,28 +11,25 @@ fi
 if command -v gitleaks >/dev/null 2>&1; then
     # Modern gitleaks scans staged content with: gitleaks protect --staged.
     gl_output=$(gitleaks protect --staged --redact --no-banner -v 2>&1)
-    if [ $? -eq 0 ]; then
-        exit 0
+    gl_rc=$?
+    if [ $gl_rc -ne 0 ]; then
+        # 仅当旧版 CLI 不认识 protect 子命令时才回退 git --staged，避免发现真泄露时重复扫两遍。
+        case "$gl_output" in
+            *"unknown command"*|*"unknown subcommand"*|*"Usage:"*)
+                gl_output=$(gitleaks git --staged --redact --no-banner 2>&1)
+                gl_rc=$?
+                ;;
+        esac
     fi
-
-    # 仅当旧版 CLI 不认识 protect 子命令时才回退 git --staged，避免发现真泄露时重复扫两遍。
-    case "$gl_output" in
-        *"unknown command"*|*"unknown subcommand"*|*"Usage:"*)
-            gl_alt=$(gitleaks git --staged --redact --no-banner 2>&1)
-            if [ $? -eq 0 ]; then
-                exit 0
-            fi
-            gl_output="$gl_alt"
-            ;;
-    esac
-
-    printf '%s\n' "$gl_output"
-    cat >&2 <<'EOF'
+    if [ $gl_rc -ne 0 ]; then
+        printf '%s\n' "$gl_output" >&2
+        cat >&2 <<'EOF'
 
 ❌ [COMMIT REJECTED] gitleaks 检测到暂存区存在疑似敏感信息，或扫描命令执行失败。
    请检查上方 gitleaks 输出，移除泄露内容（或按团队流程处理误报）后重新提交。
 EOF
-    exit 1
+        exit 1
+    fi
 fi
 
 if command -v lefthook >/dev/null 2>&1 && [ -f ./lefthook.yml ]; then

@@ -190,6 +190,38 @@ class HookGateTests(OptimizeBase):
         r4 = self._run_hook("pre-push", stdin, {"USER_APPROVED": "", "ALLOW_PUSH": "1", "BATON_TEST": ""})
         self.assertEqual(r4.returncode, 1)
 
+    def test_pre_push_blocks_delete_force_rewind_and_reports_stderr(self):
+        old, new = self._setup_remote()
+        # Branch deletion & force-push rewind must also require USER_APPROVED=1
+        zero = "0" * 40
+        r_del = self._run_hook("pre-push", f"(delete) {zero} refs/heads/main {new}\n", {"USER_APPROVED": "", "BATON_TEST": ""})
+        self.assertEqual(r_del.returncode, 1)
+        self.assertIn("PUSH REJECTED", r_del.stderr)
+        self.assertIn("PUSH REJECTED", r_del.stdout)
+
+        r_rewind = self._run_hook("pre-push", f"refs/heads/main {old} refs/heads/main {new}\n", {"USER_APPROVED": "", "BATON_TEST": ""})
+        self.assertEqual(r_rewind.returncode, 1)
+
+        r_rewind_ok = self._run_hook("pre-push", f"refs/heads/main {old} refs/heads/main {new}\n", {"USER_APPROVED": "1", "BATON_TEST": ""})
+        self.assertEqual(r_rewind_ok.returncode, 0)
+
+    def test_pre_commit_runs_lefthook_even_when_gitleaks_succeeds(self):
+        stub_bin = self.home / "stub-bin"
+        stub_bin.mkdir()
+        (stub_bin / "gitleaks").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (stub_bin / "gitleaks").chmod(0o755)
+        (stub_bin / "lefthook").write_text("#!/bin/sh\necho 'LEFTHOOK_RAN'\nexit 1\n", encoding="utf-8")
+        (stub_bin / "lefthook").chmod(0o755)
+        (self.project / "lefthook.yml").write_text("pre-commit:\n  commands: {}\n", encoding="utf-8")
+
+        r = self._run_hook(
+            "pre-commit",
+            "",
+            {"BATON_TEST": "", "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"},
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("LEFTHOOK_RAN", r.stdout + r.stderr)
+
     def test_commit_msg_gate(self):
         msg = self.home / "msg.txt"
         msg.write_text("feat: 缺五段式的提交\n")

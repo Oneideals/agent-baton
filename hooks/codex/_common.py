@@ -64,10 +64,14 @@ def payload_event(default: str = "unknown") -> str:
 
 
 def session_id_from_payload(payload: Dict[str, Any]) -> str:
-    return str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+    for key in ("session_id", "sessionId", "conversation_id", "conversationId"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
 
 
-def print_context(message: str, event_name: Optional[str] = None) -> None:
+def print_context(message: str, event_name: Optional[str] = None, *, also_stderr: bool = False) -> None:
     ev = event_name or payload_event()
     print(
         json.dumps(
@@ -75,6 +79,8 @@ def print_context(message: str, event_name: Optional[str] = None) -> None:
             ensure_ascii=False,
         )
     )
+    if also_stderr and message:
+        print(message, file=sys.stderr)
 
 
 def find_baton_cli(hook_dir: pathlib.Path) -> str:
@@ -99,8 +105,28 @@ def extract_patch_paths(txt: str) -> List[str]:
     ]
 
 
+def extract_cwd(payload: Dict[str, Any]) -> str:
+    for key in ("cwd", "working_directory", "workingDirectory", "workdir", "project_dir", "projectDir"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for ckey in ("parameters", "tool_input", "toolInput", "input", "arguments", "args", "params"):
+        sub = payload.get(ckey)
+        if isinstance(sub, dict):
+            for key in ("cwd", "working_directory", "workingDirectory", "workdir", "project_dir", "projectDir"):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
 def extract_touched_paths(payload: Dict[str, Any]) -> List[str]:
-    params = payload.get("parameters") or payload.get("tool_input") or {}
+    params: Any = {}
+    for ckey in ("parameters", "tool_input", "toolInput", "input", "arguments", "args", "params"):
+        cand = payload.get(ckey)
+        if cand:
+            params = cand
+            break
     paths: List[str] = []
     if isinstance(params, str):
         try:
@@ -112,11 +138,14 @@ def extract_touched_paths(payload: Dict[str, Any]) -> List[str]:
         except Exception:
             paths.extend(extract_patch_paths(params))
     if isinstance(params, dict):
-        for key in ("path", "file_path", "file", "target", "target_file", "filename"):
-            if params.get(key):
-                paths.append(str(params[key]).strip())
-        if isinstance(params.get("patch"), str):
-            paths.extend(extract_patch_paths(params["patch"]))
+        for key in ("path", "file_path", "file", "target", "target_file", "targetFile", "filepath", "filename", "notebook_path"):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                paths.append(val.strip())
+        for pkey in ("patch", "diff", "input"):
+            pval = params.get(pkey)
+            if isinstance(pval, str) and "*** " in pval:
+                paths.extend(extract_patch_paths(pval))
     return list(dict.fromkeys(x for x in paths if x))
 
 
@@ -265,6 +294,8 @@ def _check_pre_tool_lease(
 def _load_push_gate(hook_dir: pathlib.Path):
     """Load the sibling agent-layer push gate without touching sys.path."""
     module_path = hook_dir.parent / "agent_push_gate.py"
+    if not module_path.is_file():
+        return None
     spec = importlib.util.spec_from_file_location("baton_agent_push_gate", module_path)
     if spec is None or spec.loader is None:
         return None
@@ -275,13 +306,13 @@ def _load_push_gate(hook_dir: pathlib.Path):
 
 def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any]) -> Tuple[bool, str, str]:
     """Return (handled, allowed, reason) for shell commands and protected writes."""
-    fallback_cwd = os.environ.get("BATON_PROJECT") or os.getcwd()
+    fallback_cwd = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
     try:
         gate = _load_push_gate(hook_dir)
         if gate is None:
             # Fail-closed when the sibling gate module is missing and payload looks like a command/write.
             raw_s = json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else str(payload)
-            if re.search(r"\b(?:push|send-pack|sync-git|approve_push\.py|push-approved\.json)\b", raw_s, re.I):
+            if re.search(r"\b(?:push|send-pack|sync-git|approve_push\.py|push-approved\.json|push-gate\.json)\b", raw_s, re.I):
                 return True, False, "baton: 缺失 agent_push_gate.py，已按 fail-closed 策略阻止疑似推送或门禁篡改操作"
             return False, True, ""
         if hasattr(gate, "check_payload"):
@@ -300,12 +331,12 @@ def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
     payload = read_payload()
     handled, gate_allowed, gate_reason = _push_gate_check(hook_dir, payload)
     if handled and not gate_allowed:
-        print_context(gate_reason, "PreToolUse")
+        print_context(gate_reason, "PreToolUse", also_stderr=True)
         return 2
-    tool = str(payload.get("tool") or payload.get("tool_name") or "").strip().lower()
+    tool = str(payload.get("tool") or payload.get("tool_name") or payload.get("toolName") or "").strip().lower()
     if tool not in WRITE_TOOLS:
         return 0
-    project_dir = os.environ.get("BATON_PROJECT") or os.getcwd()
+    project_dir = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
     cur_tool = canon_tool(os.environ.get("BATON_TOOL") or "codex")
     cur_session = session_id_from_payload(payload)
     touched_list = extract_touched_paths(payload)
@@ -325,13 +356,13 @@ def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
         owner = state[len("CONFLICT:"):]
         msg = f"baton: lease conflict — active lease held by {owner}"
         if strict:
-            print_context(f"{msg}\nbaton: blocked by strict lease policy (cross-tool conflict)", "PreToolUse")
+            print_context(f"{msg}\nbaton: blocked by strict lease policy (cross-tool conflict)", "PreToolUse", also_stderr=True)
             return 2
         print_context(msg, "PreToolUse")
         return 0
     msg = "baton: no active lease for write tool"
     if strict:
-        print_context(f"{msg}\nbaton: blocked by strict lease policy", "PreToolUse")
+        print_context(f"{msg}\nbaton: blocked by strict lease policy", "PreToolUse", also_stderr=True)
         return 2
     print_context(msg, "PreToolUse")
     return 0
@@ -345,17 +376,20 @@ def run_post_tool_use(hook_dir: pathlib.Path) -> int:
     cli = find_baton_cli(hook_dir)
     if not cli:
         return 0
-    cur_tool = os.environ.get("BATON_TOOL") or "codex"
+    cur_tool = canon_tool(os.environ.get("BATON_TOOL") or "codex")
     cur_session = session_id_from_payload(payload)
-    proj = os.environ.get("BATON_PROJECT") or "."
+    proj = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or "."
 
     for file_p in touched:
         wb_cmd = [cli, "workbench", "--tool", cur_tool, f"--file={file_p}", "--summary", f"Codex touched file: {file_p}"]
         if cur_session:
             wb_cmd.extend(["--session", cur_session])
-        res = subprocess.run(wb_cmd, capture_output=True, text=True)
-        if res.stdout.strip():
-            print(res.stdout.strip())
+        try:
+            res = subprocess.run(wb_cmd, capture_output=True, text=True, timeout=5)
+            if res.stdout.strip():
+                print(res.stdout.strip())
+        except Exception:
+            pass
 
         ld_cmd = [
             cli, "lease-drift", "--project", proj, "--tool", cur_tool,
@@ -363,16 +397,19 @@ def run_post_tool_use(hook_dir: pathlib.Path) -> int:
         ]
         if cur_session:
             ld_cmd.extend(["--session", cur_session])
-        drift = subprocess.run(ld_cmd, capture_output=True, text=True)
-        if "lease drift" in drift.stdout:
-            print(f"baton: lease drift detected for {file_p}")
+        try:
+            drift = subprocess.run(ld_cmd, capture_output=True, text=True, timeout=5)
+            if "lease drift" in drift.stdout:
+                print(f"baton: lease drift detected for {file_p}")
+        except Exception:
+            pass
     return 0
 
 
 def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
     payload = read_payload()
     ev_name = str(payload.get("hook_event_name") or payload.get("event") or default_event)
-    cwd = os.environ.get("BATON_PROJECT") or payload.get("cwd") or os.getcwd()
+    cwd = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
     root, branch, head, dirty_count = git_repo_state(str(cwd))
     if root:
         try:
@@ -388,7 +425,7 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
     cli = find_baton_cli(hook_dir)
     if cli and root:
         try:
-            st = json.loads(subprocess.run([cli, "status", root, "--json"], capture_output=True, text=True, timeout=3).stdout or "{}")
+            st = json.loads(subprocess.run([cli, "status", root, "--json"], capture_output=True, text=True, timeout=8).stdout or "{}")
             leases = st.get("active_leases") or []
             if leases:
                 warnings.append(f"baton: WARNING {len(leases)} active lease(s) still open; run baton finish or baton handoff before {verb}.")
@@ -405,7 +442,7 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
 def run_post_compact(hook_dir: pathlib.Path) -> int:
     payload = read_payload()
     ev_name = str(payload.get("hook_event_name") or payload.get("event") or "post_compact")
-    cwd = os.environ.get("BATON_PROJECT") or payload.get("cwd") or os.getcwd()
+    cwd = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
     root, _, _, _ = git_repo_state(str(cwd))
     root = root or str(cwd)
     parts = [f"baton: {ev_name} context captured; run baton status and baton checkpoints before continuing."]
@@ -422,7 +459,7 @@ def run_post_compact(hook_dir: pathlib.Path) -> int:
     cli = find_baton_cli(hook_dir)
     if cli and root:
         try:
-            st = json.loads(subprocess.run([cli, "status", root, "--json"], capture_output=True, text=True, timeout=3).stdout or "{}")
+            st = json.loads(subprocess.run([cli, "status", root, "--json"], capture_output=True, text=True, timeout=8).stdout or "{}")
             leases = st.get("active_leases") or []
             handoffs = st.get("pending_handoffs") or []
             if leases:

@@ -35,10 +35,15 @@ def make_repo(base: pathlib.Path) -> pathlib.Path:
 
 
 def isolated_env(base: pathlib.Path, env) -> dict:
+    xdg = base / ".xdg"
+    xdg.mkdir(parents=True, exist_ok=True)
     return dict(
         env,
         HOME=str(base),
         AGENT_BATON_HOME=str(base / ".agent-baton"),
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_SYSTEM=os.devnull,
+        XDG_CONFIG_HOME=str(xdg),
         CLAUDE_CONFIG_DIR=str(base / "iso_cc"),
         CODEX_HOME=str(base / "iso_cx"),
         ANTIGRAVITY_HOME=str(base / "iso_agy"),

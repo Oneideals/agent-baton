@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -366,6 +367,141 @@ class McpSurfaceTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_stream3_mcp_hardening(self):
+        # M2: any JSON-RPC notification (no id) returns None cleanly
+        self.assertIsNone(bm.handle_request({"jsonrpc": "2.0", "method": "notifications/cancelled"}, self.store))
+
+        # M3: ping returns empty object result; initialize negotiates known version
+        ping_res = bm.handle_request({"jsonrpc": "2.0", "id": 50, "method": "ping"}, self.store)
+        self.assertEqual(ping_res, {"jsonrpc": "2.0", "id": 50, "result": {}})
+        init_res = bm.handle_request({
+            "jsonrpc": "2.0", "id": 51, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }, self.store)
+        self.assertEqual(init_res["result"]["protocolVersion"], "2025-11-25")
+
+        # M4: malformed turn range returns JSON-RPC tool error instead of raising AssertionError
+        ho = self.store.handoff(self.project, tool="claude", summary="turn test", attach_transcript=False)
+        bad_turn = bm.handle_request({
+            "jsonrpc": "2.0", "id": 52, "method": "tools/call",
+            "params": {"name": "transcript", "arguments": {
+                "project": str(self.project), "handoff_id": ho["handoff_id"], "turn": "..5",
+            }},
+        }, self.store)
+        self.assertTrue(bad_turn["result"]["isError"])
+        self.assertIn("invalid turn range", bad_turn["result"]["content"][0]["text"])
+
+        # M6: null values & scalar coercion & pid_ephemeral
+        r_start_null = bm.handle_request({
+            "jsonrpc": "2.0", "id": 53, "method": "tools/call",
+            "params": {"name": "start", "arguments": {
+                "project": str(self.project), "tool": "claude", "summary": "null files", "files": None,
+            }},
+        }, self.store)
+        self.assertFalse(r_start_null["result"]["isError"], r_start_null)
+        start_payload = json.loads(r_start_null["result"]["content"][0]["text"])
+        self.assertTrue(start_payload.get("pid_ephemeral"))
+
+        r_start_scalar = bm.handle_request({
+            "jsonrpc": "2.0", "id": 54, "method": "tools/call",
+            "params": {"name": "start", "arguments": {
+                "project": str(self.project), "tool": "claude", "summary": "scalar files", "files": "a.py",
+            }},
+        }, self.store)
+        self.assertTrue(r_start_scalar["result"]["isError"])
+
+        r_hb_null = bm.handle_request({
+            "jsonrpc": "2.0", "id": 55, "method": "tools/call",
+            "params": {"name": "heartbeat", "arguments": {
+                "project": str(self.project), "tool": "claude", "session": start_payload["session_id"], "summary": None,
+            }},
+        }, self.store)
+        self.assertFalse(r_hb_null["result"]["isError"], r_hb_null)
+
+        r_fin_bad_issues = bm.handle_request({
+            "jsonrpc": "2.0", "id": 56, "method": "tools/call",
+            "params": {"name": "finish", "arguments": {
+                "project": str(self.project), "tool": "claude", "session": start_payload["session_id"],
+                "summary": "done", "issues": "bad",
+            }},
+        }, self.store)
+        self.assertTrue(r_fin_bad_issues["result"]["isError"])
+
+        # M5: baton://status returns raw markdown text/markdown & broken project doesn't crash resources/read
+        status_res = bm.handle_request({
+            "jsonrpc": "2.0", "id": 57, "method": "resources/read",
+            "params": {"uri": "baton://status"},
+        }, self.store)
+        content_item = status_res["result"]["contents"][0]
+        self.assertEqual(content_item["mimeType"], "text/markdown")
+        self.assertFalse(content_item["text"].startswith('"'))
+
+        self.store.register_project(self.project)
+        bad_proj = self.home / "bad-proj"
+        bad_proj.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=bad_proj, check=True, env=TEST_ENV)
+        self.store.register_project(bad_proj)
+        (bad_proj / ".agent-baton").mkdir(exist_ok=True)
+        (bad_proj / ".agent-baton" / "events.jsonl").write_text("{corrupt\n", encoding="utf-8")
+        # Corrupt projects/delete .git? Writing corrupt jsonl to simulate project_status error
+        # Remove .git so project_root() fails even if project_status catches corrupt jsonl!
+        import shutil
+        shutil.rmtree(bad_proj / ".git")
+        for uri in ("baton://leases", "baton://issues", "baton://handoffs"):
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 58, "method": "resources/read",
+                "params": {"uri": uri},
+            }, self.store)
+            self.assertIn("result", res, f"{uri} failed: {res}")
+
+        # M6: _store_from_env expands ~
+        old_home_env = os.environ.get("AGENT_BATON_HOME")
+        old_home_dir = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        os.environ["AGENT_BATON_HOME"] = "~/.agent-baton-tilde-test"
+        try:
+            st = bm._store_from_env()
+            self.assertNotIn("~", str(st.root))
+            self.assertTrue(str(st.root).startswith(str(self.home)))
+        finally:
+            if old_home_env is None:
+                os.environ.pop("AGENT_BATON_HOME", None)
+            else:
+                os.environ["AGENT_BATON_HOME"] = old_home_env
+            if old_home_dir is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home_dir
+
+        # M1: serve_stdin tolerates bad UTF-8 bytes and unpaired surrogates without crashing
+        bad_in = io.BytesIO(
+            b"\xff\xfe\n"
+            + json.dumps({
+                "jsonrpc": "2.0", "id": 59, "method": "tools/call",
+                "params": {"name": "status", "arguments": {"project": str(self.project)}},
+            }).encode("utf-8")
+            + b"\n"
+        )
+        req_surr = json.dumps({
+            "jsonrpc": "2.0", "id": 60, "method": "tools/call",
+            "params": {"name": "status", "arguments": {"project": str(self.project)}},
+        })
+        out_buf = io.StringIO()
+        old_stdin, old_stdout = sys.stdin, sys.stdout
+        try:
+            sys.stdin = io.TextIOWrapper(bad_in, encoding="utf-8", errors="strict")
+            sys.stdout = out_buf
+            bm.serve_stdin(self.store)
+        finally:
+            sys.stdin, sys.stdout = old_stdin, old_stdout
+        lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+        self.assertTrue(any(item.get("error", {}).get("code") == -32700 for item in lines), lines)
+        self.assertTrue(any(item.get("id") == 59 and "result" in item for item in lines), lines)
+
+        # Surrogate scrubbing directly via _scrub_surrogates / _tool_result
+        surr_res = bm._tool_result({"bad": "hi\ud800there"})
+        json.dumps(surr_res, ensure_ascii=False).encode("utf-8")
 
 
 if __name__ == "__main__":

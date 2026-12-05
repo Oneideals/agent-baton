@@ -2,6 +2,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -28,7 +29,7 @@ class CliTests(unittest.TestCase):
         (self.repo / "a").write_text("x")
         subprocess.run(["git", "add", "a"], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=self.repo, check=True)
-        self.env = dict(os.environ, AGENT_BATON_HOME=str(self.home / ".agent-baton"))
+        self.env = dict(os.environ, HOME=str(self.home), AGENT_BATON_HOME=str(self.home / ".agent-baton"))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -343,6 +344,59 @@ class CliTests(unittest.TestCase):
             env=iso_env, capture_output=True, text=True, check=True,
         )
         self.assertEqual(json.loads(r_pu.stdout), [])
+
+    def test_stream2_cli_commit_args_json_exit_codes_install_and_sync_script(self):
+        # 1. --verification / --risk / --rollback MUST allow tests/, hooks/, pytest
+        self.run_cli("init", str(self.repo))
+        (self.repo / "work.py").write_text("x = 1\n", encoding="utf-8")
+        r_sync = self.run_cli(
+            "sync-git", str(self.repo), "--tool", "codex", "--summary", "feat(core): fix lint [DONE]",
+            "--root-cause", json.dumps({"title": "bad validator", "fixes": ["split validators"]}),
+            "--release-note", "修复发布说明校验误杀验证命令的问题",
+            "--file-note", "work.py=新增功能模块",
+            "--verification", "pytest tests/test_cli.py -q 通过",
+            "--risk", "hooks/ 兼容旧调用",
+            "--rollback", "git checkout HEAD~1 -- hooks/pre-push",
+            "--no-push", "--json",
+        )
+        self.assertEqual(r_sync.returncode, 0, r_sync.stderr)
+        self.assertTrue(json.loads(r_sync.stdout)["committed"])
+
+        # 2. sync-git --json when push fails (no remote) MUST return exit code 3
+        (self.repo / "work.py").write_text("x = 2\n", encoding="utf-8")
+        r_push_fail = self.run_cli(
+            "sync-git", str(self.repo), "--tool", "codex", "--summary", "feat(core): push fail [DONE]",
+            "--root-cause", json.dumps({"title": "push test", "fixes": ["exit code"]}),
+            "--release-note", "测试推送失败返回码",
+            "--file-note", "work.py=更新字段",
+            "--verification", "单测通过",
+            "--json",
+        )
+        self.assertEqual(r_push_fail.returncode, 3, r_push_fail.stdout + r_push_fail.stderr)
+        self.assertTrue(json.loads(r_push_fail.stdout).get("push_error"))
+
+        # 3. install-hooks failing on non-git dir returns non-zero instead of 0
+        non_git = self.home / "non_git_dir"
+        non_git.mkdir()
+        r_ih_fail = self.run_cli("install-hooks", "--project", str(non_git), "--git")
+        self.assertNotEqual(r_ih_fail.returncode, 0)
+
+        # 4. install-hooks --antigravity backs up corrupted hooks.json instead of wiping silently
+        cfg_dir = self.home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "hooks.json").write_text("{corrupt json", encoding="utf-8")
+        r_agy = self.run_cli("install-hooks", "--antigravity")
+        self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
+        self.assertTrue(any(".bak" in p.name for p in cfg_dir.iterdir()))
+
+        # 5. scripts/sync_agent_memory.py runs cleanly even when AGENT_BATON_HOME has no lib/ dir
+        sync_script = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "sync_agent_memory.py"
+        r_sync_script = subprocess.run(
+            [sys.executable, str(sync_script)],
+            env=dict(self.env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull),
+            capture_output=True, text=True,
+        )
+        self.assertNotIn("ModuleNotFoundError", r_sync_script.stderr)
 
 
 if __name__ == "__main__":
