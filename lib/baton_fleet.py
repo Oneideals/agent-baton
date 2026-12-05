@@ -116,14 +116,192 @@ PTY_KEY_BYTES: Dict[str, bytes] = {
     "esc": b"\x1b",
     "tab": b"\t",
 }
+ENV_SCRUB_KEYS = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+    "HC_TERMINAL_ID",
+)
 READY_PROMPT_RE = re.compile(
-    r"(?:^\s*[❯›>]|^(?:pi|omp|codex|claude|grok|agy)>|\?\s+for\s+shortcuts|type\s+a\s+message|enter\s+to\s+send|try\s+\")",
+    r"(?:^\s*[❯›>](?![ \t]*\d+\.)|^(?:pi|omp|codex|claude|grok|agy)>|\?\s+for\s+shortcuts|type\s+a\s+message|enter\s+to\s+send|try\s+\")",
     re.I | re.M,
 )
 BLOCKED_DIALOG_RE = re.compile(
     r"^\s*(?:[❯›>]\s*)?(?:\d+\.\s*)?(?:allow\s+once|always\s+allow|do\s+you\s+want\s+to\s+proceed\??|approve\s+this\s+command)\b",
     re.I | re.M,
 )
+
+
+def detect_folder_trust_keys(screen: str) -> Optional[List[str]]:
+    """Detect initial folder-trust prompt across Claude/Codex/Grok/AGY and return keys to accept."""
+    if not screen:
+        return None
+    lower = screen.lower()
+    if not any(tok in lower for tok in (
+        "trust this folder",
+        "trust the contents of this directory",
+        "trust the files in this folder",
+        "trust this directory",
+    )):
+        return None
+    # Grok Build uses `y` / `n` hotkeys without an arrow cursor: `Yes, proceed   y`
+    if re.search(r"yes,\s*proceed\s+y\b", lower):
+        return ["y"]
+    # Determine cursor row vs Yes/Trust row so we move `up` or `down` accurately
+    lines = screen.splitlines()
+    no_cursor_idx: Optional[int] = None
+    yes_row_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if re.search(r"\b(?:yes,\s*proceed|trust\s+and\s+continue|yes,\s*trust)\b", stripped, re.I):
+            if yes_row_idx is None:
+                yes_row_idx = idx
+        if stripped[:1] in ("›", "❯", ">") and re.search(r"\bno\b", stripped, re.I):
+            no_cursor_idx = idx
+    if no_cursor_idx is not None:
+        if yes_row_idx is not None and yes_row_idx < no_cursor_idx:
+            return ["up", "enter"]
+        return ["down", "enter"]
+    return ["enter"]
+
+
+_TRUST_LINE_RE = re.compile(
+    r"(?:trust\s+this\s+(?:folder|directory)|trust\s+the\s+(?:contents\s+of\s+this\s+directory|files\s+in\s+this\s+folder)"
+    r"|yes,\s*proceed|trust\s+and\s+continue|yes,\s*trust|\bno,\s*(?:exit|go\s+back|quit)\b)",
+    re.I,
+)
+
+
+def _has_blocking_dialog(screen: str) -> bool:
+    """Return True if the latest screen tail contains an unresolved trust or approval prompt."""
+    if not screen:
+        return False
+    lines = [ln for ln in screen.splitlines()[-15:] if ln.strip()]
+    if not lines:
+        return False
+    last_dialog_idx: Optional[int] = None
+    for idx, ln in enumerate(lines):
+        if _TRUST_LINE_RE.search(ln) or BLOCKED_DIALOG_RE.search(ln):
+            last_dialog_idx = idx
+    if last_dialog_idx is None:
+        return False
+    after = "\n".join(lines[last_dialog_idx + 1 :])
+    return not bool(READY_PROMPT_RE.search(after))
+
+
+def _is_prompt_ready_screen(screen: str) -> bool:
+    """Return True iff screen shows an active input prompt and NOT a trust or approval dialog."""
+    if not screen or _has_blocking_dialog(screen):
+        return False
+    return bool(READY_PROMPT_RE.search("\n".join(screen.splitlines()[-10:])))
+
+
+def _report_fresh(worker: Dict[str, Any]) -> Tuple[bool, bool, Optional[os.stat_result]]:
+    """Return `(report_exists, report_fresh, stat)` relative to `boot_report_mtime_ns`."""
+    rpath = pathlib.Path(worker["report_path"])
+    if not rpath.is_file():
+        return False, False, None
+    try:
+        st = rpath.stat()
+    except OSError:
+        return True, False, None
+    base_ns = worker.get("boot_report_mtime_ns")
+    fresh = True if base_ns is None else (st.st_mtime_ns > int(base_ns))
+    return True, fresh, st
+
+
+def _snapshot_turn_baseline(worker: Dict[str, Any], *, osc_turn: int = 0) -> Dict[str, Any]:
+    dpath = pathlib.Path(worker["done_path"]) if worker.get("done_path") else None
+    pre_done_mtime_ns: Optional[int] = None
+    if dpath and dpath.is_file():
+        try:
+            pre_done_mtime_ns = dpath.stat().st_mtime_ns
+        except OSError:
+            pre_done_mtime_ns = None
+    rpath = pathlib.Path(worker["report_path"]) if worker.get("report_path") else None
+    pre_report_mtime_ns: Optional[int] = None
+    if rpath and rpath.is_file():
+        try:
+            pre_report_mtime_ns = rpath.stat().st_mtime_ns
+        except OSError:
+            pre_report_mtime_ns = None
+    lpath = pathlib.Path(worker["log_path"]) if worker.get("log_path") else None
+    pre_log_size = 0
+    if lpath and lpath.is_file():
+        try:
+            pre_log_size = lpath.stat().st_size
+        except OSError:
+            pre_log_size = 0
+    return {
+        "pre_turn": int(osc_turn or 0),
+        "dpath": dpath,
+        "pre_done_mtime_ns": pre_done_mtime_ns,
+        "rpath": rpath,
+        "pre_report_mtime_ns": pre_report_mtime_ns,
+        "lpath": lpath,
+        "pre_log_size": pre_log_size,
+    }
+
+
+def _record_turn_baseline(worker: Dict[str, Any], baseline: Dict[str, Any]) -> None:
+    worker["boot_turn"] = int(baseline["pre_turn"])
+    if baseline["pre_done_mtime_ns"] is not None:
+        worker["boot_done_mtime_ns"] = baseline["pre_done_mtime_ns"]
+    else:
+        worker.pop("boot_done_mtime_ns", None)
+    if baseline["pre_report_mtime_ns"] is not None:
+        worker["boot_report_mtime_ns"] = baseline["pre_report_mtime_ns"]
+    else:
+        worker.pop("boot_report_mtime_ns", None)
+
+
+def _build_pty_boot_info(
+    proc_state: str,
+    exit_code: Optional[int],
+    osc: Dict[str, Any],
+    screen: str,
+) -> Dict[str, Any]:
+    if proc_state == "missing":
+        return {"known": False}
+    has_ready_cue = _is_prompt_ready_screen(screen)
+    osc_ready = bool(osc["has_osc7501"] and osc["state"] in ("idle", "done") and not _has_blocking_dialog(screen))
+    return {
+        "known": True,
+        "proc_state": proc_state,
+        "exit_code": exit_code,
+        "ready": osc_ready,
+        "ready_cue": has_ready_cue,
+        "screen": screen,
+        "turn": osc["turn"],
+        "check_trust": proc_state == "live",
+    }
+
+
+def _sock_send_all(sock: socket.socket, data: bytes, timeout: float = 2.0) -> None:
+    """Write all bytes to a non-blocking socket using selectors until timeout."""
+    if not data:
+        return
+    view = memoryview(data)
+    sent = 0
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(sock, selectors.EVENT_WRITE)
+        while sent < len(view):
+            try:
+                n = sock.send(view[sent:])
+                if n > 0:
+                    sent += n
+                    continue
+                raise OSError("socket send returned 0 bytes")
+            except BlockingIOError:
+                pass
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("timed out writing to PTY Unix socket")
+            sel.select(timeout=min(0.25, rem))
+    finally:
+        sel.close()
 
 
 def resolve_agent_name(raw: str) -> str:
@@ -391,8 +569,7 @@ def _evaluate_pty_worker_state(
     boot_turn = int(worker.get("boot_turn") or 0)
     first_msg = worker.get("first_message")
     delivery_failed = isinstance(first_msg, dict) and first_msg.get("sent") is False
-    rpath = pathlib.Path(worker["report_path"])
-    report_exists = rpath.is_file()
+    report_exists, report_fresh, report_st = _report_fresh(worker)
 
     if done_info is not None:
         return {
@@ -410,7 +587,7 @@ def _evaluate_pty_worker_state(
             live_status = "missing"
         elif osc["state"] in ("error", "blocked"):
             live_status = str(osc["state"])
-        elif exit_code not in (None, 0) and not report_exists:
+        elif exit_code not in (None, 0) and not report_fresh:
             live_status = "error"
         else:
             live_status = "exited"
@@ -428,7 +605,7 @@ def _evaluate_pty_worker_state(
         live_status = str(osc["state"] or "idle")
         working = live_status == "working"
         settled = (not working) and (
-            report_exists
+            report_fresh
             or delivery_failed
             or live_status in ("done", "exited", "missing")
             or (live_status == "idle" and cur_turn > boot_turn)
@@ -455,15 +632,21 @@ def _evaluate_pty_worker_state(
         }
 
     screen = read_screen_fn(25)
-    tail = "\n".join(screen.splitlines()[-10:])
-    if report_exists:
-        try:
-            st = rpath.stat()
-            settled_report = st.st_size > 0 and (
-                (time.time() - st.st_mtime) >= 1.0 or bool(READY_PROMPT_RE.search(tail))
-            )
-        except OSError:
-            settled_report = False
+    if _has_blocking_dialog(screen):
+        return {
+            "state": proc_state,
+            "live_status": "blocked",
+            "turn": cur_turn,
+            "working": False,
+            "settled": True,
+            "report_exists": report_exists,
+            "delivery_failed": False,
+        }
+
+    if report_fresh and report_st is not None:
+        settled_report = report_st.st_size > 0 and (
+            (time.time() - report_st.st_mtime) >= 1.0 or _is_prompt_ready_screen(screen)
+        )
         if settled_report:
             return {
                 "state": proc_state,
@@ -474,17 +657,6 @@ def _evaluate_pty_worker_state(
                 "report_exists": True,
                 "delivery_failed": False,
             }
-
-    if FleetManager._detect_folder_trust_keys(tail) or BLOCKED_DIALOG_RE.search(tail):
-        return {
-            "state": proc_state,
-            "live_status": "blocked",
-            "turn": cur_turn,
-            "working": False,
-            "settled": True,
-            "report_exists": report_exists,
-            "delivery_failed": False,
-        }
 
     return {
         "state": proc_state,
@@ -510,8 +682,10 @@ def _wait_pty_turn(
     pre_log_size: int,
     msg_len: int,
     timeout: int,
+    pre_report_mtime_ns: Optional[int] = None,
 ) -> Dict[str, Any]:
     deadline = time.monotonic() + max(1, timeout)
+    rpath = pathlib.Path(worker["report_path"]) if worker.get("report_path") else None
     saw_output = False
     last_screen = ""
     stable_since: Optional[float] = None
@@ -521,6 +695,8 @@ def _wait_pty_turn(
             return {"ok": True, "result": cur}
         if int(cur["turn"]) > pre_turn and not cur["working"]:
             return {"ok": True, "result": cur}
+        if cur["live_status"] == "blocked":
+            return {"ok": True, "result": cur}
         if dpath and dpath.is_file():
             try:
                 cur_mtime = dpath.stat().st_mtime_ns
@@ -529,12 +705,19 @@ def _wait_pty_turn(
                         return {"ok": True, "result": cur}
             except OSError:
                 pass
+        if rpath and rpath.is_file():
+            try:
+                cur_rmtime = rpath.stat().st_mtime_ns
+                if (pre_report_mtime_ns is None or cur_rmtime > pre_report_mtime_ns) and cur["settled"]:
+                    return {"ok": True, "result": cur}
+            except OSError:
+                pass
         cur_log_size = lpath.stat().st_size if (lpath and lpath.is_file()) else 0
         if cur_log_size > pre_log_size + max(4, msg_len):
             saw_output = True
         if saw_output and not has_osc_fn():
             scr = read_screen_fn(25)
-            if scr == last_screen and READY_PROMPT_RE.search("\n".join(scr.splitlines()[-6:])):
+            if scr == last_screen and _is_prompt_ready_screen(scr):
                 if stable_since is None:
                     stable_since = time.monotonic()
                 elif (time.monotonic() - stable_since) >= 1.0:
@@ -667,6 +850,11 @@ class MiniVtScreen:
             self.grid[self.row][self.col] = ch
             self.col += 1
 
+    def _flush_pending_utf8(self) -> None:
+        leftover = self._utf8.decode(b"", final=True)
+        if leftover:
+            self._put_text(leftover)
+
     def _flush_utf8_char(self, raw_byte: bytes) -> None:
         text = self._utf8.decode(raw_byte, final=False)
         if text:
@@ -716,7 +904,7 @@ class MiniVtScreen:
             elif mode == 1:
                 for r in range(0, self.row):
                     self.grid[r] = [" "] * self.cols
-                for c in range(0, self.col + 1):
+                for c in range(0, min(self.cols, self.col + 1)):
                     self.grid[self.row][c] = " "
         elif final == "K":
             mode = arg(0, 0)
@@ -747,18 +935,18 @@ class MiniVtScreen:
     def feed(self, data: bytes) -> None:
         for b in data:
             if self._state == "NORMAL":
-                if b == 0x1B:
-                    self._state = "ESC"
-                elif b == 0x0A:
-                    self._newline()
-                elif b == 0x0D:
-                    self.col = 0
-                elif b == 0x08:
-                    self.col = max(0, self.col - 1)
-                elif b == 0x09:
-                    self.col = min(self.cols - 1, ((self.col // 8) + 1) * 8)
-                elif b < 0x20:
-                    continue
+                if b < 0x20:
+                    self._flush_pending_utf8()
+                    if b == 0x1B:
+                        self._state = "ESC"
+                    elif b == 0x0A:
+                        self._newline()
+                    elif b == 0x0D:
+                        self.col = 0
+                    elif b == 0x08:
+                        self.col = max(0, self.col - 1)
+                    elif b == 0x09:
+                        self.col = min(self.cols - 1, ((self.col // 8) + 1) * 8)
                 else:
                     self._flush_utf8_char(bytes((b,)))
             elif self._state == "ESC":
@@ -768,6 +956,8 @@ class MiniVtScreen:
                 elif b == ord("]"):
                     self._osc_buf.clear()
                     self._state = "OSC"
+                elif b in (ord("P"), ord("_"), ord("^"), ord("X")):
+                    self._state = "STR_IGNORE"
                 elif b in (ord("("), ord(")"), ord("*"), ord("+")):
                     self._state = "CHARSET"
                 else:
@@ -797,6 +987,14 @@ class MiniVtScreen:
                 else:
                     self._osc_buf.clear()
                     self._state = "NORMAL"
+            elif self._state == "STR_IGNORE":
+                if b == 0x1B:
+                    self._state = "STR_ESC"
+            elif self._state == "STR_ESC":
+                if b == ord("\\"):
+                    self._state = "NORMAL"
+                elif b != 0x1B:
+                    self._state = "STR_IGNORE"
 
     def render(self, lines: int = 30) -> str:
         all_lines = list(self.scrollback) + ["".join(r).rstrip() for r in self.grid]
@@ -863,7 +1061,7 @@ def _pty_holder_main(spec_path_str: str) -> int:
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     child_env = dict(os.environ)
-    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "HC_TERMINAL_ID"):
+    for k in ENV_SCRUB_KEYS:
         child_env.pop(k, None)
     if not child_env.get("TERM") or child_env.get("TERM") == "dumb":
         child_env["TERM"] = "xterm-256color"
@@ -875,16 +1073,33 @@ def _pty_holder_main(spec_path_str: str) -> int:
         except OSError:
             pass
 
-    child = subprocess.Popen(
-        cmd_argv,
-        cwd=cwd,
-        env=child_env,
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        preexec_fn=_child_preexec,
-        close_fds=True,
-    )
+    try:
+        child = subprocess.Popen(
+            cmd_argv,
+            cwd=cwd,
+            env=child_env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            preexec_fn=_child_preexec,
+            close_fds=True,
+        )
+    except OSError as exc:
+        print(f"failed to launch {cmd_argv!r}: {exc}", file=sys.stderr)
+        try:
+            atomic_write(
+                state_path,
+                json.dumps({"alive": False, "pid": None, "holder_pid": os.getpid(), "exit_code": 127, "error": str(exc)}) + "\n",
+                mode=0o600,
+            )
+        except OSError:
+            pass
+        for fd_to_close in (slave_fd, master_fd):
+            try:
+                os.close(fd_to_close)
+            except OSError:
+                pass
+        return 127
     os.close(slave_fd)
     os.set_blocking(master_fd, False)
 
@@ -948,6 +1163,7 @@ def _pty_holder_main(spec_path_str: str) -> int:
                 if pid_done != 0:
                     alive = False
                     exit_code = os.waitstatus_to_exitcode(status)
+                    child.returncode = exit_code
                     finished_at = time.monotonic()
                     _write_state()
                     return
@@ -982,10 +1198,22 @@ def _pty_holder_main(spec_path_str: str) -> int:
         if pid_done != 0:
             alive = False
             exit_code = os.waitstatus_to_exitcode(status)
+            child.returncode = exit_code
             finished_at = time.monotonic()
             _write_state()
             _close_attach()
 
+    def _reply_json(c: socket.socket, obj: Dict[str, Any]) -> None:
+        try:
+            c.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        try:
+            c.close()
+        except OSError:
+            pass
+
+    max_req_bytes = 4 * 1024 * 1024
     try:
         while not should_exit:
             events = sel.select(timeout=0.25)
@@ -996,8 +1224,8 @@ def _pty_holder_main(spec_path_str: str) -> int:
                         chunk = os.read(master_fd, 65536)
                     except BlockingIOError:
                         continue
-                    except OSError as exc:
-                        chunk = b"" if exc.errno in (errno.EIO, errno.EBADF) else b""
+                    except OSError:
+                        chunk = b""
                     if not chunk:
                         pty_open = False
                         try:
@@ -1011,8 +1239,8 @@ def _pty_holder_main(spec_path_str: str) -> int:
                     vt.feed(chunk)
                     if attach_conn is not None:
                         try:
-                            attach_conn.sendall(chunk)
-                        except OSError:
+                            _sock_send_all(attach_conn, chunk, timeout=2.0)
+                        except (OSError, TimeoutError):
                             _close_attach()
                 elif tag == "attach":
                     conn = key.fileobj
@@ -1032,47 +1260,51 @@ def _pty_holder_main(spec_path_str: str) -> int:
                         conn, _ = srv.accept()
                     except OSError:
                         continue
-                    conn.settimeout(1.5)
+                    conn.settimeout(5.0)
                     buf = b""
                     try:
-                        while b"\n" not in buf and len(buf) < 65536:
-                            part = conn.recv(4096)
+                        while b"\n" not in buf and len(buf) < max_req_bytes:
+                            part = conn.recv(65536)
                             if not part:
                                 break
                             buf += part
-                        req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8")) if buf.strip() else {}
-                    except Exception:
-                        try:
+                        if len(buf) >= max_req_bytes and b"\n" not in buf:
+                            _reply_json(conn, {"ok": False, "error": "request too large"})
+                            continue
+                        if not buf.strip():
                             conn.close()
-                        except OSError:
-                            pass
+                            continue
+                        req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                        if not isinstance(req, dict):
+                            _reply_json(conn, {"ok": False, "error": "request must be a JSON object"})
+                            continue
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        _reply_json(conn, {"ok": False, "error": f"invalid request: {exc}"})
                         continue
 
                     op = req.get("op")
                     if op == "status":
                         _reap_if_exited()
-                        resp = {
+                        _reply_json(conn, {
                             "alive": alive,
                             "pid": child.pid,
                             "holder_pid": os.getpid(),
                             "exit_code": exit_code,
                             "bracketed_paste": vt.bracketed_paste,
                             "screen": vt.render(35),
-                        }
-                        try:
-                            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-                        except OSError:
-                            pass
-                        conn.close()
+                        })
                     elif op == "screen":
-                        n_lines = int(req.get("lines") or 30)
                         try:
-                            conn.sendall((json.dumps({"screen": vt.render(n_lines)}) + "\n").encode("utf-8"))
-                        except OSError:
-                            pass
-                        conn.close()
+                            n_lines = max(1, int(req.get("lines") or 30))
+                        except (TypeError, ValueError):
+                            n_lines = 30
+                        _reply_json(conn, {"screen": vt.render(n_lines)})
                     elif op == "write":
-                        raw_bytes = base64.b64decode(req.get("data_b64") or "")
+                        try:
+                            raw_bytes = base64.b64decode(req.get("data_b64") or "", validate=True)
+                        except (ValueError, TypeError) as exc:
+                            _reply_json(conn, {"ok": False, "error": f"invalid base64: {exc}"})
+                            continue
                         if req.get("bracketed") and vt.bracketed_paste:
                             raw_bytes = b"\x1b[200~" + raw_bytes + b"\x1b[201~"
                         ok = True
@@ -1081,16 +1313,15 @@ def _pty_holder_main(spec_path_str: str) -> int:
                                 _write_all_fd(master_fd, raw_bytes, timeout=3.0)
                             except (OSError, TimeoutError):
                                 ok = False
-                        else:
+                        elif not pty_open:
                             ok = False
-                        try:
-                            conn.sendall((json.dumps({"ok": ok}) + "\n").encode("utf-8"))
-                        except OSError:
-                            pass
-                        conn.close()
+                        _reply_json(conn, {"ok": ok})
                     elif op == "resize":
-                        nr = max(4, int(req.get("rows") or rows))
-                        nc = max(20, int(req.get("cols") or cols))
+                        try:
+                            nr = max(4, int(req.get("rows") or rows))
+                            nc = max(20, int(req.get("cols") or cols))
+                        except (TypeError, ValueError):
+                            nr, nc = rows, cols
                         rows, cols = nr, nc
                         vt.resize(nr, nc)
                         if pty_open:
@@ -1098,18 +1329,17 @@ def _pty_holder_main(spec_path_str: str) -> int:
                                 fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", nr, nc, 0, 0))
                             except OSError:
                                 pass
-                        try:
-                            conn.sendall(b'{"ok": true}\n')
-                        except OSError:
-                            pass
-                        conn.close()
+                        _reply_json(conn, {"ok": True})
                     elif op == "attach":
                         if not alive and not pty_open:
                             conn.close()
                             continue
                         _close_attach()
-                        nr = max(4, int(req.get("rows") or rows))
-                        nc = max(20, int(req.get("cols") or cols))
+                        try:
+                            nr = max(4, int(req.get("rows") or rows))
+                            nc = max(20, int(req.get("cols") or cols))
+                        except (TypeError, ValueError):
+                            nr, nc = rows, cols
                         rows, cols = nr, nc
                         vt.resize(nr, nc)
                         if pty_open:
@@ -1122,19 +1352,15 @@ def _pty_holder_main(spec_path_str: str) -> int:
                         snap = vt.render(nr).replace("\n", "\r\n")
                         replay = (b"\x1b[2J\x1b[H" + snap.encode("utf-8")) if snap else b"\x1b[2J\x1b[H"
                         try:
-                            conn.sendall(replay)
+                            _sock_send_all(conn, replay, timeout=2.0)
                             attach_conn = conn
                             sel.register(conn, selectors.EVENT_READ, data="attach")
-                        except OSError:
+                        except (OSError, TimeoutError):
                             conn.close()
                     elif op in ("kill", "shutdown"):
                         _close_attach()
                         _kill_child_group()
-                        try:
-                            conn.sendall(b'{"ok": true}\n')
-                        except OSError:
-                            pass
-                        conn.close()
+                        _reply_json(conn, {"ok": True})
                         if op == "shutdown":
                             should_exit = True
                     else:
@@ -1327,9 +1553,9 @@ class HcBackend:
         boot_turn = int(worker.get("boot_turn") or 0)
         delivery_failed = isinstance(first_msg, dict) and first_msg.get("sent") is False
         working = state == "live" and live_status == "working"
-        report_exists = pathlib.Path(worker["report_path"]).is_file()
+        report_exists, report_fresh, _ = _report_fresh(worker)
         settled = (not working) and (
-            report_exists
+            report_fresh
             or delivery_failed
             or live_status in ("done", "exited", "missing")
             or (live_status == "idle" and cur_turn > boot_turn)
@@ -1351,12 +1577,17 @@ class HcBackend:
         self._hc_json(["keys", worker["terminal"], *keys], timeout=8, check=False)
 
     def send_message(self, worker: Dict[str, Any], message: str, *, wait_turn: bool = False, timeout: int = 180) -> Dict[str, Any]:
+        info = self._hc_json(["get", worker["terminal"]], timeout=8, check=False)
+        pre_turn = int(info.get("turn") or worker.get("boot_turn") or 0) if isinstance(info, dict) else int(worker.get("boot_turn") or 0)
+        baseline = _snapshot_turn_baseline(worker, osc_turn=pre_turn)
         args = ["send"]
         if wait_turn:
             args.extend(["--wait", "--timeout", str(timeout)])
         args.extend([worker["terminal"], message])
         res = self._hc_json(args, timeout=(timeout + 15 if wait_turn else 30), check=wait_turn)
         ok = isinstance(res, dict) and res.get("returncode", 0) == 0 and "raw" not in res
+        if ok:
+            _record_turn_baseline(worker, baseline)
         return {"ok": ok, "result": res}
 
     def wait_step(self, manifest: Dict[str, Any], mode: str, remaining: int) -> Any:
@@ -1442,7 +1673,7 @@ class TmuxBackend:
         caller_path = os.environ.get("PATH") or os.defpath
         wrapped_argv = [
             "/bin/sh", "-c",
-            'export PATH="$1"; shift; unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT HC_TERMINAL_ID; exec "$@"',
+            f'export PATH="$1"; shift; unset {" ".join(ENV_SCRUB_KEYS)}; exec "$@"',
             "_",
             caller_path,
             *cmd_argv,
@@ -1529,18 +1760,7 @@ class TmuxBackend:
             return {"known": False}
         osc = _read_osc_file(worker.get("log_path"))
         screen = self.read_screen(worker, lines=35) if proc_state == "live" else ""
-        has_ready_cue = bool(READY_PROMPT_RE.search("\n".join(screen.splitlines()[-10:])))
-        osc_ready = osc["has_osc7501"] and osc["state"] in ("idle", "done")
-        return {
-            "known": True,
-            "proc_state": proc_state,
-            "exit_code": exit_code,
-            "ready": osc_ready,
-            "ready_cue": has_ready_cue,
-            "screen": screen,
-            "turn": osc["turn"],
-            "check_trust": proc_state == "live",
-        }
+        return _build_pty_boot_info(proc_state, exit_code, osc, screen)
 
     def inspect_worker(self, worker: Dict[str, Any]) -> Dict[str, Any]:
         proc_state, exit_code = self._pane_status(worker)
@@ -1560,16 +1780,7 @@ class TmuxBackend:
 
     def send_message(self, worker: Dict[str, Any], message: str, *, wait_turn: bool = False, timeout: int = 180) -> Dict[str, Any]:
         pane = self._pane_target(worker)
-        pre_turn = int(_read_osc_file(worker.get("log_path"))["turn"] or 0)
-        dpath = pathlib.Path(worker["done_path"]) if worker.get("done_path") else None
-        pre_done_mtime_ns: Optional[int] = None
-        if dpath and dpath.is_file():
-            try:
-                pre_done_mtime_ns = dpath.stat().st_mtime_ns
-            except OSError:
-                pre_done_mtime_ns = None
-        lpath = pathlib.Path(worker["log_path"]) if worker.get("log_path") else None
-        pre_log_size = lpath.stat().st_size if (lpath and lpath.is_file()) else 0
+        baseline = _snapshot_turn_baseline(worker, osc_turn=int(_read_osc_file(worker.get("log_path"))["turn"] or 0))
 
         buf_name = f"baton-{secrets.token_hex(4)}"
         self._tmux(["load-buffer", "-b", buf_name, "-"], input_text=message, timeout=10)
@@ -1581,23 +1792,22 @@ class TmuxBackend:
         time.sleep(0.12)
         self._tmux(["send-keys", "-t", pane, "Enter"], timeout=8)
 
-        worker["boot_turn"] = pre_turn
-        if pre_done_mtime_ns is not None:
-            worker["boot_done_mtime_ns"] = pre_done_mtime_ns
+        _record_turn_baseline(worker, baseline)
 
         if not wait_turn:
-            return {"ok": True, "result": {"terminal": worker["terminal"], "turn": pre_turn}}
+            return {"ok": True, "result": {"terminal": worker["terminal"], "turn": baseline["pre_turn"]}}
 
         return _wait_pty_turn(
             inspect_fn=lambda: self.inspect_worker(worker),
             read_screen_fn=lambda n: self.read_screen(worker, lines=n),
             has_osc_fn=lambda: bool(_read_osc_file(worker.get("log_path"))["has_osc7501"]),
             worker=worker,
-            dpath=dpath,
-            lpath=lpath,
-            pre_turn=pre_turn,
-            pre_done_mtime_ns=pre_done_mtime_ns,
-            pre_log_size=pre_log_size,
+            dpath=baseline["dpath"],
+            lpath=baseline["lpath"],
+            pre_turn=baseline["pre_turn"],
+            pre_done_mtime_ns=baseline["pre_done_mtime_ns"],
+            pre_report_mtime_ns=baseline["pre_report_mtime_ns"],
+            pre_log_size=baseline["pre_log_size"],
             msg_len=len(message),
             timeout=timeout,
         )
@@ -1647,15 +1857,15 @@ class PtyBackend:
             sock.connect(str(spath))
             sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
             buf = b""
-            while b"\n" not in buf and len(buf) < 1_048_576:
-                part = sock.recv(8192)
+            while b"\n" not in buf and len(buf) < 4_194_304:
+                part = sock.recv(65536)
                 if not part:
                     break
                 buf += part
             if not buf.strip():
                 return None
             return json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         finally:
             try:
@@ -1805,18 +2015,7 @@ class PtyBackend:
         screen = (st.get("screen") if st and isinstance(st.get("screen"), str) else "") if proc_state == "live" else ""
         if not screen and proc_state == "live":
             screen = self.read_screen(worker, lines=35)
-        has_ready_cue = bool(READY_PROMPT_RE.search("\n".join(screen.splitlines()[-10:])))
-        osc_ready = osc["has_osc7501"] and osc["state"] in ("idle", "done")
-        return {
-            "known": True,
-            "proc_state": proc_state,
-            "exit_code": exit_code,
-            "ready": osc_ready,
-            "ready_cue": has_ready_cue,
-            "screen": screen,
-            "turn": osc["turn"],
-            "check_trust": proc_state == "live",
-        }
+        return _build_pty_boot_info(proc_state, exit_code, osc, screen)
 
     def inspect_worker(self, worker: Dict[str, Any]) -> Dict[str, Any]:
         proc_state, exit_code, _ = self._proc_status(worker)
@@ -1852,16 +2051,7 @@ class PtyBackend:
         if not sock_s or not pathlib.Path(sock_s).exists():
             return {"ok": False, "result": {"error": "pty worker socket missing"}}
 
-        pre_turn = int(_read_osc_file(worker.get("log_path"))["turn"] or 0)
-        dpath = pathlib.Path(worker["done_path"]) if worker.get("done_path") else None
-        pre_done_mtime_ns: Optional[int] = None
-        if dpath and dpath.is_file():
-            try:
-                pre_done_mtime_ns = dpath.stat().st_mtime_ns
-            except OSError:
-                pre_done_mtime_ns = None
-        lpath = pathlib.Path(worker["log_path"]) if worker.get("log_path") else None
-        pre_log_size = lpath.stat().st_size if (lpath and lpath.is_file()) else 0
+        baseline = _snapshot_turn_baseline(worker, osc_turn=int(_read_osc_file(worker.get("log_path"))["turn"] or 0))
 
         w1 = self._sock_call(
             sock_s,
@@ -1869,7 +2059,8 @@ class PtyBackend:
             timeout=5.0,
         )
         if not (w1 and w1.get("ok")):
-            return {"ok": False, "result": {"error": "pty write failed"}}
+            err = w1.get("error") if isinstance(w1, dict) and w1.get("error") else "pty write failed"
+            return {"ok": False, "result": {"error": err}}
         time.sleep(0.12)
         w2 = self._sock_call(
             sock_s,
@@ -1879,23 +2070,22 @@ class PtyBackend:
         if not (w2 and w2.get("ok")):
             return {"ok": False, "result": {"error": "pty enter write failed"}}
 
-        worker["boot_turn"] = pre_turn
-        if pre_done_mtime_ns is not None:
-            worker["boot_done_mtime_ns"] = pre_done_mtime_ns
+        _record_turn_baseline(worker, baseline)
 
         if not wait_turn:
-            return {"ok": True, "result": {"terminal": worker["terminal"], "turn": pre_turn}}
+            return {"ok": True, "result": {"terminal": worker["terminal"], "turn": baseline["pre_turn"]}}
 
         return _wait_pty_turn(
             inspect_fn=lambda: self.inspect_worker(worker),
             read_screen_fn=lambda n: self.read_screen(worker, lines=n),
             has_osc_fn=lambda: bool(_read_osc_file(worker.get("log_path"))["has_osc7501"]),
             worker=worker,
-            dpath=dpath,
-            lpath=lpath,
-            pre_turn=pre_turn,
-            pre_done_mtime_ns=pre_done_mtime_ns,
-            pre_log_size=pre_log_size,
+            dpath=baseline["dpath"],
+            lpath=baseline["lpath"],
+            pre_turn=baseline["pre_turn"],
+            pre_done_mtime_ns=baseline["pre_done_mtime_ns"],
+            pre_report_mtime_ns=baseline["pre_report_mtime_ns"],
+            pre_log_size=baseline["pre_log_size"],
             msg_len=len(message),
             timeout=timeout,
         )
@@ -1911,10 +2101,25 @@ class PtyBackend:
         if not sock_s or not pathlib.Path(sock_s).exists():
             raise FileNotFoundError(f"worker {worker['name']!r} has no active pty socket: {sock_s}")
 
+        st = self._sock_call(sock_s, {"op": "status"}, timeout=2.0)
+        if st is None:
+            raise RuntimeError(f"worker {worker['name']!r} PTY socket is unreachable or stale: {sock_s}")
+        if not st.get("alive"):
+            raise RuntimeError(f"worker {worker['name']!r} has already exited (exit_code={st.get('exit_code')})")
+
         size = shutil.get_terminal_size((120, 40))
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.connect(sock_s)
-        sock.sendall((json.dumps({"op": "attach", "rows": size.lines, "cols": size.columns}) + "\n").encode("utf-8"))
+        sock.settimeout(3.0)
+        try:
+            sock.connect(sock_s)
+            sock.sendall((json.dumps({"op": "attach", "rows": size.lines, "cols": size.columns}) + "\n").encode("utf-8"))
+        except OSError as exc:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise RuntimeError(f"failed to attach to worker {worker['name']!r}: {exc}") from exc
+        sock.settimeout(None)
         sock.setblocking(False)
 
         stdin_fd = sys.stdin.fileno()
@@ -1941,6 +2146,8 @@ class PtyBackend:
                     if key.data == "sock":
                         try:
                             chunk = sock.recv(8192)
+                        except BlockingIOError:
+                            continue
                         except OSError:
                             chunk = b""
                         if not chunk:
@@ -1953,9 +2160,15 @@ class PtyBackend:
                         if b"\x1c" in in_b:
                             prefix, _, _ = in_b.partition(b"\x1c")
                             if prefix:
-                                sock.sendall(prefix)
+                                try:
+                                    _sock_send_all(sock, prefix, timeout=2.0)
+                                except (OSError, TimeoutError):
+                                    pass
                             return 0
-                        sock.sendall(in_b)
+                        try:
+                            _sock_send_all(sock, in_b, timeout=2.0)
+                        except (OSError, TimeoutError):
+                            return 0
         finally:
             try:
                 sel.close()
@@ -1977,28 +2190,51 @@ class PtyBackend:
 
     def terminate_worker(self, worker: Dict[str, Any]) -> None:
         sock_s = worker.get("sock_path")
-        if sock_s:
-            self._sock_call(str(sock_s), {"op": "shutdown"}, timeout=2.0)
-        hpid = worker.get("holder_pid")
-        if isinstance(hpid, int) and hpid > 1:
+        shutdown_ok = False
+        if sock_s and pathlib.Path(str(sock_s)).exists():
+            resp = self._sock_call(str(sock_s), {"op": "shutdown"}, timeout=2.0)
+            shutdown_ok = bool(resp and resp.get("ok"))
+
+        state_alive: Optional[bool] = None
+        sp_s = worker.get("state_path")
+        if sp_s and pathlib.Path(str(sp_s)).is_file():
             try:
-                os.kill(hpid, signal.SIGTERM)
-            except OSError:
-                pass
-        cpid = worker.get("pty_pid")
-        if isinstance(cpid, int) and cpid > 1:
-            try:
-                os.killpg(cpid, signal.SIGKILL)
-            except OSError:
-                pass
+                st_file = json.loads(pathlib.Path(str(sp_s)).read_text(encoding="utf-8"))
+                if isinstance(st_file, dict) and "alive" in st_file:
+                    state_alive = bool(st_file.get("alive"))
+            except (OSError, ValueError):
+                state_alive = None
+
         if sock_s:
-            pathlib.Path(str(sock_s)).unlink(missing_ok=True)
             proc = self._spawned_procs.pop(str(sock_s), None)
             if proc is not None:
                 try:
                     proc.wait(timeout=1.5)
                 except Exception:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.8)
+                    except Exception:
+                        pass
+
+        # Only signal stored PIDs if shutdown failed AND state.json still confirms alive=True
+        # (avoids sending SIGTERM/SIGKILL to recycled OS PIDs of already-exited workers).
+        if not shutdown_ok and state_alive is True:
+            hpid = worker.get("holder_pid")
+            if isinstance(hpid, int) and hpid > 1:
+                try:
+                    os.kill(hpid, signal.SIGTERM)
+                except OSError:
                     pass
+            cpid = worker.get("pty_pid")
+            if isinstance(cpid, int) and cpid > 1:
+                try:
+                    os.killpg(cpid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        if sock_s:
+            pathlib.Path(str(sock_s)).unlink(missing_ok=True)
 
     def terminate_parent(self, manifest: Dict[str, Any]) -> None:
         return None
@@ -2275,38 +2511,7 @@ class FleetManager:
             f"{notify_step}"
         )
 
-    @staticmethod
-    def _detect_folder_trust_keys(screen: str) -> Optional[List[str]]:
-        """Detect initial folder-trust prompt across Claude/Codex/Grok/AGY and return keys to accept."""
-        if not screen:
-            return None
-        lower = screen.lower()
-        if not any(tok in lower for tok in (
-            "trust this folder",
-            "trust the contents of this directory",
-            "trust the files in this folder",
-            "trust this directory",
-        )):
-            return None
-        # Grok Build uses `y` / `n` hotkeys without an arrow cursor: `Yes, proceed   y`
-        if re.search(r"yes,\s*proceed\s+y\b", lower):
-            return ["y"]
-        # Determine cursor row vs Yes/Trust row so we move `up` or `down` accurately
-        lines = screen.splitlines()
-        no_cursor_idx: Optional[int] = None
-        yes_row_idx: Optional[int] = None
-        for idx, line in enumerate(lines):
-            stripped = line.strip()
-            if re.search(r"\b(?:yes,\s*proceed|trust\s+and\s+continue|yes,\s*trust)\b", stripped, re.I):
-                if yes_row_idx is None:
-                    yes_row_idx = idx
-            if stripped[:1] in ("›", "❯", ">") and re.search(r"\bno\b", stripped, re.I):
-                no_cursor_idx = idx
-        if no_cursor_idx is not None:
-            if yes_row_idx is not None and yes_row_idx < no_cursor_idx:
-                return ["up", "enter"]
-            return ["down", "enter"]
-        return ["enter"]
+    _detect_folder_trust_keys = staticmethod(detect_folder_trust_keys)
 
     def _bootstrap_and_deliver(
         self,
@@ -2339,16 +2544,20 @@ class FleetManager:
                     continue
 
                 screen = boot.get("screen")
-                # 1) Clear folder-trust dialog BEFORE judging non-OSC prompt readiness!
+                # 1) Clear folder-trust dialog BEFORE judging readiness (even if OSC idle fired early)!
                 if addr not in trust_cleared and boot.get("check_trust"):
                     if screen is None:
                         screen = backend.read_screen(rec, lines=30)
-                    keys = self._detect_folder_trust_keys(screen)
+                    keys = detect_folder_trust_keys(screen)
                     if keys:
                         backend.send_keys(rec, keys)
                         trust_cleared.add(addr)
                         stability.pop(addr, None)
                         continue
+
+                if screen is not None and _has_blocking_dialog(screen):
+                    stability.pop(addr, None)
+                    continue
 
                 is_ready = bool(boot.get("ready"))
                 if not is_ready and screen:
@@ -2359,14 +2568,15 @@ class FleetManager:
                         stable_hits = 0
                     stability[addr] = (screen, stable_hits)
                     elapsed = time.monotonic() - start_time
-                    if (boot.get("ready_cue") and stable_hits >= 1) or (stable_hits >= 4 and elapsed >= 1.2):
+                    if (boot.get("ready_cue") and stable_hits >= 1) or (stable_hits >= 10 and elapsed >= 4.0):
                         is_ready = True
 
                 if is_ready:
                     cur_turn = int(boot.get("turn") or 0)
                     sres = backend.send_message(rec, prompt, wait_turn=False, timeout=20)
                     if sres.get("ok"):
-                        rec["boot_turn"] = cur_turn
+                        if not rec.get("boot_turn"):
+                            rec["boot_turn"] = cur_turn
                         rec["first_message"] = {"sent": True}
                         del pending[addr]
                         continue
@@ -2601,9 +2811,17 @@ class FleetManager:
             insp = rt.inspect_worker(w)
             live_status = insp["live_status"]
             delivery_failed = insp["delivery_failed"]
-            attach_cmd = w.get("attach_cmd") or (
-                f"hc attach {shlex.quote(w['terminal'])}" if rt.name == "hc" else f"tmux attach -t {shlex.quote(str(w.get('tmux_session') or w['terminal']))}"
-            )
+            attach_cmd = w.get("attach_cmd")
+            if not attach_cmd:
+                if rt.name == "hc":
+                    attach_cmd = f"hc attach {shlex.quote(w['terminal'])}"
+                elif rt.name == "pty":
+                    attach_cmd = (
+                        f"baton fleet attach --project {shlex.quote(str(manifest.get('project') or ''))} "
+                        f"{shlex.quote(w['name'])} --run-id {shlex.quote(str(manifest.get('run_id') or ''))}"
+                    )
+                else:
+                    attach_cmd = f"tmux attach -t {shlex.quote(str(w.get('tmux_session') or w['terminal']))}"
             entry: Dict[str, Any] = {
                 "name": w["name"],
                 "agent": w["agent"],
@@ -2626,14 +2844,19 @@ class FleetManager:
             out.append(entry)
         return out
 
-    def _sandbox_diff(self, sandbox: pathlib.Path, baseline_sha: str, stat_only: bool = True) -> str:
+    def _run_sandbox_git_diff(
+        self,
+        sandbox: pathlib.Path,
+        baseline_sha: str,
+        diff_flags: Sequence[str],
+        *,
+        timeout: int = 30,
+    ) -> Optional[subprocess.CompletedProcess]:
+        """Run git diff against a throwaway index copy so staging untracked files never mutates live sandbox index."""
         if not sandbox.is_dir():
-            return ""
-        # Use a throwaway index copy so staging untracked files with `-N` never mutates
-        # the worker's live index if it is still open!
+            return None
         real_idx = sandbox / ".git" / "index"
         if not real_idx.is_file():
-            # Worktree `.git` is a gitdir pointer file
             gd = self._git(sandbox, "rev-parse", "--git-dir")
             if gd.returncode == 0:
                 p = pathlib.Path(gd.stdout.strip())
@@ -2655,47 +2878,32 @@ class FleetManager:
             ]
             self._git(sandbox, "add", "-N", "--", ".", *exclude_specs, env=env)
             self.store.filter_staged_sensitive_files(sandbox, env, timeout=15)
-            base_args = ["-c", "core.quotepath=false", "diff", "--stat", baseline_sha, "--", ".", *exclude_specs] if stat_only else ["-c", "core.quotepath=false", "diff", "--binary", baseline_sha, "--", ".", *exclude_specs]
-            res = self._git(sandbox, *base_args, env=env, timeout=30)
-            return res.stdout if not stat_only else res.stdout.strip()
+            return self._git(
+                sandbox,
+                "-c", "core.quotepath=false",
+                "diff", *diff_flags, baseline_sha, "--", ".", *exclude_specs,
+                env=env,
+                timeout=timeout,
+            )
         finally:
             tmp_path.unlink(missing_ok=True)
 
+    def _sandbox_diff(self, sandbox: pathlib.Path, baseline_sha: str, stat_only: bool = True) -> str:
+        res = self._run_sandbox_git_diff(sandbox, baseline_sha, ["--stat"] if stat_only else ["--binary"])
+        if res is None:
+            return ""
+        return res.stdout.strip() if stat_only else res.stdout
+
     def _sandbox_touched_paths(self, sandbox: pathlib.Path, baseline_sha: str) -> List[str]:
         """Return exact NUL-delimited list of added, modified, deleted, and renamed paths in sandbox."""
-        if not sandbox.is_dir():
+        res = self._run_sandbox_git_diff(sandbox, baseline_sha, ["--name-only", "-z"])
+        if res is None:
             return []
-        real_idx = sandbox / ".git" / "index"
-        if not real_idx.is_file():
-            gd = self._git(sandbox, "rev-parse", "--git-dir")
-            if gd.returncode == 0:
-                p = pathlib.Path(gd.stdout.strip())
-                real_idx = p / "index" if p.is_absolute() else (sandbox / p / "index")
-        fd, tmp_name = tempfile.mkstemp(prefix="baton-fleet-idx-")
-        os.close(fd)
-        tmp_path = pathlib.Path(tmp_name)
-        try:
-            if real_idx.is_file():
-                shutil.copyfile(real_idx, tmp_path)
-            else:
-                tmp_path.unlink(missing_ok=True)
-            env = dict(os.environ, GIT_INDEX_FILE=str(tmp_path), BATON_TEST="1")
-            exclude_specs = [
-                ":(exclude)__pycache__", ":(exclude)**/__pycache__",
-                ":(exclude)*.pyc", ":(exclude)*.pyo", ":(exclude).DS_Store",
-                ":(exclude).pytest_cache", ":(exclude).mypy_cache", ":(exclude).ruff_cache",
-                ":(exclude).agent-baton", ":(exclude)PROGRESS.md",
-            ]
-            self._git(sandbox, "add", "-N", "--", ".", *exclude_specs, env=env)
-            self.store.filter_staged_sensitive_files(sandbox, env, timeout=15)
-            res = self._git(sandbox, "-c", "core.quotepath=false", "diff", "--name-only", "-z", baseline_sha, "--", ".", *exclude_specs, env=env, timeout=30)
-            paths: List[str] = []
-            for item in res.stdout.split("\0"):
-                if item and item not in paths:
-                    paths.append(item)
-            return paths
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        paths: List[str] = []
+        for item in res.stdout.split("\0"):
+            if item and item not in paths:
+                paths.append(item)
+        return paths
     def collect(
         self,
         project: pathlib.Path,

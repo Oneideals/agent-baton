@@ -1323,7 +1323,7 @@ def main(argv: List[str] = None) -> int:
                     for r in rows:
                         print(f"{r['run_id']}  [{r.get('backend', 'hc')}:{r['status']}]  {r['created_at']}  workers={','.join(r['workers'])}  goal={r['goal']}")
         return 0
-    except (ValueError, ActiveLeaseError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, ActiveLeaseError, FileNotFoundError, RuntimeError, OSError, TimeoutError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

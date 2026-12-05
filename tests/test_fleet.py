@@ -552,6 +552,64 @@ class FleetBackendAndOscTests(unittest.TestCase):
         self.assertNotIn("Z", rendered.splitlines()[1])
         self.assertNotIn("7501", rendered)
 
+    def test_mini_vt_screen_edge_cases_right_edge_1J_apc_dcs_and_broken_utf8(self):
+        # 1) Filling a 20-col line puts col == cols; `\x1b[1J` MUST NOT IndexError!
+        vt = bf.MiniVtScreen(rows=4, cols=20)
+        vt.feed(b"A" * 20 + b"\x1b[1J")
+        self.assertEqual(vt.render(lines=4), "")
+
+        # 2) Kitty APC (`\x1b_...`) and DCS (`\x1bP...`) payloads MUST NOT leak onto screen!
+        vt2 = bf.MiniVtScreen(rows=4, cols=40)
+        vt2.feed(b"HEAD\x1b_Ga=t,f=100;AAAA\x1b\\\x1bP1$r0 q\x1b\\TAIL")
+        self.assertEqual(vt2.render(lines=4), "HEADTAIL")
+
+        # 3) Truncated UTF-8 lead byte followed by ESC must reset decoder cleanly so `ok` survives
+        vt3 = bf.MiniVtScreen(rows=4, cols=40)
+        vt3.feed(b"\xe4\x1b[2K\rREADY")
+        self.assertIn("READY", vt3.render(lines=4))
+
+    def test_trust_dialog_menu_cursor_is_never_mistaken_for_ready_prompt(self):
+        trust_screen = "Trust this folder?\n❯ 1. No, exit\n  2. Yes, proceed\n"
+        self.assertFalse(bf._is_prompt_ready_screen(trust_screen))
+        # Genuine idle prompt line matches
+        self.assertTrue(bf._is_prompt_ready_screen("Claude Code\n❯ "))
+
+    def test_report_only_turn2_wait_does_not_prematurely_settle_on_turn1_report(self):
+        rpath = self.home / "w1.md"
+        rpath.write_text("turn 1 findings\n", encoding="utf-8")
+        worker = {
+            "name": "w1", "agent": "pi", "mode": "ro", "terminal": "s1",
+            "report_path": str(rpath), "boot_turn": 0,
+            "boot_report_mtime_ns": rpath.stat().st_mtime_ns,
+            "first_message": {"sent": True},
+        }
+        # Report already existed from Turn 1 -> Turn 2 wait MUST remain working until report updates!
+        st = bf._evaluate_pty_worker_state(
+            worker,
+            proc_state="live",
+            exit_code=None,
+            osc={"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None},
+            done_info=None,
+            read_screen_fn=lambda _: "❯ ",
+        )
+        self.assertFalse(st["settled"])
+        self.assertTrue(st["working"])
+
+        # Once Turn 2 touches report_path (newer mtime_ns), worker settles!
+        import time
+        time.sleep(0.02)
+        rpath.write_text("turn 2 findings\n", encoding="utf-8")
+        st2 = bf._evaluate_pty_worker_state(
+            worker,
+            proc_state="live",
+            exit_code=None,
+            osc={"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None},
+            done_info=None,
+            read_screen_fn=lambda _: "❯ ",
+        )
+        self.assertTrue(st2["settled"])
+        self.assertEqual(st2["live_status"], "done")
+
 
 @unittest.skipIf(bf.__dict__.get("find_tmux_bin") is None and not os.path.exists("/opt/homebrew/bin/tmux") and not os.path.exists("/usr/bin/tmux"), "tmux not installed")
 class TmuxRealBackendTests(unittest.TestCase):
@@ -1239,6 +1297,83 @@ while True:
                     )
         self.assertEqual(list(self.sock_dir.glob("*.sock")), [])
         self.assertEqual(list((self.repo / ".agent-baton" / "fleets").glob("fl-*")), [])
+
+    def test_pty_large_payload_invalid_base64_and_pid_reuse_safety(self):
+        # 1) >64KB follow-up message over Unix socket MUST NOT truncate or drop response
+        omp = self.stub_bin / "omp"
+        omp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, re, select, sys, termios, tty\n"
+            "fd = sys.stdin.fileno()\n"
+            "tty.setcbreak(fd)\n"
+            "def read_msg():\n"
+            "    buf = bytearray()\n"
+            "    while True:\n"
+            "        if not select.select([fd], [], [], 12.0)[0]: break\n"
+            "        b = os.read(fd, 65536)\n"
+            "        if not b: break\n"
+            "        buf.extend(b)\n"
+            "        if b'\\r' in b or b'\\n' in b:\n"
+            "            if not select.select([fd], [], [], 0.25)[0]: break\n"
+            "    return buf.decode('utf-8', 'ignore')\n"
+            "sys.stdout.write('\\n❯ '); sys.stdout.flush()\n"
+            "p1 = ''\n"
+            "while '.done.json' not in p1:\n"
+            "    p1 += read_msg()\n"
+            "m = re.search(r'to:\\s*`([^`]+)`', p1)\n"
+            "rpath = pathlib.Path(m.group(1))\n"
+            "rpath.write_text('init\\n', 'utf-8')\n"
+            "sys.stdout.write('\\n❯ '); sys.stdout.flush()\n"
+            "big = read_msg()\n"
+            "rpath.write_text(f'LEN={len(big.strip())}\\n', 'utf-8')\n"
+            "sys.stdout.write('\\n❯ '); sys.stdout.flush()\n"
+            "import time; time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        omp.chmod(0o755)
+        disp = self._cli(
+            "fleet", "dispatch", "--backend", "pty", "--goal", "large payload test",
+            "--worker", "big:omp:ro:wait big", "--json",
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf = json.loads(disp.stdout)
+        sock_path = mf["workers"][0]["sock_path"]
+        w1 = self._cli("fleet", "wait", "--timeout", "15", "--json")
+        self.assertEqual(w1.returncode, 0, w1.stdout + w1.stderr)
+
+        # Malformed base64 must return {"ok": False} instead of crashing the holder
+        bad_resp = bf.PtyBackend._sock_call(sock_path, {"op": "write", "data_b64": "!!!not-base64!!!"})
+        self.assertIsNotNone(bad_resp)
+        self.assertFalse(bad_resp["ok"])
+
+        # >70KB message succeeds cleanly without settling on Turn 1's report
+        big_msg = "X" * 72000
+        s_res = self._cli("fleet", "send", "big", big_msg, "--wait", "--timeout", "15", "--json")
+        self.assertEqual(s_res.returncode, 0, s_res.stdout + s_res.stderr)
+        col = json.loads(self._cli("fleet", "collect", "--json").stdout)
+        self.assertIn("LEN=72000", col["workers"][0]["summary"])
+        self._cli("fleet", "clean", "--purge", "--json")
+
+        # 2) PID-reuse safety & stale-socket attach error
+        from unittest import mock
+        state_file = self.home / "dead_state.json"
+        state_file.write_text(json.dumps({"alive": False, "pid": 999999, "holder_pid": 999998, "exit_code": 0}), "utf-8")
+        pt = bf.PtyBackend()
+        with mock.patch("os.kill") as m_kill, mock.patch("os.killpg") as m_killpg:
+            pt.terminate_worker({
+                "name": "dead", "terminal": "pty-dead",
+                "sock_path": str(self.sock_dir / "missing.sock"),
+                "state_path": str(state_file),
+                "holder_pid": 999998, "pty_pid": 999999,
+            })
+            m_kill.assert_not_called()
+            m_killpg.assert_not_called()
+
+        stale_sock = self.sock_dir / "stale.sock"
+        stale_sock.write_text("", "utf-8")
+        with mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True):
+            with self.assertRaises(RuntimeError):
+                pt.attach_worker({"name": "stale", "sock_path": str(stale_sock)})
 
 
 if __name__ == "__main__":
