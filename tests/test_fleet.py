@@ -21,7 +21,7 @@ FAKE_HC_SCRIPT = """#!/usr/bin/env python3
 import json, os, pathlib, re, sys
 
 state_file = pathlib.Path(os.environ["FAKE_HC_STATE"])
-state = json.loads(state_file.read_text("utf-8")) if state_file.exists() else {"seq": 0, "terms": {}, "sent": []}
+state = json.loads(state_file.read_text("utf-8")) if state_file.exists() else {"seq": 0, "terms": {}, "sent": [], "cmds": []}
 
 def save():
     state_file.write_text(json.dumps(state, indent=2), "utf-8")
@@ -49,6 +49,7 @@ def run_sim_worker(t, msg):
 
 args = [a for a in sys.argv[1:] if a != "--json"]
 cmd = args[0] if args else ""
+state.setdefault("cmds", []).append(args)
 
 if cmd == "run":
     name = "unnamed"
@@ -95,6 +96,26 @@ if cmd == "run":
         state["terms"][addr]["status"] = {"state": "idle"}
     save()
     print(json.dumps(state["terms"][addr]))
+elif cmd == "label":
+    addr = args[1]
+    t = state["terms"].get(addr)
+    if t is not None:
+        for kv in args[2:]:
+            k, _, v = kv.partition("=")
+            t.setdefault("labels", {})[k] = v
+        save()
+        print(json.dumps(t))
+    else:
+        sys.exit(1)
+elif cmd == "keep":
+    addr = args[1]
+    t = state["terms"].get(addr)
+    if t is not None:
+        t["keep"] = True
+        save()
+        print(json.dumps(t))
+    else:
+        sys.exit(1)
 elif cmd == "wait":
     parent = args[-1] if args else "t1"
     print(json.dumps({"terminal": parent, "ended": True, "reason": "children", "children": []}))
@@ -1418,6 +1439,322 @@ while True:
         # Either not backed up as regular file from outside target, or symlink itself copied without dereferencing outside target
         if backup_file.exists():
             self.assertTrue(backup_file.is_symlink())
+
+    def test_non_git_directory_ro_lifecycle_and_central_storage(self):
+        plain = self.home / "plain-workspace"
+        plain.mkdir()
+        (plain / "notes.txt").write_text("hello world\n", encoding="utf-8")
+        other = self.home / "other-plain"
+        other.mkdir()
+
+        # 1) Non-existent directory fails cleanly instead of silently creating state
+        missing = self._cli("fleet", "list", "--project", str(self.home / "no-such-dir"), "--json")
+        self.assertNotEqual(missing.returncode, 0)
+
+        # 2) `:rw:` workers are rejected in non-Git directories
+        rw_fail = self._cli(
+            "fleet", "dispatch", "--project", str(plain), "--backend", "pty",
+            "--goal", "Try rw outside git", "--worker", "w1:codex:rw:edit file", "--json",
+        )
+        self.assertNotEqual(rw_fail.returncode, 0)
+        self.assertIn("git", (rw_fail.stdout + rw_fail.stderr).lower())
+
+        # 3) Full `:ro:` lifecycle in non-Git directory using real PtyBackend (zero hc/tmux)
+        non_git_stub_bin = self.home / "non_git_stubs"
+        non_git_stub_bin.mkdir(exist_ok=True)
+        py_exec = sys.executable
+        codex = non_git_stub_bin / "codex"
+        codex.write_text(
+            f"#!{py_exec}\n"
+            "import json, pathlib, re, select, sys, time\n"
+            "sys.stdout.write('\\x1b]7501;state=idle:app=codex\\x1b\\\\\\n❯ '); sys.stdout.flush()\n"
+            "lines = []\n"
+            "while True:\n"
+            "    ln = sys.stdin.readline()\n"
+            "    if not ln: sys.exit(0)\n"
+            "    lines.append(ln)\n"
+            "    if '.done.json' in ''.join(lines):\n"
+            "        while select.select([sys.stdin], [], [], 0.15)[0]: lines.append(sys.stdin.readline())\n"
+            "        break\n"
+            "txt = ''.join(lines)\n"
+            "m_r = re.search(r'to:\\s*`([^`]+)`', txt)\n"
+            "m_d = re.search(r'([/A-Za-z0-9_.-]+\\.done\\.json)', txt)\n"
+            "if m_r:\n"
+            "    rp = pathlib.Path(m_r.group(1)); rp.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    rp.write_text(f'Plain report in {pathlib.Path.cwd()}\\n', encoding='utf-8')\n"
+            "if m_d:\n"
+            "    dp = pathlib.Path(m_d.group(1)); dp.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    dp.write_text(json.dumps({'status': 'done', 'summary': 'plain-ro ok'}), encoding='utf-8')\n"
+            "sys.stdout.write('\\x1b]7501;state=idle:app=codex\\x1b\\\\\\n❯ '); sys.stdout.flush()\n"
+            "while True:\n"
+            "    ln = sys.stdin.readline()\n"
+            "    if not ln: break\n"
+            "    if ln.strip():\n"
+            "        if m_r: pathlib.Path(m_r.group(1)).write_text('Followup ok\\n', encoding='utf-8')\n"
+            "        sys.stdout.write('\\x1b]7501;state=idle:app=codex\\x1b\\\\\\n❯ '); sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        codex.chmod(0o755)
+        pty_env = {"PATH": f"{non_git_stub_bin}:/usr/bin:/bin", "BATON_HC_BIN": "", "BATON_TMUX_BIN": ""}
+
+        disp = self._cli(
+            "fleet", "dispatch", "--project", str(plain), "--backend", "pty",
+            "--goal", "Audit non-git folder", "--worker", "auditor:codex:ro:Summarize notes.txt", "--json",
+            extra_env=pty_env,
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf = json.loads(disp.stdout)
+        self.assertFalse(mf.get("is_git"))
+        self.assertEqual(pathlib.Path(mf["project"]).resolve(), plain.resolve())
+        # Option 1A: non-git workspace must NOT be polluted with `.agent-baton/`!
+        self.assertFalse((plain / ".agent-baton").exists())
+        self.assertTrue(pathlib.Path(mf["brief_path"]).is_relative_to(self.home / ".agent-baton" / "non-git-fleets"))
+        # attach_cmd must preserve `--project <plain>` rather than mangling rdir.parent.parent.parent!
+        self.assertIn(str(plain), mf["workers"][0]["attach_cmd"])
+        self.assertNotIn("non-git-fleets", mf["workers"][0]["attach_cmd"])
+
+        # Namespace isolation across different non-git folders
+        listed_plain = json.loads(self._cli("fleet", "list", "--project", str(plain), "--json").stdout)
+        self.assertEqual(len(listed_plain), 1)
+        self.assertEqual(listed_plain[0]["run_id"], mf["run_id"])
+        listed_other = json.loads(self._cli("fleet", "list", "--project", str(other), "--json").stdout)
+        self.assertEqual(listed_other, [])
+
+        w_res = json.loads(self._cli("fleet", "wait", "--project", str(plain), "--timeout", "15", "--json").stdout)
+        self.assertTrue(w_res["all_settled"])
+
+        col_txt = self._cli("fleet", "collect", "--project", str(plain))
+        self.assertEqual(col_txt.returncode, 0, col_txt.stderr)
+        # Non-git collect must NOT emit bogus "unexpected main-workspace changes" warning!
+        self.assertNotIn("WARNING: unexpected main-workspace changes", col_txt.stdout)
+        self.assertIn("Plain report", col_txt.stdout)
+
+        s_res = self._cli("fleet", "send", "--project", str(plain), "auditor", "check detail", "--json")
+        self.assertEqual(s_res.returncode, 0, s_res.stdout + s_res.stderr)
+
+        app_fail = self._cli("fleet", "apply", "--project", str(plain), "--pick", "auditor", "--json")
+        self.assertNotEqual(app_fail.returncode, 0)
+
+        cln = self._cli("fleet", "clean", "--project", str(plain), "--purge", "--json")
+        self.assertEqual(cln.returncode, 0, cln.stdout + cln.stderr)
+        self.assertEqual(json.loads(self._cli("fleet", "list", "--project", str(plain), "--json").stdout), [])
+
+        # Edge case: dispatching inside HOME (`self.home`) keeps separate non-git storage too
+        disp_home = self._cli(
+            "fleet", "dispatch", "--project", str(self.home), "--backend", "pty",
+            "--goal", "Home dir ro check", "--worker", "auditor:codex:ro:Check home", "--json",
+            extra_env=pty_env,
+        )
+        self.assertEqual(disp_home.returncode, 0, disp_home.stdout + disp_home.stderr)
+        mf_home = json.loads(disp_home.stdout)
+        self.assertTrue(pathlib.Path(mf_home["brief_path"]).is_relative_to(self.home / ".agent-baton" / "non-git-fleets"))
+        self._cli("fleet", "clean", "--project", str(self.home), "--purge", "--json")
+
+    def test_herdr_a1_visible_tab_split_by_default_bg_opt_out_and_fallback(self):
+        fake_hc = self.home / "fake_hc_herdr.py"
+        fake_hc.write_text(FAKE_HC_SCRIPT, encoding="utf-8")
+        fake_hc.chmod(0o755)
+        hc_state_file = self.home / "hc_state_herdr.json"
+        tpl_dir = self.home / "hc_tpl_herdr"
+        tpl_dir.mkdir(exist_ok=True)
+        fake_herdr = self.home / "fake_herdr_app.py"
+        herdr_state = self.home / "herdr_state.json"
+        fake_herdr.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "st_path = pathlib.Path(os.environ['FAKE_HERDR_STATE'])\n"
+            "hc_path = pathlib.Path(os.environ['FAKE_HC_STATE'])\n"
+            "st = json.loads(st_path.read_text('utf-8')) if st_path.exists() else {'calls': [], 'fail_keep': False, 'active_space': 'sp_main', 'active_tab': 'tb_main'}\n"
+            "args = sys.argv[1:]\n"
+            "st['calls'].append(args)\n"
+            "st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
+            "if args == ['status']:\n"
+            "    print(json.dumps({'space': st['active_space'], 'tab': st['active_tab'], 'focused_pane': 'p_main', 'agent': 't_caller'}))\n"
+            "    sys.exit(0)\n"
+            "if args == ['ls']:\n"
+            "    hc = json.loads(hc_path.read_text('utf-8')) if hc_path.exists() else {'terms': {}}\n"
+            "    tabs = [{'id': st['active_tab'], 'name': '1', 'active': True, 'terminals': [{'terminal': 't_caller', 'pane': 'p_main'}]}]\n"
+            "    for addr, info in hc.get('terms', {}).items():\n"
+            "        tb_id = (info.get('labels') or {}).get('herdr.tab')\n"
+            "        if (info.get('labels') or {}).get('herdr.space') == st['active_space'] and tb_id:\n"
+            "            tabs.append({'id': tb_id, 'name': 'fleet', 'active': False, 'terminals': [{'terminal': addr, 'pane': f'p_{addr}'}]})\n"
+            "    print(json.dumps({'spaces': [{'id': st['active_space'], 'name': 'repo', 'folder': os.getcwd(), 'active': True, 'tabs': tabs}]}))\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['do', 'terminal.keep'] and st.get('fail_keep'):\n"
+            "    print(json.dumps({'error': 'cannot keep headless child'}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+        fake_herdr.chmod(0o755)
+        env_herdr = {
+            "BATON_HC_BIN": str(fake_hc),
+            "FAKE_HC_STATE": str(hc_state_file),
+            "BATON_HC_TEMPLATES_DIR": str(tpl_dir),
+            "BATON_HERDR_APP_BIN": str(fake_herdr),
+            "FAKE_HERDR_STATE": str(herdr_state),
+        }
+
+        # 1) A1 default (HC_TERMINAL_ID unset, Herdr running): worker 0 creates dedicated tab (`herdr.tab`),
+        #    workers 1..2 split `right` then `down` via `terminal.keep`, NEVER calls broken `pane.split` with terminal!
+        disp = self._cli(
+            "fleet", "dispatch",
+            "--goal", "Visible A1 fleet test",
+            "--worker", "w1:codex:ro:scan 1",
+            "--worker", "w2:agy:ro:scan 2",
+            "--worker", "w3:grok:ro:scan 3",
+            "--json",
+            extra_env=env_herdr,
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        hc_st = json.loads(hc_state_file.read_text("utf-8"))
+        hs_st = json.loads(herdr_state.read_text("utf-8"))
+        t_addrs = [w["terminal"] for w in json.loads(disp.stdout)["workers"]]
+        t0_labels = hc_st["terms"][t_addrs[0]]["labels"]
+        self.assertEqual(t0_labels.get("herdr.space"), "sp_main")
+        self.assertTrue(t0_labels.get("herdr.tab"), "Worker 0 must get dedicated herdr.tab label in A1")
+
+        do_calls = [c for c in hs_st["calls"] if c and c[0] == "do"]
+        self.assertFalse(any(c[1] == "pane.split" for c in do_calls), f"broken pane.split must never be called: {do_calls}")
+        self.assertTrue(any(c[1] == "tab.rename" for c in do_calls), f"expected tab.rename: {do_calls}")
+        self.assertTrue(any(c[1] == "tab.select" for c in do_calls), f"expected tab.select: {do_calls}")
+        keep_calls = [(c[1], json.loads(c[2])) for c in do_calls if c[1] == "terminal.keep"]
+        self.assertEqual([(p["terminal"], p["place"]) for _, p in keep_calls], [(t_addrs[1], "right"), (t_addrs[2], "down")])
+        self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+
+        # 2) `--bg` suppresses ALL Herdr GUI actions & space/tab labels
+        herdr_state.unlink()
+        hc_state_file.unlink()
+        disp_bg = self._cli(
+            "fleet", "dispatch", "--bg",
+            "--goal", "Hidden background test",
+            "--worker", "w1:codex:ro:scan 1", "--worker", "w2:agy:ro:scan 2",
+            "--json",
+            extra_env=env_herdr,
+        )
+        self.assertEqual(disp_bg.returncode, 0, disp_bg.stdout + disp_bg.stderr)
+        hc_bg = json.loads(hc_state_file.read_text("utf-8"))
+        for w in json.loads(disp_bg.stdout)["workers"]:
+            labels = hc_bg["terms"][w["terminal"]].get("labels", {})
+            self.assertNotIn("herdr.space", labels)
+            self.assertNotIn("herdr.tab", labels)
+        if herdr_state.exists():
+            hs_bg = json.loads(herdr_state.read_text("utf-8"))
+            self.assertEqual([c for c in hs_bg["calls"] if c and c[0] == "do"], [])
+        self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+
+        # 3) Explicit `--split` keeps workers beside focused pane without creating a dedicated tab label
+        herdr_state.unlink(missing_ok=True)
+        hc_state_file.unlink(missing_ok=True)
+        disp_sp = self._cli(
+            "fleet", "dispatch", "--split",
+            "--goal", "Explicit split test",
+            "--worker", "w1:codex:ro:scan 1", "--worker", "w2:agy:ro:scan 2",
+            "--json",
+            extra_env=env_herdr,
+        )
+        self.assertEqual(disp_sp.returncode, 0, disp_sp.stdout + disp_sp.stderr)
+        hc_sp = json.loads(hc_state_file.read_text("utf-8"))
+        hs_sp = json.loads(herdr_state.read_text("utf-8"))
+        sp_addrs = [w["terminal"] for w in json.loads(disp_sp.stdout)["workers"]]
+        self.assertNotIn("herdr.tab", hc_sp["terms"][sp_addrs[0]].get("labels", {}))
+        sp_keep = [(c[1], json.loads(c[2])) for c in hs_sp["calls"] if c[:2] == ["do", "terminal.keep"]]
+        self.assertEqual([(p["terminal"], p["place"]) for _, p in sp_keep], [(sp_addrs[0], "right"), (sp_addrs[1], "down")])
+        self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+
+        # 4) Fallback when `terminal.keep` fails: labels remaining worker with `herdr.space` + `hc keep`
+        herdr_state.write_text(json.dumps({"calls": [], "fail_keep": True, "active_space": "sp_main", "active_tab": "tb_main"}), "utf-8")
+        hc_state_file.unlink()
+        disp_fb = self._cli(
+            "fleet", "dispatch",
+            "--goal", "Fallback label test",
+            "--worker", "w1:codex:ro:scan 1", "--worker", "w2:agy:ro:scan 2",
+            "--json",
+            extra_env=env_herdr,
+        )
+        self.assertEqual(disp_fb.returncode, 0, disp_fb.stdout + disp_fb.stderr)
+        hc_fb = json.loads(hc_state_file.read_text("utf-8"))
+        w2_addr = json.loads(disp_fb.stdout)["workers"][1]["terminal"]
+        self.assertEqual(hc_fb["terms"][w2_addr]["labels"].get("herdr.space"), "sp_main")
+        self.assertTrue(hc_fb["terms"][w2_addr].get("keep"))
+        self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+
+    def test_tmux_default_visible_in_tmux_and_bg_opt_out(self):
+        from unittest import mock
+        import shutil
+        tmux_bin = shutil.which("tmux")
+        if not tmux_bin:
+            self.skipTest("tmux not installed")
+        sock = f"baton-vis-{os.getpid()}"
+        env = dict(
+            self.env,
+            PATH=f"{self.home}:{os.environ.get('PATH', '')}",
+            BATON_HC_BIN="",
+            BATON_TMUX_SOCKET=sock,
+            BATON_TMUX_BIN=tmux_bin,
+        )
+        # Stub codex/agy
+        stub = self.home / "vis_stubs"
+        stub.mkdir()
+        for nm in ("codex", "agy"):
+            p = stub / nm
+            p.write_text(
+                f"#!/usr/bin/env python3\n"
+                f"import sys, time\n"
+                f"sys.stdout.write('\\x1b]7501;state=idle:app={nm}\\x1b\\\\\\n❯ '); sys.stdout.flush()\n"
+                f"time.sleep(20)\n",
+                encoding="utf-8",
+            )
+            p.chmod(0o755)
+        env["PATH"] = f"{stub}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+        try:
+            parent_out = subprocess.run(
+                [tmux_bin, "-L", sock, "new-session", "-d", "-s", "main-ui", "-c", str(self.repo),
+                 "-x", "220", "-y", "60", "-P", "-F", "#{session_name}|#{pane_id}", "sleep 60"],
+                capture_output=True, text=True, check=True, env=env,
+            ).stdout.strip()
+            _, parent_pane = parent_out.split("|")
+            in_tmux_env = dict(env, TMUX=f"/tmp/tmux-{os.getuid()}/{sock},1,0", TMUX_PANE=parent_pane)
+
+            # Without --split or --bg inside $TMUX -> opens visible split panes by default!
+            disp_vis = subprocess.run(
+                [str(CLI), "fleet", "dispatch", "--backend", "tmux", "--goal", "Tmux auto visible",
+                 "--worker", "w1:codex:ro:check", "--worker", "w2:agy:ro:check", "--json"],
+                cwd=self.repo, env=in_tmux_env, capture_output=True, text=True,
+            )
+            self.assertEqual(disp_vis.returncode, 0, disp_vis.stdout + disp_vis.stderr)
+            mf_vis = json.loads(disp_vis.stdout)
+            self.assertEqual([w["tmux_kind"] for w in mf_vis["workers"]], ["pane", "pane"])
+            subprocess.run([str(CLI), "fleet", "clean", "--purge", "--json"], cwd=self.repo, env=in_tmux_env, capture_output=True)
+
+            # With --bg inside $TMUX -> detached background sessions!
+            disp_bg = subprocess.run(
+                [str(CLI), "fleet", "dispatch", "--backend", "tmux", "--bg", "--goal", "Tmux bg override",
+                 "--worker", "w1:codex:ro:check", "--json"],
+                cwd=self.repo, env=in_tmux_env, capture_output=True, text=True,
+            )
+            self.assertEqual(disp_bg.returncode, 0, disp_bg.stdout + disp_bg.stderr)
+            mf_bg = json.loads(disp_bg.stdout)
+            self.assertEqual(mf_bg["workers"][0]["tmux_kind"], "session")
+            subprocess.run([str(CLI), "fleet", "clean", "--purge", "--json"], cwd=self.repo, env=in_tmux_env, capture_output=True)
+
+            # Check B1 `--open` on FleetManager with mocked OS terminal launcher
+            with mock.patch.dict(os.environ, in_tmux_env, clear=True):
+                with mock.patch("baton_fleet._open_macos_terminal_commands") as m_open:
+                    fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+                    mf_no_open = fm.dispatch(self.repo, backend="pty", goal="B1 default", worker_specs=["w1:codex:ro:ok"], open_window=False)
+                    self.assertEqual(m_open.call_count, 0)
+                    fm.clean(self.repo, mf_no_open["run_id"], purge_reports=True)
+
+                    mf_open = fm.dispatch(self.repo, backend="pty", goal="B1 --open", worker_specs=["w1:codex:ro:ok"], open_window=True)
+                    self.assertEqual(m_open.call_count, 1)
+                    cmds_arg = m_open.call_args[0][0]
+                    self.assertEqual(len(cmds_arg), 1)
+                    self.assertIn("baton fleet attach", cmds_arg[0])
+                    fm.clean(self.repo, mf_open["run_id"], purge_reports=True)
+        finally:
+            subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True)
 
 
 if __name__ == "__main__":

@@ -547,7 +547,7 @@ def main(argv: List[str] = None) -> int:
     fl = sub.add_parser("fleet", help="multi-CLI orchestration & context linking over hc, tmux, or zero-dep pty")
     fl_sub = fl.add_subparsers(dest="fleet_cmd", required=True)
 
-    x = fl_sub.add_parser("dispatch", help="fan out multiple heterogeneous CLI workers in background PTYs (hc, tmux, or pty)")
+    x = fl_sub.add_parser("dispatch", help="fan out multiple heterogeneous CLI workers (visible panes in Herdr/tmux by default, or background PTYs with --bg)")
     add_project_arg(x)
     x.add_argument("--goal", required=True, type=summary_arg, help="overall mission goal shared across all workers")
     x.add_argument("--worker", action="append", default=[], required=True, help="'<cli>:<ro|rw>:<task>' or '<name>:<cli>:<ro|rw>:<task>' (repeatable)")
@@ -556,7 +556,9 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--isolation", choices=["auto", "cow", "worktree"], default="auto", help="sandbox isolation for ':rw:' workers (default: auto = APFS CoW cp -cR)")
     x.add_argument("--backend", choices=["auto", "hc", "tmux", "pty"], default=None, help="terminal runtime backend (default: auto = hc -> tmux -> stdlib pty)")
     x.add_argument("--on", dest="machine", help="run read-only workers on a remote hc machine (hc backend only)")
-    x.add_argument("--split", action="store_true", help="also split panes in active terminal (tmux or Herdr.app) instead of background-only PTYs")
+    x.add_argument("--split", action="store_true", help="split panes beside the focused pane inside Herdr/tmux (default in Herdr opens a dedicated fleet tab)")
+    x.add_argument("--bg", action="store_true", help="keep workers in hidden background PTYs without opening visible panes or tabs")
+    x.add_argument("--open", dest="open_window", action="store_true", help="open attach tabs in Terminal.app / iTerm2 on macOS when running outside Herdr/tmux")
     x.add_argument("--tool", default="fleet", type=canon_tool_name)
     x.add_argument("--json", action="store_true")
 
@@ -601,7 +603,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--purge", action="store_true", help="also delete saved brief.md and worker markdown reports")
     x.add_argument("--json", action="store_true")
 
-    x = fl_sub.add_parser("list", help="list recent fleet runs in this project")
+    x = fl_sub.add_parser("list", help="list recent fleet runs for a project or directory")
     add_project_arg(x)
     x.add_argument("--limit", type=int, default=15)
     x.add_argument("--json", action="store_true")
@@ -1265,7 +1267,9 @@ def main(argv: List[str] = None) -> int:
                     isolation=args.isolation,
                     backend=args.backend,
                     machine=args.machine,
-                    split=args.split,
+                    split=True if args.split else None,
+                    bg=args.bg,
+                    open_window=args.open_window,
                     tool=args.tool,
                 )
                 if args.json:
@@ -1296,7 +1300,7 @@ def main(argv: List[str] = None) -> int:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
                     print(f"# Fleet Summary: {res['run_id']} — {res['goal']}")
-                    if not res["ro_workspace_clean"]:
+                    if res.get("ro_workspace_clean") is False:
                         print(f"WARNING: unexpected main-workspace changes detected: {res['ro_unexpected_edits']}")
                     for w in res["workers"]:
                         print(f"\n## {w['name']} [{w['agent']}:{w['mode']}] (terminal={w['terminal']}, status={w['status']}, source={w['source']})")

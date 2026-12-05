@@ -381,6 +381,122 @@ def find_tmux_bin() -> str:
     raise FileNotFoundError("cannot find `tmux` in PATH or standard install paths")
 
 
+def find_herdr_app_bin() -> Optional[str]:
+    override = os.environ.get("BATON_HERDR_APP_BIN")
+    if override is not None:
+        val = override.strip()
+        return val if val else None
+    if os.environ.get("BATON_TEST") == "1":
+        return None
+    found = shutil.which("herdr-app")
+    if found:
+        return found
+    fallback = pathlib.Path.home() / ".local" / "bin" / "herdr-app"
+    if fallback.exists():
+        return str(fallback)
+    return None
+
+
+def _query_herdr_status(herdr_bin: str, timeout: float = 3.0) -> Optional[Dict[str, Any]]:
+    try:
+        res = subprocess.run([herdr_bin, "status"], capture_output=True, text=True, timeout=timeout)
+        if res.returncode != 0:
+            return None
+        data = json.loads((res.stdout or "").strip() or "{}")
+        if isinstance(data, dict) and data.get("space"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _query_herdr_spaces(herdr_bin: str, timeout: float = 3.0) -> List[Dict[str, Any]]:
+    try:
+        res = subprocess.run([herdr_bin, "ls"], capture_output=True, text=True, timeout=timeout)
+        if res.returncode != 0:
+            return []
+        data = json.loads((res.stdout or "").strip() or "{}")
+        spaces = data.get("spaces")
+        return spaces if isinstance(spaces, list) else []
+    except Exception:
+        return []
+
+
+def _pick_herdr_space(herdr_bin: str, status: Dict[str, Any], project: pathlib.Path) -> str:
+    caller_tid = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+    spaces = _query_herdr_spaces(herdr_bin)
+    if caller_tid:
+        for sp in spaces:
+            for tb in sp.get("tabs") or []:
+                for term in tb.get("terminals") or []:
+                    if term.get("terminal") == caller_tid and sp.get("id"):
+                        return str(sp["id"])
+    proj_resolved = project.resolve()
+    active_id = str(status["space"])
+    matched_id: Optional[str] = None
+    for sp in spaces:
+        folder_s = sp.get("folder")
+        sp_id = sp.get("id")
+        if not folder_s or not sp_id:
+            continue
+        try:
+            sp_dir = pathlib.Path(folder_s).expanduser().resolve()
+        except Exception:
+            continue
+        if proj_resolved == sp_dir or proj_resolved.is_relative_to(sp_dir):
+            if str(sp_id) == active_id:
+                return active_id
+            if matched_id is None:
+                matched_id = str(sp_id)
+    return matched_id or active_id
+
+
+def _open_macos_terminal_commands(commands: Sequence[str], *, title: str = "Baton Fleet") -> bool:
+    """Open visible macOS Terminal.app or iTerm2 tabs for worker attach commands (`--open`)."""
+    cmds = [c for c in commands if c]
+    if sys.platform != "darwin" or not cmds or os.environ.get("BATON_TEST") == "1":
+        return False
+    osascript = shutil.which("osascript")
+    if not osascript:
+        return False
+    term_prog = (os.environ.get("TERM_PROGRAM") or "").lower()
+    if "iterm" in term_prog:
+        script = "\n".join([
+            "on run argv",
+            '  tell application "iTerm"',
+            "    activate",
+            "    if (count of windows) = 0 then",
+            "      create window with default profile command (item 1 of argv)",
+            "      set startIdx to 2",
+            "    else",
+            "      set startIdx to 1",
+            "    end if",
+            "    repeat with i from startIdx to (count of argv)",
+            "      tell current window",
+            "        create tab with default profile command (item i of argv)",
+            "      end tell",
+            "    end repeat",
+            "  end tell",
+            "end run",
+        ])
+    else:
+        script = "\n".join([
+            "on run argv",
+            '  tell application "Terminal"',
+            "    activate",
+            "    repeat with cmdText in argv",
+            "      do script (contents of cmdText)",
+            "    end repeat",
+            "  end tell",
+            "end run",
+        ])
+    try:
+        res = subprocess.run([osascript, "-e", script, *cmds], capture_output=True, text=True, timeout=8)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def _hc_server_healthy(timeout: float = 3.0) -> bool:
     try:
         hc = find_hc_bin()
@@ -1412,6 +1528,9 @@ class FleetBackend(Protocol):
         workers_dir: pathlib.Path,
         report_path: pathlib.Path,
         done_path: pathlib.Path,
+        project: Optional[pathlib.Path] = None,
+        ui_ctx: Optional[Dict[str, Any]] = None,
+        worker_index: int = 0,
     ) -> Dict[str, Any]: ...
     def inspect_boot(self, worker: Dict[str, Any]) -> Dict[str, Any]: ...
     def inspect_worker(self, worker: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -1465,6 +1584,135 @@ class HcBackend:
         ])
         return str(coord_info.get("address") or coord_name), True
 
+    def _herdr_do(
+        self,
+        herdr_bin: str,
+        cmd: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 5.0,
+    ) -> Tuple[bool, Any]:
+        argv = [herdr_bin, "do", cmd]
+        if payload is not None:
+            argv.append(json.dumps(payload))
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+            raw = (res.stdout or "").strip()
+            parsed: Any = {}
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError:
+                    parsed = {"raw": raw}
+            return res.returncode == 0, parsed
+        except Exception as exc:
+            return False, {"error": str(exc)}
+
+    def prepare_ui(
+        self,
+        project: pathlib.Path,
+        short_tok: str,
+        *,
+        machine: Optional[str],
+        visible: bool,
+        explicit_split: bool,
+    ) -> Dict[str, Any]:
+        if not visible or machine:
+            return {"active": False}
+        herdr_bin = find_herdr_app_bin()
+        if not herdr_bin:
+            return {"active": False}
+        hstatus = _query_herdr_status(herdr_bin)
+        if not hstatus:
+            return {"active": False}
+        space_id = _pick_herdr_space(herdr_bin, hstatus, project)
+        return {
+            "active": True,
+            "herdr_bin": herdr_bin,
+            "space_id": space_id,
+            "fleet_tab_id": None if explicit_split else f"tb-bf-{short_tok}",
+            "explicit_split": explicit_split,
+            "prev_pane": hstatus.get("focused_pane"),
+            "prev_tab": hstatus.get("tab"),
+            "placed": [],
+        }
+
+    def arrange_ui(
+        self,
+        ui_ctx: Optional[Dict[str, Any]],
+        launched: Sequence[Dict[str, Any]],
+        short_tok: str,
+    ) -> int:
+        if not ui_ctx or not ui_ctx.get("active") or not launched:
+            return 0
+        herdr_bin = ui_ctx["herdr_bin"]
+        space_id = ui_ctx["space_id"]
+        placed: List[str] = ui_ctx.setdefault("placed", [])
+        explicit_split = bool(ui_ctx.get("explicit_split"))
+
+        if not explicit_split:
+            fleet_tab_id = str(ui_ctx["fleet_tab_id"])
+            w0_addr = launched[0]["terminal"]
+            actual_tab_id = fleet_tab_id
+            deadline = time.monotonic() + 1.5
+            found_w0 = False
+            while time.monotonic() < deadline:
+                for sp in _query_herdr_spaces(herdr_bin):
+                    for tb in sp.get("tabs") or []:
+                        if tb.get("id") == fleet_tab_id or any(t.get("terminal") == w0_addr for t in (tb.get("terminals") or [])):
+                            if tb.get("id"):
+                                actual_tab_id = str(tb["id"])
+                            found_w0 = True
+                            break
+                    if found_w0:
+                        break
+                if found_w0:
+                    break
+                time.sleep(0.1)
+
+            self._herdr_do(herdr_bin, "tab.rename", {"id": actual_tab_id, "name": f"fleet:{short_tok}"})
+            self._herdr_do(herdr_bin, "tab.select", {"id": actual_tab_id})
+            self._herdr_do(herdr_bin, "pane.focus", {"terminal": w0_addr})
+            placed.append(w0_addr)
+            ui_ctx["actual_tab_id"] = actual_tab_id
+            rest_workers = list(enumerate(launched[1:], 1))
+        else:
+            rest_workers = list(enumerate(launched, 0))
+
+        for idx, w in rest_workers:
+            w_addr = w["terminal"]
+            if explicit_split:
+                if idx == 0:
+                    if ui_ctx.get("prev_pane"):
+                        self._herdr_do(herdr_bin, "pane.focus", {"pane": str(ui_ctx["prev_pane"])})
+                    place = "right"
+                else:
+                    if placed:
+                        self._herdr_do(herdr_bin, "pane.focus", {"terminal": placed[-1]})
+                    place = "down" if idx % 2 == 1 else "right"
+            else:
+                if idx == 1:
+                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": launched[0]["terminal"]})
+                    place = "right"
+                elif idx == 2:
+                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": launched[1]["terminal"]})
+                    place = "down"
+                elif idx == 3:
+                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": launched[0]["terminal"]})
+                    place = "down"
+                else:
+                    anchor = placed[(idx - 1) % len(placed)] if placed else launched[0]["terminal"]
+                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": anchor})
+                    place = "right" if idx % 2 == 0 else "down"
+
+            ok, _ = self._herdr_do(herdr_bin, "terminal.keep", {"terminal": w_addr, "place": place})
+            if ok:
+                placed.append(w_addr)
+            else:
+                self._hc_json(["label", w_addr, f"herdr.space={space_id}"], timeout=5, check=False)
+                self._hc_json(["keep", w_addr], timeout=5, check=False)
+                placed.append(w_addr)
+        return len(placed)
+
     def spawn_worker(
         self,
         *,
@@ -1481,16 +1729,24 @@ class HcBackend:
         workers_dir: pathlib.Path,
         report_path: pathlib.Path,
         done_path: pathlib.Path,
+        project: Optional[pathlib.Path] = None,
+        ui_ctx: Optional[Dict[str, Any]] = None,
+        worker_index: int = 0,
     ) -> Dict[str, Any]:
         hc_term_name = sanitize_slug(f"bf-{short_tok}-{worker['name']}", max_len=30)
         run_cmd = [
-            "run", "--bg", "--parent", parent_addr,
+            "run", "--bg", "--keep", "--parent", parent_addr,
             "--name", hc_term_name,
             "--label", f"baton_fleet={run_id}",
             "--label", f"baton_worker={worker['name']}",
             "--label", f"baton_mode={worker['mode']}",
-            "--cwd", str(work_cwd),
         ]
+        if ui_ctx and ui_ctx.get("active") and not ui_ctx.get("explicit_split") and worker_index == 0:
+            run_cmd.extend([
+                "--label", f"herdr.space={ui_ctx['space_id']}",
+                "--label", f"herdr.tab={ui_ctx['fleet_tab_id']}",
+            ])
+        run_cmd.extend(["--cwd", str(work_cwd)])
         if owned_coord:
             run_cmd.append("--no-notify")
         if machine:
@@ -1499,12 +1755,6 @@ class HcBackend:
 
         info = self._hc_json(run_cmd, timeout=20)
         term_addr = str(info.get("address") or hc_term_name)
-
-        if split and shutil.which("herdr-app"):
-            subprocess.run(
-                ["herdr-app", "do", "pane.split", json.dumps({"direction": "right", "terminal": term_addr})],
-                capture_output=True, text=True, timeout=5,
-            )
 
         return {
             "hc_name": hc_term_name,
@@ -1663,6 +1913,9 @@ class TmuxBackend:
         workers_dir: pathlib.Path,
         report_path: pathlib.Path,
         done_path: pathlib.Path,
+        project: Optional[pathlib.Path] = None,
+        ui_ctx: Optional[Dict[str, Any]] = None,
+        worker_index: int = 0,
     ) -> Dict[str, Any]:
         logs_dir = rdir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -1679,11 +1932,24 @@ class TmuxBackend:
             *cmd_argv,
         ]
         sess_name = sanitize_slug(f"bf-{short_tok}-{worker['name']}", max_len=30)
-        in_tmux = bool((os.environ.get("TMUX") or "").strip())
+        tmux_env = (os.environ.get("TMUX") or "").strip()
+        in_tmux = False
+        if tmux_env:
+            sock = (os.environ.get("BATON_TMUX_SOCKET") or "").strip()
+            if sock:
+                in_tmux = pathlib.Path(tmux_env.split(",", 1)[0]).name == sock
+            else:
+                in_tmux = True
 
         if split and in_tmux:
-            split_args = ["split-window", "-h", "-d"]
-            tpane = (os.environ.get("TMUX_PANE") or "").strip()
+            prev_pane = ui_ctx.get("last_pane") if ui_ctx else None
+            if worker_index >= 1 and prev_pane:
+                flag = "-v" if worker_index % 2 == 1 else "-h"
+                tpane = str(prev_pane)
+            else:
+                flag = "-h"
+                tpane = (os.environ.get("TMUX_PANE") or "").strip()
+            split_args = ["split-window", flag, "-d"]
             if tpane:
                 split_args.extend(["-t", tpane])
             split_args.extend(["-c", str(work_cwd), "-P", "-F", "#{session_name}|#{pane_id}", "sleep 30"])
@@ -1692,6 +1958,8 @@ class TmuxBackend:
             tmux_kind = "pane"
             term_addr = pane_id
             attach_cmd = f"tmux select-pane -t {shlex.quote(pane_id)}"
+            if ui_ctx is not None:
+                ui_ctx["last_pane"] = pane_id
         else:
             created = self._tmux([
                 "new-session", "-d", "-s", sess_name, "-c", str(work_cwd),
@@ -1896,6 +2164,9 @@ class PtyBackend:
         workers_dir: pathlib.Path,
         report_path: pathlib.Path,
         done_path: pathlib.Path,
+        project: Optional[pathlib.Path] = None,
+        ui_ctx: Optional[Dict[str, Any]] = None,
+        worker_index: int = 0,
     ) -> Dict[str, Any]:
         pty_dir = rdir / "pty" / worker["name"]
         pty_dir.mkdir(parents=True, exist_ok=True)
@@ -1964,7 +2235,7 @@ class PtyBackend:
         self._spawned_procs[str(sock_path)] = holder
 
         term_id = f"pty-{short_tok}-{worker['name']}"
-        proj_root = rdir.parent.parent.parent
+        proj_root = project if project is not None else rdir.parent.parent.parent
         attach_cmd = (
             f"baton fleet attach --project {shlex.quote(str(proj_root))} "
             f"{shlex.quote(worker['name'])} --run-id {shlex.quote(run_id)}"
@@ -2254,37 +2525,66 @@ class FleetManager:
     def __init__(self, store: Store) -> None:
         self.store = store
 
-    def _fleets_dir(self, project: pathlib.Path) -> pathlib.Path:
-        return project / ".agent-baton" / "fleets"
+    def _resolve_workspace(self, project: pathlib.Path) -> Tuple[pathlib.Path, bool]:
+        raw = pathlib.Path(project).expanduser()
+        if not raw.exists():
+            raise FileNotFoundError(f"project directory does not exist: {raw}")
+        if not raw.is_dir():
+            raise ValueError(f"project path is not a directory: {raw}")
+        try:
+            return self.store.project_root(raw), True
+        except ValueError:
+            return raw.resolve(), False
 
-    def _run_dir(self, project: pathlib.Path, run_id: str) -> pathlib.Path:
+    @staticmethod
+    def _is_git_root(project: pathlib.Path) -> bool:
+        p = pathlib.Path(project).expanduser().resolve()
+        res = subprocess.run(["git", "-C", str(p), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        return res.returncode == 0
+
+    def _non_git_fleets_dir(self, project: pathlib.Path) -> pathlib.Path:
+        resolved = pathlib.Path(project).expanduser().resolve()
+        slug = sanitize_slug(resolved.name or "root", max_len=24)
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:8]
+        return self.store.root / "non-git-fleets" / f"{slug}-{digest}"
+
+    def _fleets_dir(self, project: pathlib.Path, *, is_git: Optional[bool] = None) -> pathlib.Path:
+        if is_git is None:
+            is_git = self._is_git_root(project)
+        if is_git:
+            return project / ".agent-baton" / "fleets"
+        return self._non_git_fleets_dir(project)
+
+    def _run_dir(self, project: pathlib.Path, run_id: str, *, is_git: Optional[bool] = None) -> pathlib.Path:
         if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
             raise ValueError(f"invalid fleet run_id: {run_id!r}")
-        fdir = self._fleets_dir(project).resolve()
+        fdir = self._fleets_dir(project, is_git=is_git).resolve()
         rdir = (fdir / run_id).resolve()
         if not rdir.is_relative_to(fdir):
             raise ValueError(f"invalid fleet run_id: {run_id!r}")
         return rdir
 
-    def resolve_run_id(self, project: pathlib.Path, run_id: Optional[str] = None) -> str:
+    def resolve_run_id(self, project: pathlib.Path, run_id: Optional[str] = None, *, is_git: Optional[bool] = None) -> str:
         if run_id:
             return run_id.strip()
-        latest_file = self._fleets_dir(project) / "latest"
+        latest_file = self._fleets_dir(project, is_git=is_git) / "latest"
         if latest_file.is_file():
             val = latest_file.read_text(encoding="utf-8").strip()
             if val:
                 return val
         raise FileNotFoundError("no fleet run found for this project (pass <run-id> or run `baton fleet dispatch` first)")
 
-    def load_manifest(self, project: pathlib.Path, run_id: Optional[str] = None) -> Dict[str, Any]:
-        rid = self.resolve_run_id(project, run_id)
-        mpath = self._run_dir(project, rid) / "manifest.json"
+    def load_manifest(self, project: pathlib.Path, run_id: Optional[str] = None, *, is_git: Optional[bool] = None) -> Dict[str, Any]:
+        rid = self.resolve_run_id(project, run_id, is_git=is_git)
+        mpath = self._run_dir(project, rid, is_git=is_git) / "manifest.json"
         if not mpath.is_file():
             raise FileNotFoundError(f"fleet manifest not found for {rid}: {mpath}")
         return json.loads(mpath.read_text(encoding="utf-8"))
 
-    def save_manifest(self, project: pathlib.Path, manifest: Dict[str, Any]) -> pathlib.Path:
-        rdir = self._run_dir(project, manifest["run_id"])
+    def save_manifest(self, project: pathlib.Path, manifest: Dict[str, Any], *, is_git: Optional[bool] = None) -> pathlib.Path:
+        if is_git is None and "is_git" in manifest:
+            is_git = bool(manifest["is_git"])
+        rdir = self._run_dir(project, manifest["run_id"], is_git=is_git)
         rdir.mkdir(parents=True, exist_ok=True)
         return atomic_write(rdir / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
@@ -2444,15 +2744,26 @@ class FleetManager:
         context_files: Sequence[str],
         notes: Sequence[str],
         workers: Sequence[Dict[str, Any]],
+        *,
+        is_git: bool = True,
     ) -> str:
-        facts = self.store.git_facts(project)
-        memories = self.store.recall(project=project, limit=5)
+        if is_git:
+            facts = self.store.git_facts(project)
+            memories = self.store.recall(project=project, limit=5)
+            header_lines = [
+                f"- **Project Root**: `{project}`",
+                f"- **Git Branch / HEAD**: `{facts.get('branch') or 'HEAD'}` @ `{(facts.get('head') or '')[:10]}` (`{facts.get('state', 'unknown')}`)",
+            ]
+        else:
+            memories = self.store.recall(project=None, limit=5)
+            header_lines = [
+                f"- **Workspace**: `{project}` (non-git, read-only)",
+            ]
 
         lines = [
             f"# Baton Fleet Context Brief — `{run_id}`",
             "",
-            f"- **Project Root**: `{project}`",
-            f"- **Git Branch / HEAD**: `{facts.get('branch') or 'HEAD'}` @ `{(facts.get('head') or '')[:10]}` (`{facts.get('state', 'unknown')}`)",
+            *header_lines,
             f"- **Created At**: `{now_utc()}`",
             "",
             "## 1. Overall Goal",
@@ -2500,7 +2811,7 @@ class FleetManager:
         backend_name: str = "hc",
     ) -> str:
         mode_rule = (
-            "READ-ONLY MODE: Do NOT create, edit, or delete any repository files (except writing your assigned report file below)."
+            "READ-ONLY MODE: Do NOT create, edit, or delete any workspace/repository files (except writing your assigned report file below)."
             if worker["mode"] == "ro"
             else f"READ-WRITE SANDBOX MODE: You are inside an isolated sandbox `{working_dir}`. Implement the requested change, run the relevant tests to verify, and leave edits cleanly in this sandbox (do NOT git push)."
         )
@@ -2615,14 +2926,19 @@ class FleetManager:
         isolation: str = "auto",
         backend: Optional[str] = None,
         machine: Optional[str] = None,
-        split: bool = False,
+        split: Optional[bool] = None,
+        bg: bool = False,
+        open_window: bool = False,
         tool: str = "fleet",
     ) -> Dict[str, Any]:
-        project = self.store.project_root(project)
+        project, is_git = self._resolve_workspace(project)
         if not worker_specs:
             raise ValueError("at least one --worker is required")
         if isolation not in ("auto", "cow", "worktree"):
             raise ValueError(f"invalid isolation mode {isolation!r}; expected auto, cow, or worktree")
+
+        visible = (not bg) and (split is not False)
+        explicit_split = bool(split and not bg)
 
         backend_name = resolve_backend_name(backend, machine=machine)
         rt = get_backend(backend_name)
@@ -2632,6 +2948,8 @@ class FleetManager:
         seen_names: set[str] = set()
         for idx, raw_spec in enumerate(worker_specs, 1):
             w = parse_worker_spec(raw_spec, idx)
+            if w["mode"] == "rw" and not is_git:
+                raise ValueError(f"worker {w['name']!r}: ':rw:' sandboxes require a git repository ({project} is not a git repo); use ':ro:' instead")
             if w["mode"] == "rw" and machine:
                 raise ValueError(f"worker {w['name']!r}: remote `--on {machine}` only supports ':ro:' workers; local sandbox cloning cannot span machines")
             base_name = w["name"]
@@ -2643,7 +2961,7 @@ class FleetManager:
         short_tok = secrets.token_hex(2)
         ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%m%d%H%M%S")
         run_id = f"fl-{ts_slug}-{short_tok}"
-        rdir = self._run_dir(project, run_id)
+        rdir = self._run_dir(project, run_id, is_git=is_git)
         workers_dir = rdir / "workers"
         sandboxes_dir = rdir / "sandboxes"
         workers_dir.mkdir(parents=True, exist_ok=True)
@@ -2652,16 +2970,21 @@ class FleetManager:
         parent_addr = ""
         launched: List[Dict[str, Any]] = []
         created_sandboxes: List[Tuple[pathlib.Path, str]] = []
+        ui_ctx: Dict[str, Any] = (
+            rt.prepare_ui(project, short_tok, machine=machine, visible=visible, explicit_split=explicit_split)
+            if hasattr(rt, "prepare_ui")
+            else {}
+        )
 
         try:
             parent_addr, owned_coord = rt.prepare_parent(project, run_id, short_tok, ts_slug)
 
-            brief_md = self._build_brief_markdown(project, run_id, goal, context_files, notes, parsed_workers)
+            brief_md = self._build_brief_markdown(project, run_id, goal, context_files, notes, parsed_workers, is_git=is_git)
             brief_path = atomic_write(rdir / "brief.md", brief_md, mode=0o644)
-            pre_porcelain = self._porcelain_snapshot(project)
+            pre_porcelain = self._porcelain_snapshot(project) if is_git else []
 
             pending_deliveries: List[Tuple[Dict[str, Any], str]] = []
-            for w in parsed_workers:
+            for w_idx, w in enumerate(parsed_workers):
                 w_name = w["name"]
                 report_path = workers_dir / f"{w_name}.md"
                 done_path = workers_dir / f"{w_name}.done.json"
@@ -2698,11 +3021,14 @@ class FleetManager:
                     parent_addr=parent_addr,
                     owned_coord=owned_coord,
                     machine=machine,
-                    split=split,
+                    split=visible,
                     rdir=rdir,
                     workers_dir=workers_dir,
                     report_path=report_path,
                     done_path=done_path,
+                    project=project,
+                    ui_ctx=ui_ctx,
+                    worker_index=w_idx,
                 )
 
                 rec: Dict[str, Any] = {
@@ -2722,6 +3048,9 @@ class FleetManager:
                 launched.append(rec)
                 pending_deliveries.append((rec, prompt))
 
+            if hasattr(rt, "arrange_ui"):
+                rt.arrange_ui(ui_ctx, launched, short_tok)
+
             self._bootstrap_and_deliver(rt, pending_deliveries)
         except Exception:
             # Atomic rollback on mid-dispatch failure: leave zero orphan PTYs or sandboxes!
@@ -2736,10 +3065,23 @@ class FleetManager:
             shutil.rmtree(rdir, ignore_errors=True)
             raise
 
+        if open_window and not bg:
+            need_os_open = False
+            if backend_name == "pty":
+                need_os_open = True
+            elif backend_name == "tmux":
+                need_os_open = any(w.get("tmux_kind") != "pane" for w in launched)
+            elif backend_name == "hc":
+                need_os_open = not bool(ui_ctx.get("active"))
+            if need_os_open:
+                _open_macos_terminal_commands([str(w.get("attach_cmd") or "") for w in launched], title=f"fleet:{short_tok}")
+
         manifest: Dict[str, Any] = {
             "run_id": run_id,
             "backend": backend_name,
             "project": str(project),
+            "is_git": is_git,
+            "visible": visible,
             "goal": goal.strip(),
             "created_at": now_utc(),
             "status": "running",
@@ -2752,15 +3094,31 @@ class FleetManager:
             "notes": list(notes),
             "workers": launched,
         }
-        self.save_manifest(project, manifest)
-        atomic_write(self._fleets_dir(project) / "latest", run_id + "\n", mode=0o644)
+        if ui_ctx.get("actual_tab_id"):
+            manifest["herdr_tab"] = ui_ctx["actual_tab_id"]
+        self.save_manifest(project, manifest, is_git=is_git)
+        atomic_write(self._fleets_dir(project, is_git=is_git) / "latest", run_id + "\n", mode=0o644)
 
-        self.store.append_project_event(project, {
-            "kind": "fleet_dispatch",
-            "tool": tool,
-            "summary": f"Dispatched fleet {run_id} ({backend_name}, {len(launched)} workers: {', '.join(w['name'] + ':' + w['agent'] for w in launched)}): {goal.strip()[:120]}",
-            "fleet_run_id": run_id,
-        })
+        summary_txt = (
+            f"Dispatched fleet {run_id} ({backend_name}, {len(launched)} workers: "
+            f"{', '.join(w['name'] + ':' + w['agent'] for w in launched)}): {goal.strip()[:120]}"
+        )
+        if is_git:
+            self.store.append_project_event(project, {
+                "kind": "fleet_dispatch",
+                "tool": tool,
+                "summary": summary_txt,
+                "fleet_run_id": run_id,
+            })
+        else:
+            self.store.append_event({
+                "kind": "fleet_dispatch",
+                "tool": tool,
+                "project": str(project),
+                "non_git": True,
+                "summary": summary_txt,
+                "fleet_run_id": run_id,
+            })
         return manifest
 
     def wait(
@@ -2771,8 +3129,8 @@ class FleetManager:
         any_worker: bool = False,
         timeout: int = 300,
     ) -> Dict[str, Any]:
-        project = self.store.project_root(project)
-        manifest = self.load_manifest(project, run_id)
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
         rt = self._backend_for_manifest(manifest)
         mode = "any" if any_worker else "all"
 
@@ -2926,13 +3284,18 @@ class FleetManager:
         full_worker: Optional[str] = None,
         diff_worker: Optional[str] = None,
     ) -> Dict[str, Any]:
-        project = self.store.project_root(project)
-        manifest = self.load_manifest(project, run_id)
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
         rt = self._backend_for_manifest(manifest)
         live_map = {w["name"]: w for w in self._inspect_workers_live(manifest, backend=rt)}
 
-        post_porcelain = self._porcelain_snapshot(project)
-        ro_unexpected_edits = sorted(set(post_porcelain) - set(manifest.get("pre_porcelain") or []))
+        if is_git:
+            post_porcelain = self._porcelain_snapshot(project)
+            ro_unexpected_edits = sorted(set(post_porcelain) - set(manifest.get("pre_porcelain") or []))
+            ro_clean: Optional[bool] = len(ro_unexpected_edits) == 0
+        else:
+            ro_unexpected_edits = []
+            ro_clean = None
 
         collected_workers: List[Dict[str, Any]] = []
         for w in manifest.get("workers", []):
@@ -2984,9 +3347,10 @@ class FleetManager:
         return {
             "run_id": manifest["run_id"],
             "backend": rt.name,
+            "is_git": is_git,
             "goal": manifest["goal"],
             "brief_path": manifest["brief_path"],
-            "ro_workspace_clean": len(ro_unexpected_edits) == 0,
+            "ro_workspace_clean": ro_clean,
             "ro_unexpected_edits": ro_unexpected_edits,
             "workers": collected_workers,
         }
@@ -3001,8 +3365,8 @@ class FleetManager:
         wait_turn: bool = False,
         timeout: int = 180,
     ) -> Dict[str, Any]:
-        project = self.store.project_root(project)
-        manifest = self.load_manifest(project, run_id)
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
         rt = self._backend_for_manifest(manifest)
         target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
         if target is None:
@@ -3010,7 +3374,7 @@ class FleetManager:
             raise ValueError(f"unknown worker {worker_name!r} in {manifest['run_id']}; available: {known}")
 
         res = rt.send_message(target, message, wait_turn=wait_turn, timeout=timeout)
-        self.save_manifest(project, manifest)
+        self.save_manifest(project, manifest, is_git=is_git)
         return {
             "run_id": manifest["run_id"],
             "backend": rt.name,
@@ -3026,8 +3390,8 @@ class FleetManager:
         *,
         run_id: Optional[str] = None,
     ) -> int:
-        project = self.store.project_root(project)
-        manifest = self.load_manifest(project, run_id)
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
         rt = self._backend_for_manifest(manifest)
         target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
         if target is None:
@@ -3043,8 +3407,10 @@ class FleetManager:
         run_id: Optional[str] = None,
         tool: str = "fleet",
     ) -> Dict[str, Any]:
-        project = self.store.project_root(project)
-        manifest = self.load_manifest(project, run_id)
+        project, is_git = self._resolve_workspace(project)
+        if not is_git:
+            raise ValueError(f"fleet apply requires a git repository ({project} is not a git repo)")
+        manifest = self.load_manifest(project, run_id, is_git=True)
         target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
         if target is None:
             known = ", ".join(w["name"] for w in manifest.get("workers", []))
@@ -3138,11 +3504,11 @@ class FleetManager:
         *,
         purge_reports: bool = False,
     ) -> Dict[str, Any]:
-        project = self.store.project_root(project)
-        manifest = self.load_manifest(project, run_id)
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
         rt = self._backend_for_manifest(manifest)
         rid = manifest["run_id"]
-        rdir = self._run_dir(project, rid)
+        rdir = self._run_dir(project, rid, is_git=is_git)
 
         cleaned_terminals: List[str] = []
         for w in manifest.get("workers", []):
@@ -3172,13 +3538,13 @@ class FleetManager:
 
         manifest["status"] = "cleaned"
         manifest["cleaned_at"] = now_utc()
-        self.save_manifest(project, manifest)
+        self.save_manifest(project, manifest, is_git=is_git)
 
         if purge_reports and rdir.exists():
             shutil.rmtree(rdir, ignore_errors=True)
-            latest_file = self._fleets_dir(project) / "latest"
+            latest_file = self._fleets_dir(project, is_git=is_git) / "latest"
             if latest_file.is_file() and latest_file.read_text(encoding="utf-8").strip() == rid:
-                remaining = sorted(self._fleets_dir(project).glob("*/manifest.json"), reverse=True)
+                remaining = sorted(self._fleets_dir(project, is_git=is_git).glob("*/manifest.json"), reverse=True)
                 if remaining:
                     next_id = remaining[0].parent.name
                     atomic_write(latest_file, next_id + "\n", mode=0o644)
@@ -3193,8 +3559,8 @@ class FleetManager:
         }
 
     def list_runs(self, project: pathlib.Path, limit: int = 15) -> List[Dict[str, Any]]:
-        project = self.store.project_root(project)
-        fdir = self._fleets_dir(project)
+        project, is_git = self._resolve_workspace(project)
+        fdir = self._fleets_dir(project, is_git=is_git)
         if not fdir.is_dir():
             return []
         runs: List[Dict[str, Any]] = []

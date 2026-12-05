@@ -5,7 +5,7 @@ description: Use when the user wants to fan out tasks across multiple coding CLI
 
 # Baton Fleet — Multi-CLI Orchestration & Context Linking (`hc` / `tmux` / `pty` + `agent-baton`)
 
-Orchestrate heterogeneous coding CLIs (`claude`, `codex`, `agy`, `grok`, `pi`, `omp`) in silent background PTYs across **any terminal** (`hc`, `tmux`, or zero-dependency stdlib `pty`, auto-detected via `--backend auto|hc|tmux|pty`)—zero unwanted windows or focus stealing, live attachable (`baton fleet attach <worker>`) and steerable (`baton fleet send`) at any time, APFS CoW / `git worktree` sandboxed for parallel writes, and context-linked via shared `brief.md` pointers.
+Orchestrate heterogeneous coding CLIs (`claude`, `codex`, `agy`, `grok`, `pi`, `omp`) across **any terminal** (`hc`, `tmux`, or zero-dependency stdlib `pty`, auto-detected via `--backend auto|hc|tmux|pty`)—opening visible panes/tabs by default when running inside Herdr (`herdr-app`) or `tmux` (with `--bg` to stay purely backgrounded), live attachable (`baton fleet attach <worker>`) and steerable (`baton fleet send`) at any time, APFS CoW / `git worktree` sandboxed for parallel `:rw:` writes, `:ro:`-capable in plain non-Git directories (`~/.agent-baton/non-git-fleets/`), and context-linked via shared `brief.md` pointers.
 
 ## Role Specialization Guide
 
@@ -20,7 +20,7 @@ Pick heterogeneous workers based on strength rather than cloning one model:
 
 ### 1. Fan out workers (`dispatch`)
 
-Pass file:line pointers via `--context-file` instead of pasting huge blobs. Mark research/review workers `:ro:` (shared `cwd`) and code-editing workers `:rw:` (automatic `<100ms` APFS CoW sandbox or `git worktree` fallback):
+Pass file:line pointers via `--context-file` instead of pasting huge blobs. Mark research/review workers `:ro:` (shared `cwd`; works in both Git repos and plain non-Git directories such as `~` or `Desktop` without polluting them with `.agent-baton/`) and code-editing workers `:rw:` (requires a Git repo; automatic `<100ms` APFS CoW sandbox or `git worktree` fallback):
 
 ```bash
 baton fleet dispatch \
@@ -36,7 +36,10 @@ baton fleet dispatch \
 
 Optional runtime flags:
 - `--backend auto|hc|tmux|pty` (or `BATON_FLEET_BACKEND`): defaults to `auto` (`hc` -> `tmux` -> zero-dependency Python `pty`; inside `$TMUX` without `$HC_TERMINAL_ID`, prefers `tmux`).
-- `--split`: open side-by-side panes when running inside `tmux` or Herdr.app.
+- Visible layout (default in Herdr / `tmux`): when Herdr.app is running (`herdr-app status`), `dispatch` opens a dedicated `fleet:<id>` tab in Herdr with workers split side-by-side; inside `$TMUX`, workers split panes in the active window.
+- `--split`: in Herdr.app, split workers directly beside your focused pane instead of creating a new tab.
+- `--bg`: suppress visible panes/tabs and keep workers in hidden background PTYs.
+- `--open`: when running outside Herdr/`$TMUX` (`pty` or standalone `tmux`), also open attach tabs in macOS `Terminal.app` or `iTerm2`.
 
 ### 2. Wait until settled or blocked (`wait`)
 
@@ -65,12 +68,14 @@ baton fleet send audit "redteam claims line 88 unlocks before state write — ve
 
 ### 4. Synthesize, apply winner & clean up (`apply` / `clean`)
 
-1. Present a concise side-by-side synthesis table to the user (agreements, conflicts, verification evidence, recommended winner).
-2. When applying a `:rw:` sandbox patch to the main worktree (automatically backs up touched files first; **never** auto-commits):
+1. Present a concise side-by-side synthesis table to the user (agreements, conflicts, verification evidence, recommended winner), and share worker pane/tab or `attach` handles if live.
+2. When applying a `:rw:` sandbox patch to the main worktree (automatically backs up touched files first; **never** auto-commits; Git repos only):
    ```bash
    baton fleet apply --pick fix-pi
    ```
-3. Tear down background `hc` / `tmux` / `pty` worker terminals and temporary sandboxes once done (markdown reports under `.agent-baton/fleets/<run-id>/workers/` stay preserved):
+3. **Important cleanup rule (`clean`)**:
+   - If the fleet ran with **visible panes/tabs** (default in Herdr/`tmux`, or `--open`) for `:ro:` / interactive inspection, **keep the live worker panes open** after presenting your synthesis so the user can read scrollback or continue chatting in those panes; only run `baton fleet clean` when the user asks to close them.
+   - If the run was `--bg` or disposable `:rw:` bake-off sandboxes are no longer needed, tear down worker terminals and temporary sandboxes cleanly (markdown reports remain preserved unless `--purge` is passed):
    ```bash
    baton fleet clean
    ```
