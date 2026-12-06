@@ -556,7 +556,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--isolation", choices=["auto", "cow", "worktree"], default="auto", help="sandbox isolation for ':rw:' workers (default: auto = APFS CoW cp -cR)")
     x.add_argument("--backend", choices=["auto", "hc", "tmux", "pty"], default=None, help="terminal runtime backend (default: auto = hc -> tmux -> stdlib pty)")
     x.add_argument("--on", dest="machine", help="run read-only workers on a remote hc machine (hc backend only)")
-    x.add_argument("--split", action="store_true", help="split panes beside the focused pane inside Herdr/tmux (default in Herdr opens a dedicated fleet tab)")
+    x.add_argument("--split", action="store_true", help="split panes in the current Herdr/tmux tab (default in Herdr; the main session counts as a pane)")
     x.add_argument("--bg", action="store_true", help="keep workers in hidden background PTYs without opening visible panes or tabs")
     x.add_argument("--open", dest="open_window", action="store_true", help="open attach tabs in Terminal.app / iTerm2 on macOS when running outside Herdr/tmux")
     x.add_argument("--tool", default="fleet", type=canon_tool_name)

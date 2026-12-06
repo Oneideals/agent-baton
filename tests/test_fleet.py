@@ -162,6 +162,235 @@ else:
 """
 
 
+class HerdrTilePlanTests(unittest.TestCase):
+    def test_tile_plan_matches_explicit_worker_count_design(self):
+        # Plan takes a cell count; cell 0 = main.
+        self.assertEqual(bf._herdr_tile_plan(1), [])
+        self.assertEqual(bf._herdr_tile_plan(2), [(1, 0, "right")])
+        self.assertEqual(bf._herdr_tile_plan(3), [(1, 0, "right"), (2, 1, "right")])
+        self.assertEqual(
+            bf._herdr_tile_plan(4),
+            [(1, 0, "right"), (2, 1, "right"), (3, 2, "right")],
+        )
+        # 4 workers: main full-height left, then a 37.5/37.5 worker grid.
+        self.assertEqual(
+            bf._herdr_tile_plan(5),
+            [(1, 0, "right"), (2, 1, "right"), (3, 1, "down"), (4, 2, "down")],
+        )
+        # 5 workers: main | w1 | (w2 / w3) | (w4 / w5).
+        #
+        # Both full-height right columns are created *before* either vertical
+        # split. Live Herdr keeps a right split full-height only when its anchor
+        # is still a full-height leaf; splitting a column first makes a later
+        # `place="right"` adopt only that leaf's half-height row.
+        self.assertEqual(
+            bf._herdr_tile_plan(6),
+            [
+                (1, 0, "right"),
+                (2, 1, "right"),
+                (4, 2, "right"),
+                (3, 2, "down"),
+                (5, 4, "down"),
+            ],
+        )
+        # 6 workers: main | (w1/w4) | (w2/w5) | (w3/w6). Column-first: all three
+        # full-height worker columns are created before any downward split.
+        self.assertEqual(
+            bf._herdr_tile_plan(7),
+            [
+                (1, 0, "right"),
+                (2, 1, "right"),
+                (3, 2, "right"),
+                (4, 1, "down"),
+                (5, 2, "down"),
+                (6, 3, "down"),
+            ],
+        )
+        for n in (2, 3, 4, 5, 6, 7, 8, 9, 12):
+            plan = bf._herdr_tile_plan(n)
+            targets = {idx for idx, _, _ in plan}
+            self.assertEqual(sorted(targets), list(range(1, n)))
+        ratios = [bf._herdr_main_width_ratio(n) for n in range(1, 8)]
+        self.assertAlmostEqual(ratios[0], 0.5)
+        self.assertAlmostEqual(ratios[1], 0.4)
+        self.assertAlmostEqual(ratios[2], 0.25)
+        self.assertAlmostEqual(ratios[3], 0.25)
+        self.assertAlmostEqual(ratios[4], 0.25)
+        self.assertAlmostEqual(ratios[5], 0.25)
+        self.assertAlmostEqual(ratios[6], 0.25)
+
+    def test_tile_plan_for_five_panes_uses_explicit_last_column_split(self):
+        self.assertEqual(
+            bf._herdr_tile_plan(5),
+            [(1, 0, "right"), (2, 1, "right"), (3, 1, "down"), (4, 2, "down")],
+        )
+
+    def test_weighted_split_tree_geometry(self):
+        rects = bf._herdr_layout_tree(2).target_rects(1.0, 1.0)
+        self.assertAlmostEqual(rects[0][2], 0.5)
+        self.assertAlmostEqual(rects[1][2], 0.5)
+        rects = bf._herdr_layout_tree(3).target_rects(1.0, 1.0)
+        self.assertAlmostEqual(rects[0][2], 0.4)
+        for cell in (1, 2):
+            self.assertAlmostEqual(rects[cell][2], 0.3)
+        rects = bf._herdr_layout_tree(4).target_rects(1.0, 1.0)
+        for cell in range(4):
+            self.assertAlmostEqual(rects[cell][2], 0.25)
+            self.assertAlmostEqual(rects[cell][3], 1.0)
+        rects = bf._herdr_layout_tree(5).target_rects(1.0, 1.0)
+        self.assertAlmostEqual(rects[0][2], 0.25)
+        for cell in range(1, 5):
+            self.assertAlmostEqual(rects[cell][2], 0.375)
+            self.assertAlmostEqual(rects[cell][3], 0.5)
+        rects = bf._herdr_layout_tree(6).target_rects(1.0, 1.0)
+        for cell in range(6):
+            self.assertAlmostEqual(rects[cell][2], 0.25)
+        self.assertAlmostEqual(rects[0][3], 1.0)
+        self.assertAlmostEqual(rects[1][3], 1.0)
+        for cell in (2, 3, 4, 5):
+            self.assertAlmostEqual(rects[cell][3], 0.5)
+        # 6 workers: main 25%, then a 3x2 grid, every column 25% and two rows.
+        rects = bf._herdr_layout_tree(7).target_rects(1.0, 1.0)
+        self.assertAlmostEqual(rects[0][2], 0.25)
+        self.assertAlmostEqual(rects[0][3], 1.0)
+        for cell in range(1, 7):
+            self.assertAlmostEqual(rects[cell][2], 0.25)
+            self.assertAlmostEqual(rects[cell][3], 0.5)
+        rects = bf._herdr_layout_tree(8).target_rects(1.0, 1.0)
+        self.assertAlmostEqual(rects[0][2], 0.25)
+        for cell in range(1, 7):
+            self.assertAlmostEqual(rects[cell][2], 0.25)
+            self.assertAlmostEqual(rects[cell][3], 1.0 / 3.0)
+        self.assertAlmostEqual(rects[7][2], 0.75)
+        self.assertAlmostEqual(rects[7][3], 1.0 / 3.0)
+
+
+class HerdrBalanceGeometryTests(unittest.TestCase):
+    """Regression tests with a geometry simulator, not a call-only mock.
+
+    The simulator models Herdr's live behaviour: a resize changes the focused
+    pane and its adjacent neighbour by an integer number of columns derived
+    from the requested pixels and a (possibly wrong) assumed px/col factor.
+    """
+
+    class _Sim:
+        def __init__(self, widths, px_per_col):
+            self.widths = list(widths)
+            self.px_per_col = px_per_col
+            self.focused = 0
+            self.calls = []
+
+        def focus(self, idx):
+            self.focused = idx
+            self.calls.append(("focus", idx))
+
+        def resize(self, direction, px):
+            i = self.focused
+            delta = max(1, int(round(px / self.px_per_col)))
+            self.calls.append(("resize", i, direction, px, delta))
+            if direction == "left":
+                # Verified live Herdr: focus i + resize left widens i, narrows i-1.
+                self.widths[i] += delta
+                if i > 0:
+                    self.widths[i - 1] -= delta
+            elif direction == "right":
+                # Verified live Herdr: focus i + resize right widens i, narrows i+1.
+                self.widths[i] += delta
+                if i + 1 < len(self.widths):
+                    self.widths[i + 1] -= delta
+
+    def _balance(self, widths, *, px_per_col, actual_px_per_col=8.45, n_workers=3):
+        from unittest import mock
+
+        sim = self._Sim(widths, actual_px_per_col)
+        backend = bf.HcBackend.__new__(bf.HcBackend)
+
+        def cols_of(_addr):
+            return sim.widths[0]
+
+        # The method builds addrs/panes/cols_of internally; model a fresh state
+        # object around the simulator by patching its collaborators.
+        def _query_herdr_spaces(_bin, timeout=3):
+            return [{
+                "tabs": [{
+                    "terminals": [
+                        {"terminal": f"w{j}", "pane": f"p{j}"}
+                        for j in range(len(sim.widths))
+                    ]
+                }]
+            }]
+
+        ui_ctx = {
+            "active": True,
+            "herdr_bin": "/fake/herdr-app",
+            "prev_pane": "p0",
+            "space_id": "sp",
+        }
+        launched = [{"terminal": f"w{j}"} for j in range(1, len(sim.widths))]
+        panes = [f"p{j}" for j in range(len(sim.widths))]
+
+        def fake_herdr_do(_bin, cmd, payload=None, timeout=5):
+            if cmd == "pane.focus":
+                pane = payload.get("pane")
+                idx = panes.index(pane) if pane in panes else 0
+                sim.focus(idx)
+            elif cmd == "pane.resize":
+                sim.resize(payload["direction"], payload["px"])
+            return True, {}
+
+        def fake_hc_json(args, timeout=8, check=False):
+            if args and args[0] == "get":
+                addr = args[1]
+                idx = 0 if addr == "w0" else int(addr[1:])
+                return {"cols": sim.widths[idx]}
+            return {}
+
+        # Use env main address "w0" so cols_of maps to the simulator.
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "w0"}), \
+             mock.patch.object(bf, "_query_herdr_spaces", _query_herdr_spaces), \
+             mock.patch.object(backend, "_hc_json", fake_hc_json), \
+             mock.patch.object(backend, "_herdr_do", fake_herdr_do), \
+             mock.patch.object(bf.time, "sleep", lambda _s: None):
+            backend._herdr_balance_main(ui_ctx, launched)
+        return sim
+
+    def test_four_equal_columns_converge_with_empirical_calibration(self):
+        # Three workers now target four equal full-height columns. Old code
+        # stopped at 53/51/49/49; the feedback solver must converge.
+        sim = self._balance([53, 51, 49, 49], px_per_col=8.45, actual_px_per_col=8.45, n_workers=3)
+        self.assertLessEqual(max(sim.widths) - min(sim.widths), 1, sim.widths)
+        self.assertTrue(any(c[0] == "resize" and c[3] >= 1 for c in sim.calls))
+
+    def test_four_equal_columns_converge_when_px_per_col_is_wrong(self):
+        # Calibration must survive a font/zoom where the old fixed guess was bad.
+        sim = self._balance([56, 49, 48, 49], px_per_col=8.45, actual_px_per_col=12.0, n_workers=3)
+        self.assertLessEqual(max(sim.widths) - min(sim.widths), 1, sim.widths)
+
+    def test_balance_uses_max_error_not_flat_mean_for_grid(self):
+        # 6 workers -> a 2x3 worker grid. The main split must be measured against
+        # the top visual row only: 80 + 30 + 30 = 140, target main = 35. The old
+        # sum-of-all-panes denominator produced 50 and under-corrected by 30.
+        sim = self._balance([80, 30, 30, 20, 20, 20, 20], px_per_col=8.45,
+                            actual_px_per_col=8.45, n_workers=6)
+        resizes = [c for c in sim.calls if c[0] == "resize"]
+        self.assertTrue(resizes)
+        # Error is -45 cols (clamped to a 240 px resize step). The old flat-mean
+        # error was only 30 cols and capped at 240 too, so assert the *sequence*
+        # must make multiple proportional corrections to reach the row target.
+        self.assertGreaterEqual(len(resizes), 3)
+
+    def test_four_worker_grid_balances_to_main_quarter(self):
+        # 4 workers -> main | (w1/w3) | (w2/w4). The three top-level columns
+        # must land at 25 / 37.5 / 37.5, not stay at the placement default.
+        sim = self._balance([50, 40, 30, 25, 25], px_per_col=8.45,
+                            actual_px_per_col=8.45, n_workers=4)
+        total = float(sum(sim.widths[:3]))
+        self.assertAlmostEqual(sim.widths[0], total * 0.25, delta=2)
+        self.assertAlmostEqual(sim.widths[1], total * 0.375, delta=2)
+        self.assertAlmostEqual(sim.widths[2], total * 0.375, delta=2)
+        self.assertTrue(any(c[0] == "resize" for c in sim.calls))
+
+
 class BatonFleetTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-fleet-test-")
@@ -350,6 +579,14 @@ class BatonFleetTests(unittest.TestCase):
         fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
         grok_screen = "Do you trust the contents of this directory?\n  Yes, proceed   y\n  No, quit   n\n"
         self.assertEqual(fm._detect_folder_trust_keys(grok_screen), ["y"])
+        # Real Grok Build screen: the trust line is truncated by the narrow pane,
+        # so the generic keyword gate must not hide the `Yes, proceed   y` hotkey.
+        grok_truncated = (
+            "Do you trust the content\n/Users/jerrycheng/Docume\n\n"
+            "Grok Build may run or mo\n posing security risks.\n\n"
+            "  Yes, proceed       y\n  No, quit           n\n"
+        )
+        self.assertEqual(fm._detect_folder_trust_keys(grok_truncated), ["y"])
         claude_no_top = "Do you trust the files in this folder?\n❯ 1. No, exit\n  2. Yes, proceed\n"
         self.assertEqual(fm._detect_folder_trust_keys(claude_no_top), ["down", "enter"])
         no_bottom = "Trust this folder?\n  1. Trust and continue\n› 2. No, go back\n"
@@ -1595,8 +1832,9 @@ while True:
             "FAKE_HERDR_STATE": str(herdr_state),
         }
 
-        # 1) A1 default (HC_TERMINAL_ID unset, Herdr running): worker 0 creates dedicated tab (`herdr.tab`),
-        #    workers 1..2 split `right` then `down` via `terminal.keep`, NEVER calls broken `pane.split` with terminal!
+        # 1) Default: workers split in the caller's current tab, main conversation pane = cell 0.
+        #    No dedicated tab (no tab.rename/tab.select), no herdr.tab label; 3 workers -> 4 cells
+        #    (2x2 grid): w1 right of main, w2 down from main, w3 right of w2.
         disp = self._cli(
             "fleet", "dispatch",
             "--goal", "Visible A1 fleet test",
@@ -1610,16 +1848,19 @@ while True:
         hc_st = json.loads(hc_state_file.read_text("utf-8"))
         hs_st = json.loads(herdr_state.read_text("utf-8"))
         t_addrs = [w["terminal"] for w in json.loads(disp.stdout)["workers"]]
-        t0_labels = hc_st["terms"][t_addrs[0]]["labels"]
-        self.assertEqual(t0_labels.get("herdr.space"), "sp_main")
-        self.assertTrue(t0_labels.get("herdr.tab"), "Worker 0 must get dedicated herdr.tab label in A1")
+        for addr in t_addrs:
+            labels = hc_st["terms"][addr].get("labels", {})
+            self.assertNotIn("herdr.tab", labels, "must not create a dedicated fleet tab")
+            self.assertNotIn("herdr.space", labels, "current-tab splits need no space label")
 
         do_calls = [c for c in hs_st["calls"] if c and c[0] == "do"]
         self.assertFalse(any(c[1] == "pane.split" for c in do_calls), f"broken pane.split must never be called: {do_calls}")
-        self.assertTrue(any(c[1] == "tab.rename" for c in do_calls), f"expected tab.rename: {do_calls}")
-        self.assertTrue(any(c[1] == "tab.select" for c in do_calls), f"expected tab.select: {do_calls}")
+        self.assertFalse(any(c[1] in ("tab.rename", "tab.select") for c in do_calls), f"no dedicated tab expected: {do_calls}")
         keep_calls = [(c[1], json.loads(c[2])) for c in do_calls if c[1] == "terminal.keep"]
-        self.assertEqual([(p["terminal"], p["place"]) for _, p in keep_calls], [(t_addrs[1], "right"), (t_addrs[2], "down")])
+        self.assertEqual(
+            [(p["terminal"], p["place"]) for _, p in keep_calls],
+            [(t_addrs[0], "right"), (t_addrs[1], "right"), (t_addrs[2], "right")],
+        )
         self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
 
         # 2) `--bg` suppresses ALL Herdr GUI actions & space/tab labels
@@ -1643,7 +1884,8 @@ while True:
             self.assertEqual([c for c in hs_bg["calls"] if c and c[0] == "do"], [])
         self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
 
-        # 3) Explicit `--split` keeps workers beside focused pane without creating a dedicated tab label
+        # 3) Explicit `--split` is now equivalent to the default: split in the current tab,
+        #    main session counted as a cell. 2 workers -> 3 cells: w1 right of main, w2 down from main.
         herdr_state.unlink(missing_ok=True)
         hc_state_file.unlink(missing_ok=True)
         disp_sp = self._cli(
@@ -1659,7 +1901,10 @@ while True:
         sp_addrs = [w["terminal"] for w in json.loads(disp_sp.stdout)["workers"]]
         self.assertNotIn("herdr.tab", hc_sp["terms"][sp_addrs[0]].get("labels", {}))
         sp_keep = [(c[1], json.loads(c[2])) for c in hs_sp["calls"] if c[:2] == ["do", "terminal.keep"]]
-        self.assertEqual([(p["terminal"], p["place"]) for _, p in sp_keep], [(sp_addrs[0], "right"), (sp_addrs[1], "down")])
+        self.assertEqual(
+            [(p["terminal"], p["place"]) for _, p in sp_keep],
+            [(sp_addrs[0], "right"), (sp_addrs[1], "right")],
+        )
         self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
 
         # 4) Fallback when `terminal.keep` fails: labels remaining worker with `herdr.space` + `hc keep`

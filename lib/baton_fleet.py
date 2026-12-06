@@ -21,6 +21,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -137,16 +138,23 @@ def detect_folder_trust_keys(screen: str) -> Optional[List[str]]:
     if not screen:
         return None
     lower = screen.lower()
+    # Grok Build uses `y` / `n` hotkeys without an arrow cursor:
+    #   `Yes, proceed   y` / `No, quit   n` (often with a truncated
+    #   "Do you trust the content..." line above). Check this BEFORE the
+    # generic trust-keyword gate below, which would reject the truncation.
+    if re.search(r"yes,\s*proceed\s+y\b", lower):
+        return ["y"]
     if not any(tok in lower for tok in (
         "trust this folder",
         "trust the contents of this directory",
         "trust the files in this folder",
         "trust this directory",
+        "trust the content",       # Grok truncates "Do you trust the content of ..."
+        "trust the contents",      # Grok/Codex variants
+        "may run or modify",       # Grok's "Grok Build may run or modify files"
+        "posing security risks",   # Grok's wording
     )):
         return None
-    # Grok Build uses `y` / `n` hotkeys without an arrow cursor: `Yes, proceed   y`
-    if re.search(r"yes,\s*proceed\s+y\b", lower):
-        return ["y"]
     # Determine cursor row vs Yes/Trust row so we move `up` or `down` accurately
     lines = screen.splitlines()
     no_cursor_idx: Optional[int] = None
@@ -420,6 +428,292 @@ def _query_herdr_spaces(herdr_bin: str, timeout: float = 3.0) -> List[Dict[str, 
         return spaces if isinstance(spaces, list) else []
     except Exception:
         return []
+
+
+class WeightedSplitTree:
+    """A tiny binary split tree for Herdr pane layouts.
+
+    Each internal node splits its rectangle horizontally (side-by-side panes)
+    or vertically (stacked panes); children carry relative weights. Leaves are
+    cell indices: 0 is the main conversation pane, 1..N are workers.
+
+    Having an explicit tree gives us one source of truth for both placement
+    steps and target geometry.
+    """
+
+    __slots__ = ("axis", "weight", "left", "right")
+
+    def __init__(
+        self,
+        *,
+        axis: str,
+        weight: float,
+        left: "WeightedSplitTree | int",
+        right: "WeightedSplitTree | int",
+    ) -> None:
+        if axis not in ("horizontal", "vertical"):
+            raise ValueError(f"invalid split axis {axis!r}")
+        self.axis = axis
+        self.weight = float(weight)
+        self.left = left
+        self.right = right
+
+    def leaves(self) -> List[int]:
+        result: List[int] = []
+        stack: List["WeightedSplitTree | int"] = [self]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, int):
+                result.append(node)
+            else:
+                stack.append(node.right)
+                stack.append(node.left)
+        return sorted(result)
+
+    def target_rects(self, width: float, height: float) -> Dict[int, Tuple[float, float, float, float]]:
+        """Return ``cell -> (x, y, w, h)`` normalized to the given viewport."""
+        rects: Dict[int, Tuple[float, float, float, float]] = {}
+        stack: List[Tuple[WeightedSplitTree, float, float, float, float]] = [(self, 0.0, 0.0, width, height)]
+        while stack:
+            node, x, y, w, h = stack.pop()
+            total = node.left_weight + node.right_weight
+            if node.axis == "horizontal":
+                lw = w * (node.left_weight / total)
+                rw = w - lw
+                left_rect = (x, y, lw, h)
+                right_rect = (x + lw, y, rw, h)
+            else:
+                lh = h * (node.left_weight / total)
+                rh = h - lh
+                left_rect = (x, y, w, lh)
+                right_rect = (x, y + lh, w, rh)
+            for child, rect in ((node.left, left_rect), (node.right, right_rect)):
+                if isinstance(child, int):
+                    rects[child] = rect
+                else:
+                    stack.append((child, *rect))
+        return rects
+
+    @property
+    def left_weight(self) -> float:
+        return self.weight
+
+    @property
+    def right_weight(self) -> float:
+        return 1.0
+
+
+
+
+def _leaf(node: "WeightedSplitTree | int") -> int:
+    if isinstance(node, int):
+        return node
+    raise ValueError("expected a leaf cell")
+
+
+def _weighted_chain(
+    axis: str,
+    cells: Sequence["WeightedSplitTree | int"],
+    weights: Sequence[float],
+) -> "WeightedSplitTree | int":
+    """Build a nested split chain whose leaves get ``weights`` proportionally."""
+    if len(cells) != len(weights) or not cells:
+        raise ValueError("cells and weights must have the same non-zero length")
+    if len(cells) == 1:
+        return cells[0]
+    right_weight = float(weights[-1])
+    if right_weight <= 0:
+        raise ValueError("split weights must be positive")
+    left_weight = float(sum(weights[:-1]))
+    left = _weighted_chain(axis, cells[:-1], weights[:-1])
+    return WeightedSplitTree(
+        axis=axis,
+        weight=left_weight / right_weight,
+        left=left,
+        right=cells[-1],
+    )
+
+
+def _vertical_stack(
+    cells: Sequence[int], weights: Optional[Sequence[float]] = None
+) -> "WeightedSplitTree | int":
+    """Build a vertical split stack with the supplied relative row heights."""
+    if weights is None:
+        weights = [1.0] * len(cells)
+    return _weighted_chain("vertical", list(cells), list(weights))
+
+
+def _herdr_layout_tree(n_cells: int) -> WeightedSplitTree:
+    """Build the canonical Herdr layout tree for ``n_cells`` (main + workers).
+
+    Ratios follow the current explicit design:
+
+    - 1 worker: ``main 50 | w1 50``.
+    - 2 workers: ``main 40 | w1 30 | w2 30``.
+    - 3 workers: four equal full-height columns.
+    - 4 workers: ``main 25 | (w1 w2 / w3 w4)``; worker columns are 37.5% each.
+    - 5 workers: ``main 25 | w1 25 | (w2 / w3) 25 | (w4 / w5) 25``.
+    - 6+ workers: ``main 25 |`` a compact worker grid with equal 25% columns.
+    """
+    if n_cells <= 0:
+        raise ValueError("n_cells must be positive")
+    n_workers = n_cells - 1
+    if n_workers <= 0:
+        return 0  # type: ignore[return-value]
+
+    if n_workers == 1:
+        return WeightedSplitTree(axis="horizontal", weight=1.0, left=0, right=1)
+    if n_workers == 2:
+        return _weighted_chain("horizontal", [0, 1, 2], [0.40, 0.30, 0.30])  # type: ignore[return-value]
+    if n_workers == 3:
+        return _weighted_chain("horizontal", [0, 1, 2, 3], [0.25, 0.25, 0.25, 0.25])  # type: ignore[return-value]
+    if n_workers == 4:
+        right = _weighted_chain(
+            "horizontal",
+            [_vertical_stack([1, 3]), _vertical_stack([2, 4])],
+            [0.375, 0.375],
+        )
+        return WeightedSplitTree(axis="horizontal", weight=0.25 / 0.75, left=0, right=right)
+    if n_workers == 5:
+        # main | w1 | (w2 / w3) | (w4 / w5): four equal 25% columns; the two
+        # rightmost columns are split vertically into equal-height workers.
+        return _weighted_chain(
+            "horizontal",
+            [0, 1, _vertical_stack([2, 3]), _vertical_stack([4, 5])],
+            [0.25, 0.25, 0.25, 0.25],
+        )  # type: ignore[return-value]
+
+    # 6+ workers: main 25%, compact grid on the right, equal column weights.
+    cols = int(math.ceil(math.sqrt(n_workers)))
+    rows = int(math.ceil(n_workers / cols))
+    grid: List[List[Optional[int]]] = [[None] * cols for _ in range(rows)]
+    for cell in range(1, n_workers + 1):
+        row, col = divmod(cell - 1, cols)
+        grid[row][col] = cell
+
+    def build_row(row_values: List[Optional[int]]) -> "WeightedSplitTree | int":
+        row = [v for v in row_values if v is not None]
+        if not row:
+            raise ValueError("empty grid row")
+        weights = [1.0] * len(row)
+        return _weighted_chain("horizontal", list(row), weights)
+
+    worker_rows = [build_row(row) for row in grid]
+    workers = _weighted_chain("vertical", worker_rows, [1.0] * len(worker_rows))
+    return WeightedSplitTree(axis="horizontal", weight=1.0 / 3.0, left=0, right=workers)
+
+
+def _herdr_tile_plan(n: int) -> List[Tuple[int, int, str]]:
+    """Return Herdr placement steps derived from :func:`_herdr_layout_tree`.
+
+    Herdr's ``terminal.keep {terminal, place}`` splits the *focused leaf pane*,
+    not an abstract subtree. For the 2x2 worker grid we therefore have to
+    place the upper-left cell first, split it downward for the lower-left
+    cell, then split each row to the right. This order was verified live.
+    """
+    if n <= 1:
+        return []
+    n_workers = n - 1
+    if n_workers <= 3:
+        # 1-3 workers are all full-height columns: main | w1 | w2 | w3.
+        return [(cell, cell - 1, "right") for cell in range(1, n_workers + 1)]
+    if n_workers == 4:
+        # Column-first placement matches the canonical tree: main | (left
+        # worker column | right worker column), with each column split down.
+        # This gives both rows one shared vertical divider, unlike row-first
+        # placement which creates two independent dividers that drift apart.
+        return [
+            (1, 0, "right"),
+            (2, 1, "right"),
+            (3, 1, "down"),
+            (4, 2, "down"),
+        ]
+    if n_workers == 5:
+        # main | w1 | (w2 / w3) | (w4 / w5).
+        #
+        # Build each target leaf in depth-first tree order. `terminal.keep`
+        # splits the currently focused leaf, so after placing a stacked column
+        # we must focus its top leaf again before splitting right. Splitting
+        # down from w3/w5 produced full-height workers in previous live tests.
+        return [
+            (1, 0, "right"),   # main | w1
+            (2, 1, "right"),   # main | w1 | w2
+            (4, 2, "right"),   # append w4 as the new rightmost full-height column
+            (3, 2, "down"),    # w2 / w3 in the third column
+            (5, 4, "down"),    # w4 / w5 in the fourth column
+        ]
+    if n_workers == 6:
+        # main | (w1/w4) | (w2/w5) | (w3/w6). Column-first: build the three
+        # full-height worker columns before splitting any of them downward, so
+        # every row shares the same vertical dividers (no drift/misalignment).
+        return [
+            (1, 0, "right"),   # main | w1
+            (2, 1, "right"),   # main | w1 | w2
+            (3, 2, "right"),   # main | w1 | w2 | w3
+            (4, 1, "down"),    # w1 / w4
+            (5, 2, "down"),    # w2 / w5
+            (6, 3, "down"),    # w3 / w6
+        ]
+
+    cols = int(math.ceil(math.sqrt(n_workers)))
+    rows = int(math.ceil(n_workers / cols))
+    grid: List[List[Optional[int]]] = [[None] * cols for _ in range(rows)]
+    for cell in range(1, n_workers + 1):
+        row, col = divmod(cell - 1, cols)
+        grid[row][col] = cell
+
+    steps: List[Tuple[int, int, str]] = []
+    first_in_row: List[int] = []
+    for row_idx in range(rows):
+        row_cells = [cell for cell in grid[row_idx] if cell is not None]
+        if not row_cells:
+            continue
+        first = row_cells[0]
+        if row_idx == 0:
+            # First row sits to the right of the main pane.
+            steps.append((first, 0, "right"))
+        else:
+            # Subsequent rows split down from the first cell of the row above.
+            steps.append((first, first_in_row[row_idx - 1], "down"))
+        first_in_row.append(first)
+    # Split rows across. Herdr's `right` splits the focused leaf into a new
+    # right neighbour, so chaining from the row's first cell gives equal cells.
+    for row_idx, row_cells in enumerate(grid):
+        cells = [cell for cell in row_cells if cell is not None]
+        for cell in cells[1:]:
+            steps.append((cell, cell - 1, "right"))
+    return steps
+
+
+def _subtree_leaves(node: "WeightedSplitTree | int") -> List[int]:
+    if isinstance(node, int):
+        return [node]
+    return _subtree_leaves(node.left) + _subtree_leaves(node.right)
+
+
+def _herdr_main_width_ratio(n_workers: int) -> float:
+    """Main-pane width fraction from the canonical split tree."""
+    if n_workers <= 0:
+        return 1.0
+    rects = _herdr_layout_tree(n_workers + 1).target_rects(1.0, 1.0)
+    return rects[0][2]
+
+
+def _herdr_grid_rows(
+    rects: Dict[int, Tuple[float, float, float, float]], n_workers: int
+) -> List[List[int]]:
+    """Group cells into visual rows using the tree's target rectangles.
+
+    Full-height columns (``h == 1``) are their own top-level column groups so
+    layouts such as ``main | w1 | w2 | (w3 / w4 / w5)`` use all columns when
+    balancing the main pane.
+    """
+    grouped: Dict[Tuple[float, float], List[int]] = {}
+    for cell in range(0, n_workers + 1):
+        y, h = rects[cell][1], rects[cell][3]
+        grouped.setdefault((round(y, 6), round(h, 6)), []).append(cell)
+    rows = [sorted(cells) for _, cells in sorted(grouped.items())]
+    return [[cell for cell in row if cell != 0] for row in rows]
 
 
 def _pick_herdr_space(herdr_bin: str, status: Dict[str, Any], project: pathlib.Path) -> str:
@@ -1614,7 +1908,6 @@ class HcBackend:
         *,
         machine: Optional[str],
         visible: bool,
-        explicit_split: bool,
     ) -> Dict[str, Any]:
         if not visible or machine:
             return {"active": False}
@@ -1625,12 +1918,12 @@ class HcBackend:
         if not hstatus:
             return {"active": False}
         space_id = _pick_herdr_space(herdr_bin, hstatus, project)
+        # Default: split in the caller's current tab; the main conversation pane
+        # is cell 0. No dedicated fleet tab is created.
         return {
             "active": True,
             "herdr_bin": herdr_bin,
             "space_id": space_id,
-            "fleet_tab_id": None if explicit_split else f"tb-bf-{short_tok}",
-            "explicit_split": explicit_split,
             "prev_pane": hstatus.get("focused_pane"),
             "prev_tab": hstatus.get("tab"),
             "placed": [],
@@ -1647,71 +1940,360 @@ class HcBackend:
         herdr_bin = ui_ctx["herdr_bin"]
         space_id = ui_ctx["space_id"]
         placed: List[str] = ui_ctx.setdefault("placed", [])
-        explicit_split = bool(ui_ctx.get("explicit_split"))
 
-        if not explicit_split:
-            fleet_tab_id = str(ui_ctx["fleet_tab_id"])
-            w0_addr = launched[0]["terminal"]
-            actual_tab_id = fleet_tab_id
-            deadline = time.monotonic() + 1.5
-            found_w0 = False
-            while time.monotonic() < deadline:
-                for sp in _query_herdr_spaces(herdr_bin):
-                    for tb in sp.get("tabs") or []:
-                        if tb.get("id") == fleet_tab_id or any(t.get("terminal") == w0_addr for t in (tb.get("terminals") or [])):
-                            if tb.get("id"):
-                                actual_tab_id = str(tb["id"])
-                            found_w0 = True
-                            break
-                    if found_w0:
-                        break
-                if found_w0:
-                    break
-                time.sleep(0.1)
+        plan = _herdr_tile_plan(len(launched) + 1)  # +1 = main conversation pane (cell 0)
+        # Resolve Herdr pane IDs once; `pane.focus terminal=<addr>` has proven
+        # unreliable in nested splits, while `pane.focus pane=<pane_id>` is the
+        # actual UI-level focus command.
+        pane_by_terminal: Dict[str, str] = {}
+        for sp in _query_herdr_spaces(herdr_bin):
+            for tb in sp.get("tabs") or []:
+                for t in tb.get("terminals") or []:
+                    if t.get("terminal") and t.get("pane"):
+                        pane_by_terminal[str(t["terminal"])] = str(t["pane"])
 
-            self._herdr_do(herdr_bin, "tab.rename", {"id": actual_tab_id, "name": f"fleet:{short_tok}"})
-            self._herdr_do(herdr_bin, "tab.select", {"id": actual_tab_id})
-            self._herdr_do(herdr_bin, "pane.focus", {"terminal": w0_addr})
-            placed.append(w0_addr)
-            ui_ctx["actual_tab_id"] = actual_tab_id
-            rest_workers = list(enumerate(launched[1:], 1))
-        else:
-            rest_workers = list(enumerate(launched, 0))
-
-        for idx, w in rest_workers:
-            w_addr = w["terminal"]
-            if explicit_split:
-                if idx == 0:
-                    if ui_ctx.get("prev_pane"):
-                        self._herdr_do(herdr_bin, "pane.focus", {"pane": str(ui_ctx["prev_pane"])})
-                    place = "right"
-                else:
-                    if placed:
-                        self._herdr_do(herdr_bin, "pane.focus", {"terminal": placed[-1]})
-                    place = "down" if idx % 2 == 1 else "right"
+        def focus_anchor(anchor_idx: int) -> None:
+            if anchor_idx == 0:
+                if ui_ctx.get("prev_pane"):
+                    self._herdr_do(herdr_bin, "pane.focus", {"pane": str(ui_ctx["prev_pane"])})
+                return
+            anchor_addr = str(launched[anchor_idx - 1]["terminal"])
+            anchor_pane = pane_by_terminal.get(anchor_addr)
+            if anchor_pane:
+                self._herdr_do(herdr_bin, "pane.focus", {"pane": anchor_pane})
             else:
-                if idx == 1:
-                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": launched[0]["terminal"]})
-                    place = "right"
-                elif idx == 2:
-                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": launched[1]["terminal"]})
-                    place = "down"
-                elif idx == 3:
-                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": launched[0]["terminal"]})
-                    place = "down"
-                else:
-                    anchor = placed[(idx - 1) % len(placed)] if placed else launched[0]["terminal"]
-                    self._herdr_do(herdr_bin, "pane.focus", {"terminal": anchor})
-                    place = "right" if idx % 2 == 0 else "down"
+                # Fallback only for newly adopted terminals Herdr has not
+                # registered in its pane list yet.
+                self._herdr_do(herdr_bin, "pane.focus", {"terminal": anchor_addr})
 
-            ok, _ = self._herdr_do(herdr_bin, "terminal.keep", {"terminal": w_addr, "place": place})
+        if ui_ctx.get("prev_pane"):
+            self._herdr_do(herdr_bin, "pane.focus", {"pane": str(ui_ctx["prev_pane"])})
+        for cell_idx, anchor_idx, place in plan:
+            w_addr = launched[cell_idx - 1]["terminal"]
+            focus_anchor(anchor_idx)
+            # Herdr applies pane.focus asynchronously: splitting immediately
+            # after focus races the focus change and `down`/`right` then hits
+            # the previously focused leaf (verified live — produced 10-row
+            # worker cells instead of 50/50 splits). Give the focus time to
+            # land before every split.
+            time.sleep(0.2)
+            # `hc run` returns before Herdr registers the new terminal; terminal.keep
+            # can briefly report "no running terminal". Retry a few times before
+            # falling back to herdr.space labelling (which adopts into a new tab).
+            ok, keep_res = (False, {})
+            for attempt in range(5):
+                ok, keep_res = self._herdr_do(
+                    herdr_bin, "terminal.keep", {"terminal": w_addr, "place": place}
+                )
+                if ok:
+                    break
+                time.sleep(0.3)
             if ok:
                 placed.append(w_addr)
+                # Let the split settle before the next focus/split pair.
+                time.sleep(0.15)
             else:
                 self._hc_json(["label", w_addr, f"herdr.space={space_id}"], timeout=5, check=False)
                 self._hc_json(["keep", w_addr], timeout=5, check=False)
                 placed.append(w_addr)
+
+        # Balance the layout: shrink the main pane from its default 50% to the
+        # target ratio so worker panes stay readable. All workers are kept in a
+        # retry-safe way above; resize is best-effort and never fails dispatch.
+        self._herdr_balance_main(ui_ctx, launched)
         return len(placed)
+
+    def _herdr_balance_grid_columns(
+        self,
+        ui_ctx: Dict[str, Any],
+        addrs: Sequence[str],
+        panes: Sequence[str],
+        cols_of,
+        rows_of,
+        col_cells: Sequence[int],
+        targets: Optional[Sequence[float]] = None,
+    ) -> None:
+        """Equalize a left-to-right chain of top-level columns.
+
+        ``col_cells`` lists the representative (top) cell of each column, left to
+        right, with ``col_cells[0]`` always the main conversation pane. ``targets``
+        optionally gives each column's width fraction (normalized to sum 1); when
+        omitted the columns are made equal. This covers the four-column layouts for
+        5 workers (``main | w1 | (w2/w3) | (w4/w5)``) and 6 workers
+        (``main | (w1/w4) | (w2/w5) | (w3/w6)``), plus the 25/37.5/37.5 three-column
+        layout for 4 workers (``main | (w1/w3) | (w2/w4)``).
+
+        Herdr's resize directions for these nested topologies were verified live:
+        focusing a column's top cell and resizing ``right`` widens that column into
+        its right neighbour, and resizing ``left`` widens it into its left neighbour.
+        We fix the left columns toward their target in turn; the rightmost column
+        then lands on target by width conservation.
+        """
+        herdr_bin = ui_ctx["herdr_bin"]
+        n_cols = len(col_cells)
+        if targets is None:
+            fracs = [1.0 / n_cols] * n_cols
+        else:
+            if len(targets) != n_cols:
+                raise ValueError("targets must match col_cells length")
+            total_target = float(sum(targets))
+            fracs = [float(t) / total_target for t in targets]
+
+        def col_widths() -> List[int]:
+            return [int(cols_of(addrs[c]) or 0) for c in col_cells]
+
+        def resize(cell: int, direction: str, px: int) -> None:
+            self._herdr_do(herdr_bin, "pane.focus", {"pane": str(panes[cell])})
+            self._herdr_do(
+                herdr_bin, "pane.resize", {"direction": direction, "px": px}
+            )
+            time.sleep(0.08)
+
+        # For each border i (between col_cells[i] and col_cells[i+1]):
+        #   grow_left  = focus left cell, resize right  (widen left column)
+        #   grow_right = focus right cell, resize left  (widen right column)
+        borders = [
+            (i, i + 1, (col_cells[i], "right"), (col_cells[i + 1], "left"))
+            for i in range(n_cols - 1)
+        ]
+
+        # Fix columns left to right; re-measure after each single resize so
+        # rounding and step overshoot self-correct. Each iteration moves exactly
+        # one border, so the cap must comfortably exceed the borders x a handful
+        # of steps each.
+        for _step in range(300):
+            widths = col_widths()
+            if any(w <= 0 for w in widths):
+                return
+            total = float(sum(widths))
+            if max(abs(widths[i] - total * fracs[i]) for i in range(n_cols)) <= 1.0:
+                break
+            for pos in range(n_cols - 1):
+                error = total * fracs[pos] - widths[pos]
+                if abs(error) > 1.0:
+                    _left, _right, grow_left, grow_right = borders[pos]
+                    focus_cell, direction = grow_left if error > 0 else grow_right
+                    px = max(8, min(120, int(round(abs(error) * 8.0))))
+                    resize(focus_cell, direction, px)
+                    break
+
+    def _herdr_balance_main(self, ui_ctx: Dict[str, Any], launched: Sequence[Dict[str, Any]]) -> None:
+        """Resize Herdr panes toward the reference layout, by measured feedback.
+
+        Herdr's nested right splits have verified resize semantics:
+
+        * focus pane i + ``resize left`` widens i and narrows i-1;
+        * focus pane i + ``resize right`` widens i and narrows i+1.
+
+        A fixed font-based px/column estimate leaves visible residuals, so we
+        first probe the live layout to measure px/column, then move width one
+        adjacent border at a time until the spread is at most one column.
+
+        - 1-3 workers: main + workers become equal full-height columns.
+        - 4+ workers: main is the full-height left column; every worker grid row
+          is balanced independently and all rows are balanced vertically.
+        """
+        n_workers = len(launched)
+        if n_workers < 1:
+            return
+        herdr_bin = ui_ctx["herdr_bin"]
+        main_pane = ui_ctx.get("prev_pane")
+        if not main_pane:
+            return
+        try:
+            all_terms: Dict[str, str] = {}
+            for sp in _query_herdr_spaces(herdr_bin):
+                for tb in sp.get("tabs") or []:
+                    for t in tb.get("terminals") or []:
+                        if t.get("pane"):
+                            all_terms[str(t.get("terminal"))] = str(t.get("pane"))
+
+            def cols_of(addr: str) -> int:
+                info = self._hc_json(["get", addr], timeout=8, check=False)
+                return int(info.get("cols") or 0) if isinstance(info, dict) else 0
+
+            def rows_of(addr: str) -> int:
+                info = self._hc_json(["get", addr], timeout=8, check=False)
+                return int(info.get("rows") or 0) if isinstance(info, dict) else 0
+
+            main_addr = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+            for addr, pane in all_terms.items():
+                if pane == main_pane:
+                    main_addr = addr
+                    break
+            if not main_addr:
+                return
+
+            addrs = [main_addr] + [str(w["terminal"]) for w in launched[:n_workers]]
+            panes = [main_pane] + [all_terms.get(str(w["terminal"]), "") for w in launched[:n_workers]]
+            if any(not p for p in panes):
+                return
+            widths = [cols_of(a) for a in addrs]
+            if any(c <= 0 for c in widths):
+                return
+
+            if n_workers == 4:
+                # main | (w1/w3) | (w2/w4): main 25%, each grid column 37.5%.
+                self._herdr_balance_grid_columns(
+                    ui_ctx, addrs, panes, cols_of, rows_of, (0, 1, 2),
+                    (0.25, 0.375, 0.375),
+                )
+                return
+            if n_workers == 5:
+                # main | w1 | (w2/w3) | (w4/w5)
+                self._herdr_balance_grid_columns(
+                    ui_ctx, addrs, panes, cols_of, rows_of, (0, 1, 2, 4)
+                )
+                return
+            if n_workers == 6:
+                # main | (w1/w4) | (w2/w5) | (w3/w6)
+                self._herdr_balance_grid_columns(
+                    ui_ctx, addrs, panes, cols_of, rows_of, (0, 1, 2, 3)
+                )
+                return
+
+            px_per_col = self._herdr_calibrate_px_per_col(
+                herdr_bin, addrs, panes, cols_of, widths
+            )
+            if px_per_col is None:
+                return
+            # The rightmost probe uses the outer worker border; Herdr's nested
+            # split borders have a different px/column response. Calibrate the
+            # grid borders with small reversible probes and use the measured
+            # factor only when the observed delta is nonzero.
+            if n_workers > 3:
+                main_probe_before = cols_of(addrs[0])
+                self._herdr_do(herdr_bin, "pane.focus", {"pane": str(main_pane)})
+                self._herdr_do(
+                    herdr_bin, "pane.resize", {"direction": "left", "px": 3}
+                )
+                time.sleep(0.12)
+                main_probe_after = cols_of(addrs[0])
+                if main_probe_before - main_probe_after > 0:
+                    px_per_col = 3.0 / float(main_probe_before - main_probe_after)
+                    self._herdr_do(
+                        herdr_bin, "pane.resize", {"direction": "right", "px": 3}
+                    )
+                    time.sleep(0.08)
+
+            rects = _herdr_layout_tree(n_workers + 1).target_rects(1.0, 1.0)
+            ratio = rects[0][2]
+
+            def resize_edge(pane_idx: int, direction: str, px: float) -> None:
+                px = max(1, min(240, int(round(px))))
+                self._herdr_do(herdr_bin, "pane.focus", {"pane": panes[pane_idx]})
+                self._herdr_do(herdr_bin, "pane.resize", {"direction": direction, "px": px})
+                time.sleep(0.05)
+
+            # Full-height layouts are one horizontal chain. Rebalance directly
+            # toward each target width, keeping the old max-error feedback for
+            # the equal-column cases.
+            if all(abs(rects[k][3] - 1.0) < 1e-9 for k in range(n_workers + 1)):
+                total_width = float(sum(widths))
+                targets = [total_width * rects[k][2] for k in range(n_workers + 1)]
+                for _round in range(96):
+                    widths = [cols_of(a) for a in addrs]
+                    if any(c <= 0 for c in widths):
+                        return
+                    errors = [targets[k] - widths[k] for k in range(len(widths))]
+                    if max(abs(e) for e in errors) < 1:
+                        break
+                    widest = max(range(len(widths)), key=lambda k: widths[k] - targets[k])
+                    narrowest = min(range(len(widths)), key=lambda k: widths[k] - targets[k])
+                    move_cols = 1 if abs(errors[widest]) <= 6 else 2
+                    if widest < narrowest:
+                        resize_edge(widest + 1, "left", move_cols * px_per_col)
+                    else:
+                        resize_edge(widest - 1, "right", move_cols * px_per_col)
+                return
+
+            # Grid layouts: the top row supplies a sidebar-aware denominator
+            # for the main split; expanding or hiding the sidebar changes the
+            # live columns, not the target ratios.
+            rows = _herdr_grid_rows(rects, n_workers)
+            main_row = rows[0]
+            for _round in range(24):
+                widths = [cols_of(a) for a in addrs]
+                if any(c <= 0 for c in widths):
+                    return
+                row_total = widths[0] + sum(widths[k] for k in main_row)
+                target_main = float(row_total) * ratio
+                error = target_main - widths[0]
+                if abs(error) < 1:
+                    break
+                resize_edge(0, "right" if error > 0 else "left", abs(error) * px_per_col)
+
+            # Each visual worker row is an independent horizontal chain. Equalize
+            # columns within the row by moving width across that row's borders.
+            for row in rows:
+                for _round in range(64):
+                    widths = [cols_of(a) for a in addrs]
+                    if any(c <= 0 for c in widths):
+                        return
+                    row_widths = [widths[k] for k in row]
+                    spread = max(row_widths) - min(row_widths)
+                    if spread <= 1:
+                        break
+                    widest = max(range(len(row)), key=lambda k: row_widths[k])
+                    narrowest = min(range(len(row)), key=lambda k: row_widths[k])
+                    move_cols = 1 if spread <= 6 else 2
+                    # The focused pane is widened by `left` (toward its left
+                    # neighbour) or by `right` (toward its right neighbour).
+                    if widest < narrowest:
+                        resize_edge(row[widest + 1], "left", move_cols * px_per_col)
+                    else:
+                        resize_edge(row[widest - 1], "right", move_cols * px_per_col)
+
+            # Equalize visual rows vertically. Focus a lower-row cell and resize
+            # down/up to move height between adjacent grid rows.
+            for upper, lower in zip(rows, rows[1:]):
+                for _round in range(32):
+                    upper_h = rows_of(addrs[upper[0]])
+                    lower_h = rows_of(addrs[lower[0]])
+                    if upper_h <= 0 or lower_h <= 0:
+                        return
+                    error = lower_h - upper_h
+                    if abs(error) <= 1:
+                        break
+                    focus_idx = lower[0] if error > 0 else upper[0]
+                    direction = "down" if error > 0 else "up"
+                    resize_edge(focus_idx, direction, abs(error) * px_per_col)
+        except Exception:
+            return
+
+    def _herdr_calibrate_px_per_col(
+        self,
+        herdr_bin: str,
+        addrs: Sequence[str],
+        panes: Sequence[str],
+        cols_of,
+        widths: Sequence[int],
+    ) -> Optional[float]:
+        """Measure Herdr's live px per column by probing the rightmost border.
+
+        Focusing the rightmost pane and resizing ``left`` widens it and narrows
+        its left neighbour. The observed column gain gives a live conversion
+        factor that accounts for font, zoom, gaps and nested-split geometry.
+        """
+        if len(addrs) < 2 or any(c <= 0 for c in widths):
+            return None
+        probe_px = 24
+        last = len(addrs) - 1
+        before = widths[last]
+        self._herdr_do(herdr_bin, "pane.focus", {"pane": panes[last]})
+        ok, _ = self._herdr_do(
+            herdr_bin, "pane.resize", {"direction": "left", "px": probe_px}
+        )
+        if not ok:
+            return None
+        time.sleep(0.12)
+        after = cols_of(addrs[last])
+        if after <= before:  # focused rightmost pane must widen on `left`
+            return None
+        px_per_col = probe_px / float(after - before)
+        if px_per_col < 1.5 or px_per_col > 60:
+            return None
+        return px_per_col
 
     def spawn_worker(
         self,
@@ -1741,11 +2323,6 @@ class HcBackend:
             "--label", f"baton_worker={worker['name']}",
             "--label", f"baton_mode={worker['mode']}",
         ]
-        if ui_ctx and ui_ctx.get("active") and not ui_ctx.get("explicit_split") and worker_index == 0:
-            run_cmd.extend([
-                "--label", f"herdr.space={ui_ctx['space_id']}",
-                "--label", f"herdr.tab={ui_ctx['fleet_tab_id']}",
-            ])
         run_cmd.extend(["--cwd", str(work_cwd)])
         if owned_coord:
             run_cmd.append("--no-notify")
@@ -1764,20 +2341,33 @@ class HcBackend:
 
     def inspect_boot(self, worker: Dict[str, Any]) -> Dict[str, Any]:
         addr = worker["terminal"]
-        info = self._hc_json(["get", addr], timeout=8, check=False)
+        try:
+            info = self._hc_json(["get", addr], timeout=12, check=False)
+        except Exception:
+            return {"known": False}
         if not isinstance(info, dict) or ("address" not in info and "state" not in info):
             return {"known": False}
         proc_state = str(info.get("state") or "")
         raw_st = info.get("status")
         st_name = (raw_st.get("state") if isinstance(raw_st, dict) else raw_st) or ""
         msg_hint = (raw_st.get("msg") if isinstance(raw_st, dict) else "") or ""
+        turn = int(info.get("turn") or 0)
+        ready = st_name in ("idle", "done")
+        # Read the screen only during startup (turn 0 / not ready) to spot trust
+        # prompts that don't set `status.state = blocked` (notably Grok Build).
+        # Once ready, `hc get` status alone is enough and we avoid hc read churn.
+        screen = ""
+        if not ready or turn <= int(worker.get("boot_turn") or 0):
+            screen = self.read_screen({"terminal": addr}, lines=30)
         return {
             "known": True,
             "proc_state": proc_state,
             "exit_code": info.get("exit_code"),
-            "ready": st_name in ("idle", "done"),
-            "turn": int(info.get("turn") or 0),
-            "check_trust": (st_name in ("blocked", "") or "trust" in str(msg_hint).lower()),
+            "ready": ready,
+            "turn": turn,
+            "check_trust": (st_name in ("blocked", "") or "trust" in str(msg_hint).lower()
+                            or bool(detect_folder_trust_keys(screen))),
+            "screen": screen,
         }
 
     def inspect_worker(self, worker: Dict[str, Any]) -> Dict[str, Any]:
@@ -1821,7 +2411,13 @@ class HcBackend:
         }
 
     def read_screen(self, worker: Dict[str, Any], lines: int = 30) -> str:
-        return self._hc_text(["read", "--lines", str(lines), worker["terminal"]], timeout=10)
+        # `hc read` spawns a fresh CLI process; when several workers boot at once
+        # they compete for the hc server. Never let a slow read abort dispatch:
+        # an empty screen degrades to status-only readiness from `hc get`.
+        try:
+            return self._hc_text(["read", "--lines", str(lines), worker["terminal"]], timeout=12)
+        except Exception:
+            return ""
 
     def send_keys(self, worker: Dict[str, Any], keys: Sequence[str]) -> None:
         self._hc_json(["keys", worker["terminal"], *keys], timeout=8, check=False)
@@ -2938,7 +3534,6 @@ class FleetManager:
             raise ValueError(f"invalid isolation mode {isolation!r}; expected auto, cow, or worktree")
 
         visible = (not bg) and (split is not False)
-        explicit_split = bool(split and not bg)
 
         backend_name = resolve_backend_name(backend, machine=machine)
         rt = get_backend(backend_name)
@@ -2971,7 +3566,7 @@ class FleetManager:
         launched: List[Dict[str, Any]] = []
         created_sandboxes: List[Tuple[pathlib.Path, str]] = []
         ui_ctx: Dict[str, Any] = (
-            rt.prepare_ui(project, short_tok, machine=machine, visible=visible, explicit_split=explicit_split)
+            rt.prepare_ui(project, short_tok, machine=machine, visible=visible)
             if hasattr(rt, "prepare_ui")
             else {}
         )

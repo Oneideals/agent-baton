@@ -36,8 +36,7 @@ baton fleet dispatch \
 
 Optional runtime flags:
 - `--backend auto|hc|tmux|pty` (or `BATON_FLEET_BACKEND`): defaults to `auto` (`hc` -> `tmux` -> zero-dependency Python `pty`; inside `$TMUX` without `$HC_TERMINAL_ID`, prefers `tmux`).
-- Visible layout (default in Herdr / `tmux`): when Herdr.app is running (`herdr-app status`), `dispatch` opens a dedicated `fleet:<id>` tab in Herdr with workers split side-by-side; inside `$TMUX`, workers split panes in the active window.
-- `--split`: in Herdr.app, split workers directly beside your focused pane instead of creating a new tab.
+- Visible layout in Herdr (default): `dispatch` splits worker panes **inside your current tab**: 1 worker → 50/50; 2 workers → 3 full-height columns (main/w1/w2); 3 workers → 4 full-height columns; 4+ workers → main keeps a full-height left column (about 25%) and workers fill a balanced grid on the right (2×2 for 4, 2×3 for 6). After layout, panes are best-effort auto-resized: the code measures the live px-per-column and iteratively reduces column-count error. Exact equality depends on Herdr's integer-column rounding and any concurrent manual resizing. No dedicated tab is created. `--split` is equivalent (kept as an explicit no-op flag). Inside `$TMUX`, workers still split panes in the active window.
 - `--bg`: suppress visible panes/tabs and keep workers in hidden background PTYs.
 - `--open`: when running outside Herdr/`$TMUX` (`pty` or standalone `tmux`), also open attach tabs in macOS `Terminal.app` or `iTerm2`.
 
