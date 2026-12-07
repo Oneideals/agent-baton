@@ -24,8 +24,13 @@ SCISSORS_LINE_RE = re.compile(r"^#\s*-+\s*>8\s*-+\s*$")
 GIT_COMMENT_LINE_RE = re.compile(r"^#(?:\s|$)")
 
 META_LINE = re.compile(r"^(Agent Tool|Session ID):", re.IGNORECASE)
+# `\s*` before the anchor: `.match()` with a bare `^` was defeated by a single
+# leading space, which git does NOT strip from trailers. The vendor list is
+# widened to a generic "any AI/agent co-author" shape so a custom agent name
+# cannot slip through either.
 AGENT_COAUTHOR = re.compile(
-    r"^Co-Authored-By: .*(claude|codex|antigravity|agy|alma|workbuddy|qoder|zcode|hunyuan|deepseek|copilot|gemini|cursor|智能体)",
+    r"^\s*Co-Authored-By:.*(claude|codex|antigravity|agy|alma|workbuddy|qoder|zcode|hunyuan|deepseek|copilot|gemini|cursor|智能体"
+    r"|\bagent\b|\bbot\b|\bassistant\b|noreply@anthropic\.com)",
     re.IGNORECASE,
 )
 

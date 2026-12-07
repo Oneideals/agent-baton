@@ -161,6 +161,12 @@ def detect_folder_trust_keys(screen: str) -> Optional[List[str]]:
         "posing security risks",   # Grok's wording
     )):
         return None
+    # A live agent prompt AFTER the trust wording means the wording was the agent's
+    # own output (a doc it is reviewing, a log tail), not an unresolved dialog.
+    # Without this gate a `:ro:` worker discussing trust would get an Enter
+    # injected into its active prompt, submitting whatever it had typed.
+    if not _has_blocking_dialog(screen):
+        return None
     # Determine cursor row vs Yes/Trust row so we move `up` or `down` accurately
     lines = screen.splitlines()
     no_cursor_idx: Optional[int] = None
@@ -719,7 +725,11 @@ def _herdr_grid_rows(
         y, h = rects[cell][1], rects[cell][3]
         grouped.setdefault((round(y, 6), round(h, 6)), []).append(cell)
     rows = [sorted(cells) for _, cells in sorted(grouped.items())]
-    return [[cell for cell in row if cell != 0] for row in rows]
+    # Drop cell 0 (the main pane), then drop any row left EMPTY by that removal.
+    # A full-height main pane groups alone in layouts where workers share no row
+    # with it (n_workers >= 4), which would otherwise yield an empty row that the
+    # callers index into (`lower[0]`) and blow up on.
+    return [row for row in ([cell for cell in row if cell != 0] for row in rows) if row]
 
 
 def _pick_herdr_space(herdr_bin: str, status: Dict[str, Any], project: pathlib.Path) -> str:
@@ -1136,7 +1146,11 @@ def _wait_pty_turn(
             except OSError:
                 pass
         cur_log_size = lpath.stat().st_size if (lpath and lpath.is_file()) else 0
-        if cur_log_size > pre_log_size + max(4, msg_len):
+        # The PTY echoes the pasted message back (plus bracketed-paste markers and a
+        # newline), so the echo alone can clear a `msg_len`-sized threshold and make an
+        # agent that has not started yet look like it produced output. Require real
+        # output beyond the echo before trusting the stable-screen heuristic.
+        if cur_log_size > pre_log_size + msg_len * 2 + 64:
             saw_output = True
         if saw_output and not has_osc_fn():
             scr = read_screen_fn(25)
@@ -2271,7 +2285,10 @@ class HcBackend:
                     focus_idx = lower[0] if error > 0 else upper[0]
                     direction = "down" if error > 0 else "up"
                     resize_edge(focus_idx, direction, abs(error) * px_per_col)
-        except Exception:
+        except Exception as exc:
+            # Best-effort resize must never fail dispatch, but a silent swallow here
+            # hides layout regressions (and leaves the panes partially moved). Log it.
+            print(f"[baton fleet] herdr layout balance skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
             return
 
     def _herdr_calibrate_px_per_col(
@@ -2581,7 +2598,10 @@ class TmuxBackend:
             attach_cmd = f"tmux attach -t {shlex.quote(actual_sess)}"
 
         try:
-            self._tmux(["set-option", "-t", pane_id, "remain-on-exit", "on"], timeout=10)
+            # `-p` scopes the option to the PANE. Without it `set-option -t <pane>`
+            # targets the pane's WINDOW, so `remain-on-exit on` would leak to every
+            # sibling pane — including the caller's own conversation pane.
+            self._tmux(["set-option", "-p", "-t", pane_id, "remain-on-exit", "on"], timeout=10)
             self._tmux(["pipe-pane", "-o", "-t", pane_id, f"cat >> {shlex.quote(str(log_path))}"], timeout=10)
             self._tmux(["respawn-pane", "-k", "-t", pane_id, "-c", str(work_cwd), *wrapped_argv], timeout=15)
         except Exception:
@@ -2834,11 +2854,20 @@ class PtyBackend:
             time.sleep(0.04)
 
         if status_resp is None:
+            # The holder may already have forked its child into a NEW session
+            # (`preexec_fn=os.setsid`), so terminating the holder alone leaves that
+            # child running as an orphan against a sandbox the dispatch rollback is
+            # about to delete. Kill the holder's whole process group as well.
             try:
                 holder.terminate()
                 holder.wait(timeout=1.0)
             except Exception:
                 pass
+            try:
+                os.killpg(os.getpgid(holder.pid), signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+            sock_path.unlink(missing_ok=True)
             raise RuntimeError(f"pty holder for {worker['name']} did not open socket in time: {sock_path}")
 
         self._spawned_procs[str(sock_path)] = holder
@@ -3114,7 +3143,11 @@ class PtyBackend:
                     pass
 
         if sock_s:
-            pathlib.Path(str(sock_s)).unlink(missing_ok=True)
+            # Only unlink once the worker is actually known dead. Deleting the socket
+            # while the holder is still alive destroys the only handle that could be
+            # used to retry, leaving an unreachable process behind.
+            if shutdown_ok or state_alive is False:
+                pathlib.Path(str(sock_s)).unlink(missing_ok=True)
 
     def terminate_parent(self, manifest: Dict[str, Any]) -> None:
         return None
@@ -3265,7 +3298,12 @@ class FleetManager:
             raise ValueError("RW sandbox requires at least one commit in the repository (HEAD is unborn)")
 
         dot_git = project / ".git"
-        is_linked_worktree = dot_git.is_file()
+        # `.git` must be a real directory for the CoW clone to be isolated. A pointer
+        # FILE is a linked worktree; a SYMLINK (e.g. `git clone --separate-git-dir`,
+        # a dotfile manager, or a hand-made link) is just as dangerous — `cp -cR`
+        # copies the symlink verbatim, so the sandbox would run git against the HOST
+        # repo and every sandbox commit would land on the user's branch.
+        is_linked_worktree = dot_git.is_file() or dot_git.is_symlink()
         sandbox_dir.parent.mkdir(parents=True, exist_ok=True)
         chosen = isolation
 
@@ -3769,13 +3807,24 @@ class FleetManager:
 
         deadline = time.monotonic() + max(1, timeout)
         wait_res: Any = {}
+        workers_state: List[Dict[str, Any]] = []
         while True:
             rem = int(max(1, round(deadline - time.monotonic())))
             wait_res = rt.wait_step(manifest, mode, rem)
             workers_state = self._inspect_workers_live(manifest, backend=rt)
             any_blocked = [w for w in workers_state if w["live_status"] in ("blocked", "error") or w.get("delivery_failed")]
             all_settled = all(w["settled"] for w in workers_state)
-            if (any_worker and any(w["settled"] or w["live_status"] in ("blocked", "error") for w in workers_state)) or all_settled or any_blocked or time.monotonic() >= deadline:
+            # A blocked worker needs attention, but returning immediately abandons the
+            # others mid-task. Keep waiting until every worker is settled OR blocked
+            # (so the caller gets a complete picture in one call); `--any-worker`
+            # keeps its early-exit semantics.
+            all_resolved = all(w["settled"] or w in any_blocked for w in workers_state)
+            if any_worker:
+                if any(w["settled"] or w in any_blocked for w in workers_state):
+                    break
+            elif all_settled or all_resolved:
+                break
+            if time.monotonic() >= deadline:
                 break
 
         if all_settled and manifest.get("status") == "running":
@@ -3788,6 +3837,7 @@ class FleetManager:
             "mode": mode,
             "wait_meta": wait_res,
             "all_settled": all_settled,
+            "still_working": [w["name"] for w in workers_state if not w["settled"] and w not in any_blocked],
             "blocked_or_attention": [
                 {
                     "name": w["name"],

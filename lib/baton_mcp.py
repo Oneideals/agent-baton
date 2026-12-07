@@ -317,7 +317,10 @@ def _handle_start(store: baton_core.Store, arguments: Dict[str, Any], project: p
         _opt_str_list(arguments, "files") or [],
         sess,
         intent=_opt_str(arguments, "intent") or "write",
-        pid_ephemeral=not bool(sess),
+        # Mirror the CLI (`pid_ephemeral=(args.pid is None)`): the MCP server has no
+        # host PID to report, so record an ephemeral lease rather than the server's
+        # own PID — otherwise liveness tracks the server process, not the agent.
+        pid_ephemeral=True,
     )
 
 
@@ -462,7 +465,10 @@ def _handle_pickup(store: baton_core.Store, arguments: Dict[str, Any], project: 
         allow_same_tool=_parse_bool(arguments.get("allow_same_tool"), False),
         handoff_id=_opt_str(arguments, "handoff_id"),
         workstream=_opt_str(arguments, "workstream"),
-        pid_ephemeral=not bool(sess),
+        # Mirror the CLI (`pid_ephemeral=(args.pid is None)`): the MCP server has no
+        # host PID to report, so record an ephemeral lease rather than the server's
+        # own PID — otherwise liveness tracks the server process, not the agent.
+        pid_ephemeral=True,
     )
 
 
@@ -506,7 +512,10 @@ def _handle_resume(store: baton_core.Store, arguments: Dict[str, Any], project: 
         last_n=_parse_int(arguments.get("last_n"), None, "last_n", min_value=1),
         accept=_parse_bool(arguments.get("accept"), True),
         allow_same_tool=_parse_bool(arguments.get("allow_same_tool"), False),
-        pid_ephemeral=not bool(sess),
+        # Mirror the CLI (`pid_ephemeral=(args.pid is None)`): the MCP server has no
+        # host PID to report, so record an ephemeral lease rather than the server's
+        # own PID — otherwise liveness tracks the server process, not the agent.
+        pid_ephemeral=True,
     )
 
 

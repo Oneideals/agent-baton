@@ -1302,6 +1302,8 @@ def main(argv: List[str] = None) -> int:
                     print(f"# Fleet Summary: {res['run_id']} — {res['goal']}")
                     if res.get("ro_workspace_clean") is False:
                         print(f"WARNING: unexpected main-workspace changes detected: {res['ro_unexpected_edits']}")
+                        if res.get("ro_further_modified"):
+                            print(f"WARNING: already-dirty files modified during the run: {res['ro_further_modified']}")
                     for w in res["workers"]:
                         print(f"\n## {w['name']} [{w['agent']}:{w['mode']}] (terminal={w['terminal']}, status={w['status']}, source={w['source']})")
                         if w["diff_stat"]:
@@ -1322,6 +1324,8 @@ def main(argv: List[str] = None) -> int:
                     print(f"applied {res['worker']} ({res['agent']}) to working tree: {', '.join(res['files'])}")
                 else:
                     print(res.get("message", "no changes applied"))
+                    # A no-op apply must not look like success to scripts/CI.
+                    return 1
             elif args.fleet_cmd == "clean":
                 res = fm.clean(proj, args.run_id, purge_reports=args.purge)
                 print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"cleaned {res['run_id']} ({len(res['cleaned_terminals'])} terminals removed; reports_preserved={res['reports_preserved']})")

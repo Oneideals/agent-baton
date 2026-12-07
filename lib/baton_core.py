@@ -140,6 +140,11 @@ DIFF_SECRET_PATTERNS = [
     (re.compile(r"(?i)(?:api_key|access_token|secret_key|private_token|private_key|password|passwd|secret|token)(?:_[a-z0-9_]+)?\s*[:=]\s*(?:['\"][^'\"\s]{12,}['\"]|(?!(?:self|cls|os|sys|arguments|params|kwargs)\.)(?![A-Za-z_][A-Za-z0-9_.]*\s*\()[A-Za-z0-9_\-+/=!@#$%^&*.]{16,})"), "Generic API Token Assignment"),
 ]
 
+_DUMMY_SECRET_MARKERS = (
+    "example", "placeholder", "your_", "dummy", "test_", "sample",
+    "replace", "changeme", "${", "fake",
+)
+
 _FALLBACK_TOOL_ALIASES = {
     "claude-code": "claude",
     "cc": "claude",
@@ -181,6 +186,25 @@ def parse_ts(value: str) -> Optional[dt.datetime]:
         return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+_TS_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+
+def ts_sort_key(value: Any) -> Tuple[float, str]:
+    """Order events by real instant, not by lexicographic `ts` string.
+
+    `now_utc()` always emits `Z`, but `validate_event` accepts any tz-aware ISO-8601,
+    so an imported event carrying `+08:00` sorted *after* a genuinely newer `Z` event
+    (`"…T10:…" > "…T02:…"` as strings). That made a superseded memory win over the
+    newer one. Unparseable values sort oldest, with the raw string as a tiebreak so
+    ordering stays stable.
+    """
+    raw = str(value or "")
+    parsed = parse_ts(raw)
+    if parsed is None:
+        return (0.0, raw)
+    return (parsed.astimezone(dt.timezone.utc).timestamp(), raw)
 
 
 def validate_event(event: Dict[str, Any]) -> List[str]:
@@ -583,7 +607,12 @@ class Store:
         if not path.exists():
             return []
         result = []
-        for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        # `.split("\n")` NOT `.splitlines()`: the latter also breaks on U+0085 /
+        # U+2028 / U+2029, which `json.dumps(..., ensure_ascii=False)` leaves raw
+        # inside JSONL string values. One valid record containing a pasted U+2028 was
+        # torn into two `_malformed` sentinels, which then blocked `archive` and
+        # `prune_project_heartbeats` for the whole store.
+        for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").split("\n"), 1):
             if not line.strip():
                 continue
             try:
@@ -733,6 +762,27 @@ class Store:
             return {"state": "dirty" if changes else "clean", "head": head_sha, "branch": branch_name, "changes": changes}
         except (IndexError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
             return {"state": "unknown", "error": str(exc)}
+
+    def _progress_md_hand_edited(self, project: pathlib.Path) -> bool:
+        """True if ``PROGRESS.md`` holds content baton would NOT regenerate itself.
+
+        `checkpoint` rewrites PROGRESS.md as a projection, so it is almost always
+        dirty right after one — treating that as "uncommitted changes" would block
+        rollback entirely. But a hand-edit IS destroyed by the rollback's hard
+        reset, so compare durable content (volatile timestamp line stripped) against
+        a fresh render. If re-rendering fails, assume hand-edited and protect it.
+        """
+        path = project / "PROGRESS.md"
+        try:
+            on_disk = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        try:
+            regenerated = self.render_progress_md(project)
+        except Exception:
+            return True
+        strip = _VOLATILE_PROJECTION_LINE.sub
+        return strip("", on_disk).strip() != strip("", regenerated).strip()
 
     def normalize_files(self, project: pathlib.Path, files: List[str]) -> List[str]:
         # 返回仓库相对路径的**原始大小写**。重叠比较时再各自 casefold。
@@ -3021,6 +3071,12 @@ class Store:
         timeout: int,
         err_prefix: str,
     ) -> List[str]:
+        # NOTE: no dirty-file guard here, by design. `rollback --file <path>` restores
+        # exactly the named paths and discards their uncommitted edits — that IS the
+        # documented contract (see test_rollback_ref_single_file_and_untracked_backup:
+        # "Single-file rollback leaves other modified files untouched"). An earlier
+        # attempt to add a guard broke that contract; the full-tree path guards because
+        # it resets EVERYTHING, which is a different operation.
         normalized_files = self.normalize_files(project, files)
         missing = []
         for f in normalized_files:
@@ -3122,13 +3178,29 @@ class Store:
             facts = self.git_facts(project)
             if facts.get("state") == "unknown":
                 raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
-            non_meta = [
-                c.get("path", str(c)) if isinstance(c, dict) else (c.split(" ", 1)[1] if " " in c else str(c))
-                for c in facts.get("changes", [])
-            ]
-            if non_meta:
+            # Read RAW `git status` here, not `git_facts(...)["changes"]`: the latter
+            # filters out baton meta (including root PROGRESS.md), so a hand-edited
+            # PROGRESS.md was invisible to this guard and the reset below destroyed it.
+            raw = subprocess.run(
+                ["git", "-C", str(project), "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+            dirty_paths = []
+            for raw_line in raw.stdout.split("\n"):
+                if not raw_line.strip():
+                    continue
+                path_part = raw_line[3:].strip()
+                if " -> " in path_part:
+                    path_part = path_part.rsplit(" -> ", 1)[1]
+                if path_part.startswith(".agent-baton/") or path_part == ".agent-baton.md":
+                    continue
+                if path_part == "PROGRESS.md" and not self._progress_md_hand_edited(project):
+                    # baton regenerates PROGRESS.md itself; only a hand-edit is at risk.
+                    continue
+                dirty_paths.append(path_part)
+            if dirty_paths:
                 raise ValueError(
-                    f"cannot rollback: working tree has uncommitted changes in {non_meta}. "
+                    f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. "
                     "Stash or checkpoint them first, or pass force=True."
                 )
 
@@ -3258,12 +3330,26 @@ class Store:
             facts = self.git_facts(project)
             if facts.get("state") == "unknown":
                 raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
-            non_meta = [
-                c.get("path", str(c)) if isinstance(c, dict) else (c.split(" ", 1)[1] if " " in c else str(c))
-                for c in facts.get("changes", [])
-            ]
-            if non_meta:
-                raise ValueError(f"cannot rollback: working tree has uncommitted changes in {non_meta}. Stash or checkpoint them first, or pass force=True.")
+            # Raw `git status`, not `git_facts(...)["changes"]` — see `rollback()`.
+            raw = subprocess.run(
+                ["git", "-C", str(project), "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+            dirty_paths = []
+            for raw_line in raw.stdout.split("\n"):
+                if not raw_line.strip():
+                    continue
+                path_part = raw_line[3:].strip()
+                if " -> " in path_part:
+                    path_part = path_part.rsplit(" -> ", 1)[1]
+                if path_part.startswith(".agent-baton/") or path_part == ".agent-baton.md":
+                    continue
+                if path_part == "PROGRESS.md" and not self._progress_md_hand_edited(project):
+                    # baton regenerates PROGRESS.md itself; only a hand-edit is at risk.
+                    continue
+                dirty_paths.append(path_part)
+            if dirty_paths:
+                raise ValueError(f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. Stash or checkpoint them first, or pass force=True.")
 
         res = subprocess.run(["git", "-C", str(project), "reset", "--hard", target], capture_output=True, text=True, env=git_env, timeout=timeout)
         if res.returncode != 0:
@@ -3435,7 +3521,7 @@ class Store:
                 e for e in events
                 if "_malformed" not in e and (include_private or not e.get("private"))
             ),
-            key=lambda e: e.get("ts", ""),
+            key=lambda e: ts_sort_key(e.get("ts", "")),
         )
 
     def active_memories(
@@ -3465,7 +3551,7 @@ class Store:
             and (category is None or event.get("category") == category)
             and self._memory_not_expired(event)
         ]
-        return sorted(memories, key=lambda e: (e.get("ts", ""), e.get("memory_key", "")), reverse=True)
+        return sorted(memories, key=lambda e: (ts_sort_key(e.get("ts", "")), e.get("memory_key", "")), reverse=True)
 
     @staticmethod
     def _memory_not_expired(event: Dict[str, Any]) -> bool:
@@ -3485,7 +3571,7 @@ class Store:
             if event.get("kind") == "memory" and event.get("memory_key") == key
             and (proj_str is None or event.get("project") in (proj_str, None))
         ]
-        chain.sort(key=lambda event: event.get("ts", ""))
+        chain.sort(key=lambda event: ts_sort_key(event.get("ts", "")))
         return {"key": key, "chain": chain, "count": len(chain)}
 
     @staticmethod
@@ -3575,7 +3661,7 @@ class Store:
                 scored_matches.append((score, event))
 
         # 按相关度分数降序、时间戳降序排序
-        scored_matches.sort(key=lambda item: (item[0], item[1].get("ts", "")), reverse=True)
+        scored_matches.sort(key=lambda item: (item[0], ts_sort_key(item[1].get("ts", ""))), reverse=True)
         return [item[1] for item in scored_matches[:effective_limit]]
 
     @staticmethod
@@ -3680,7 +3766,7 @@ class Store:
             scope = event.get("project") or "global"
             key_scopes.setdefault(key, set()).add(scope)
             prev = latest_by_scope_key.get((scope, key))
-            if prev is None or event.get("ts", "") >= prev.get("ts", ""):
+            if prev is None or ts_sort_key(event.get("ts", "")) >= ts_sort_key(prev.get("ts", "")):
                 latest_by_scope_key[(scope, key)] = event
         out: Dict[str, Dict[str, Any]] = {}
         for (scope, key), ev in latest_by_scope_key.items():
@@ -3726,7 +3812,7 @@ class Store:
         if not selected:
             lines.extend(["_暂无有效记忆。_", ""])
             return "\n".join(lines) + "\n"
-        sorted_sel = sorted(selected, key=lambda e: e.get("ts", ""), reverse=True)
+        sorted_sel = sorted(selected, key=lambda e: ts_sort_key(e.get("ts", "")), reverse=True)
         for event in sorted_sel:
             lines.append(f"### {event.get('memory_key')}")
             lines.append("")
@@ -3929,7 +4015,7 @@ class Store:
                 raise ValueError(f"refusing to prune malformed JSONL: {path}")
             stale_pairs = [
                 (idx, x) for idx, x in enumerate(rows)
-                if x.get("kind") == "heartbeat" and (x.get("ts", "") or "9999") < cutoff
+                if x.get("kind") == "heartbeat" and ts_sort_key(x.get("ts", "")) < ts_sort_key(cutoff)
             ]
             if not stale_pairs:
                 return 0
@@ -4863,36 +4949,119 @@ class Store:
             "is_progress_only": is_progress_only,
         }
 
-    def filter_staged_sensitive_files(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> List[str]:
+    def _staged_path_records(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> List[Tuple[str, List[str]]]:
+        """Parse `git diff --cached --name-status -z` into `(status, [paths])`.
+
+        A rename/copy record carries BOTH the original and the destination path,
+        so a sensitive file cannot be laundered past the filter by renaming it to
+        an innocuous name (`git mv .env config.txt` reports only `config.txt` under
+        `--name-only`, which is why that form was insufficient).
+        """
         out = subprocess.run(
-            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "-z"],
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-status", "-z"],
             capture_output=True, env=env, timeout=timeout,
         )
-        staged = [
+        fields = [
             p for p in _scrub_surrogates(out.stdout.decode("utf-8", "surrogateescape")).split("\0")
             if p
         ]
-        unstaged = []
-        for path in staged:
-            if any(w.search(path) for w in SENSITIVE_WHITELIST_PATTERNS):
-                continue
-            if any(p.search(path) for p in SENSITIVE_FILE_PATTERNS):
-                res = subprocess.run(["git", "-C", str(project), "reset", "HEAD", "--", path], capture_output=True, env=env, timeout=timeout)
-                if res.returncode != 0:
-                    subprocess.run(["git", "-C", str(project), "rm", "--cached", "-f", "--", path], capture_output=True, env=env, timeout=timeout)
-                unstaged.append(path)
+        records: List[Tuple[str, List[str]]] = []
+        i = 0
+        while i < len(fields):
+            status = fields[i]
+            i += 1
+            if status[:1] in ("R", "C"):
+                # `R100\0<orig>\0<dest>\0`
+                if i + 1 >= len(fields):
+                    break
+                records.append((status, [fields[i], fields[i + 1]]))
+                i += 2
+            else:
+                if i >= len(fields):
+                    break
+                records.append((status, [fields[i]]))
+                i += 1
+        return records
+
+    def filter_staged_sensitive_files(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> List[str]:
+        unstaged: List[str] = []
+        for _status, paths in self._staged_path_records(project, env, timeout=timeout):
+            for path in paths:
+                if any(w.search(path) for w in SENSITIVE_WHITELIST_PATTERNS):
+                    continue
+                if any(p.search(path) for p in SENSITIVE_FILE_PATTERNS):
+                    res = subprocess.run(["git", "-C", str(project), "reset", "HEAD", "--", path], capture_output=True, env=env, timeout=timeout)
+                    if res.returncode != 0:
+                        subprocess.run(["git", "-C", str(project), "rm", "--cached", "-f", "--", path], capture_output=True, env=env, timeout=timeout)
+                    if path not in unstaged:
+                        unstaged.append(path)
         return unstaged
 
+    def _scan_text_for_secret(self, added_content: str) -> Optional[Tuple[str, str]]:
+        """Match one added line against the secret patterns, returning `(name, redacted)`.
+
+        The `dummy_markers` allowlist is applied only to the *matched value*, never to
+        the whole line: a live credential next to a `# sample` comment must still be
+        reported. A genuine placeholder (`api_key = "your_example_key_here"`) is still
+        skipped because the marker sits inside the value itself.
+        """
+        for pat, name in DIFF_SECRET_PATTERNS:
+            m = pat.search(added_content)
+            if not m:
+                continue
+            if name == "Generic API Token Assignment":
+                matched = m.group(0)
+                value_part = matched.rsplit("=", 1)[-1].rsplit(":", 1)[-1].strip().strip("'\"")
+                if any(d in value_part.lower() for d in _DUMMY_SECRET_MARKERS):
+                    continue
+            snippet = m.group(0)
+            redacted = snippet[:2] + "***" + f"(len={len(snippet)})" if len(snippet) > 8 else "[REDACTED]"
+            return (name, redacted)
+        return None
+
+    def _staged_blobs_missing_from_diff(self, project: pathlib.Path, env: Dict[str, str], diff_text: str, timeout: int = 15) -> List[str]:
+        """Return staged paths whose content produced no `+` lines in ``diff_text``.
+
+        A path marked `-diff` in `.gitattributes`, or detected as binary, is rendered
+        by git as `Binary files a/X and b/X differ` with no added lines — so the
+        text scan cannot see it. Those blobs are scanned separately by content.
+        """
+        try:
+            records = self._staged_path_records(project, env, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        covered = {
+            hdr[4:].strip().strip('"')[2:]
+            for hdr in diff_text.split("\n")
+            if hdr.startswith("+++ ")
+        }
+        # `+++ b/<path>` covers the added side; deletions show `+++ /dev/null`.
+        binary_or_hidden: List[str] = []
+        for status, paths in records:
+            if status[:1] in ("R", "C"):
+                continue
+            dest = paths[-1]
+            if dest in covered:
+                continue
+            binary_or_hidden.append(dest)
+        return binary_or_hidden
+
     def scan_staged_diff_for_secrets(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> Optional[tuple[str, str, str]]:
-        dummy_markers = ("example", "placeholder", "your_", "dummy", "test_", "sample", "replace", "changeme", "${", "fake")
         out = subprocess.run(
-            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached"],
+            # `--no-color`/`--no-textconv` are required: `color.ui=always` prefixes every
+            # line with ANSI escapes (breaking the `+++ `/`+` prefix tests), and a
+            # textconv filter could rewrite the content being scanned.
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "-c", "color.ui=false",
+             "diff", "--cached", "--no-color", "--no-textconv"],
             capture_output=True, text=True, errors="replace", env=env, timeout=timeout,
         )
         if out.returncode != 0:
             raise RuntimeError(f"git diff --cached failed: {out.stderr.strip()}")
         current_file = "unknown"
-        for line in out.stdout.splitlines():
+        # `.split("\n")` rather than `.splitlines()`: the latter also breaks on
+        # U+0085/U+2028/U+2029, which `json.dumps` leaves raw inside JSONL strings.
+        for line in out.stdout.split("\n"):
+            line = line.rstrip("\r")
             if line.startswith("+++ "):
                 hdr = line[4:].strip().strip('"')
                 if hdr.startswith("b/"):
@@ -4901,16 +5070,23 @@ class Store:
                     current_file = hdr
                 continue
             if line.startswith("+") and not line.startswith("+++"):
-                added_content = line[1:]
-                lower_added = added_content.lower()
-                for pat, name in DIFF_SECRET_PATTERNS:
-                    m = pat.search(added_content)
-                    if m:
-                        if name == "Generic API Token Assignment" and any(d in lower_added for d in dummy_markers):
-                            continue
-                        snippet = m.group(0)
-                        redacted = snippet[:2] + "***" + f"(len={len(snippet)})" if len(snippet) > 8 else "[REDACTED]"
-                        return (name, redacted, current_file)
+                hit = self._scan_text_for_secret(line[1:])
+                if hit:
+                    return (hit[0], hit[1], current_file)
+
+        # Fallback: paths whose diff emitted no added lines (binary / `-diff`), scanned
+        # by reading the staged blob straight out of the index.
+        for path in self._staged_blobs_missing_from_diff(project, env, out.stdout, timeout=timeout):
+            blob = subprocess.run(
+                ["git", "-C", str(project), "cat-file", "blob", f":{path}"],
+                capture_output=True, text=True, errors="replace", env=env, timeout=timeout,
+            )
+            if blob.returncode != 0:
+                continue
+            for line in blob.stdout.split("\n"):
+                hit = self._scan_text_for_secret(line.rstrip("\r"))
+                if hit:
+                    return (hit[0], hit[1], path)
         return None
 
     @staticmethod

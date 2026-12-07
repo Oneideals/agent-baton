@@ -188,12 +188,12 @@ def _redact_value(value: Any) -> Any:
         for k, v in value.items():
             ks = str(k)
             if _is_sensitive_key(ks):
+                # A sensitive key redacts its WHOLE subtree: recursing here would only
+                # re-check inner key names, so `{"api_key": {"value": "sk-..."}}` leaked.
                 if isinstance(v, str):
                     out[ks] = "[REDACTED]" if v else v
                 elif isinstance(v, list):
-                    out[ks] = [("[REDACTED]" if isinstance(x, str) and x else _redact_value(x)) for x in v]
-                elif isinstance(v, dict):
-                    out[ks] = _redact_value(v)
+                    out[ks] = [("[REDACTED]" if isinstance(x, str) and x else "[REDACTED]") for x in v]
                 elif v is None or isinstance(v, bool):
                     out[ks] = v
                 else:
@@ -525,10 +525,19 @@ def iter_jsonl_safe(
                                 break
                         if loss is not None:
                             loss.oversized_lines += 1
+                            # A bare counter made the drop invisible; a dropped record can
+                            # turn a COMPLETED tool call into a "dangling" one, which is
+                            # indistinguishable from a killed session. Make it visible.
+                            loss.warnings.append(
+                                f"dropped a JSONL line over {max_line_bytes} bytes (record skipped)"
+                            )
                         continue
                     if len(raw) > max_line_bytes:
                         if loss is not None:
                             loss.oversized_lines += 1
+                            loss.warnings.append(
+                                f"dropped a JSONL line over {max_line_bytes} bytes (record skipped)"
+                            )
                         continue
                 if not raw.strip():
                     continue
@@ -1608,8 +1617,17 @@ def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) ->
             loss.warnings.append(f"{tool} session tree has missing parentId; fell back to linear record order")
             active_nodes = ordered_nodes
         else:
-            idless_nodes = [n for n in ordered_nodes if not (isinstance(n.get("id"), str) and n.get("id"))]
-            active_nodes = chain + idless_nodes
+            # Preserve original file order: appending id-less records AFTER the parent
+            # chain moved them past the leaf they preceded, so the brief described a
+            # causal order that never happened.
+            chain_ids = {
+                n.get("id") for n in chain
+                if isinstance(n.get("id"), str) and n.get("id")
+            }
+            active_nodes = [
+                n for n in ordered_nodes
+                if not (isinstance(n.get("id"), str) and n.get("id")) or n.get("id") in chain_ids
+            ]
     else:
         active_nodes = ordered_nodes
 
@@ -2859,9 +2877,12 @@ def distill_transcript(
             })
         for tc in t.tool_calls:
             for f in tc.files:
-                if f not in seen_files:
-                    seen_files.add(f)
-                    touched_files.append(f)
+                # Redact here too: `tc.files` is raw, and this list is serialized into
+                # the handoff bundle that gets handed to a different agent/account.
+                f_red = redact_unbounded(f)
+                if f_red not in seen_files:
+                    seen_files.add(f_red)
+                    touched_files.append(f_red)
             if tc.status in ("error", "dangling"):
                 err_full = redact_unbounded(tc.error_excerpt)
                 err_out = err_full
