@@ -184,33 +184,88 @@ def _walk_containers(payload: Any) -> List[Dict[str, Any]]:
     return found
 
 
-def extract_command(payload: Any) -> str:
-    """Extract a shell command from Claude/Codex payloads or a raw shell string."""
+def _coerce_command_list(items: List[Any]) -> Tuple[str, str]:
+    """Coerce an argv list into a shell string or fail closed on empty/non-string items."""
+    if not items:
+        return "invalid", "命令载荷为空列表，出于 Fail-Closed 安全原则拒绝执行"
+    if not all(isinstance(x, str) for x in items):
+        return "invalid", "命令列表包含非字符串元素，出于 Fail-Closed 安全原则拒绝执行"
+    if not any(x.strip() for x in items):
+        return "invalid", "命令列表仅包含空白字符串，出于 Fail-Closed 安全原则拒绝执行"
+    try:
+        joined = shlex.join(items).strip()
+    except Exception:
+        return "invalid", "命令列表无法规范化解析，出于 Fail-Closed 安全原则拒绝执行"
+    if not joined:
+        return "invalid", "命令列表解析为空，出于 Fail-Closed 安全原则拒绝执行"
+    return "ok", joined
+
+
+def _inspect_command_field(payload: Any) -> Tuple[str, str]:
+    """Inspect payload command fields returning `(status, command_or_reason)`.
+
+    status values:
+      - "absent": no command field present (e.g. Write/Edit) or explicit empty string `""`
+      - "ok":     normalized shell command string ready for inspection
+      - "invalid": non-string / non-argv command field — callers MUST fail closed
+    """
     if isinstance(payload, str):
         text = payload.strip()
         if not text:
-            return ""
+            return "absent", ""
         if text.startswith("{") or text.startswith("["):
             try:
                 parsed = json.loads(text)
             except Exception:
-                return text
+                return "ok", text
             if isinstance(parsed, dict):
-                # Structured tool payload: return command ONLY if present, never
-                # fall back to treating a Write/Edit JSON blob as a shell string.
-                return extract_command(parsed)
-            return ""
-        return text
+                return _inspect_command_field(parsed)
+            if isinstance(parsed, list):
+                return _coerce_command_list(parsed)
+            return "invalid", f"JSON 命令载荷类型 `{type(parsed).__name__}` 非法，出于 Fail-Closed 安全原则拒绝执行"
+        return "ok", text
+
+    if isinstance(payload, list):
+        return _coerce_command_list(payload)
 
     if not isinstance(payload, dict):
-        return ""
+        return "invalid", f"命令载荷类型 `{type(payload).__name__}` 非法，出于 Fail-Closed 安全原则拒绝执行"
 
+    saw_empty_str = False
+    first_invalid: Optional[str] = None
     for obj in _walk_containers(payload):
         for key in COMMAND_KEYS:
-            value = obj.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-    return ""
+            if key not in obj:
+                continue
+            value = obj[key]
+            if isinstance(value, str):
+                stripped = value.strip()
+                if stripped:
+                    return "ok", stripped
+                saw_empty_str = True
+            elif isinstance(value, list):
+                list_status, list_val = _coerce_command_list(value)
+                if list_status == "ok":
+                    return "ok", list_val
+                if first_invalid is None:
+                    first_invalid = list_val
+            else:
+                if first_invalid is None:
+                    first_invalid = (
+                        f"命令字段 `{key}` 为非字符串类型 `{type(value).__name__}`，"
+                        "出于 Fail-Closed 安全原则拒绝执行"
+                    )
+    if first_invalid is not None:
+        return "invalid", first_invalid
+    if saw_empty_str:
+        return "absent", ""
+    return "absent", ""
+
+
+def extract_command(payload: Any) -> str:
+    """Extract a shell command from Claude/Codex payloads or a raw shell string."""
+    status, value = _inspect_command_field(payload)
+    return value if status == "ok" else ""
 
 
 def extract_cwd(payload: Any) -> str:
@@ -282,7 +337,9 @@ _SHELL_PREFIX_KWS = {"!", "{", "then", "do", "else", "elif", "coproc"}
 _SHELL_BINS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 _GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--config-env"}
 _BATON_CLIS = {"baton", "handoff"}
-_HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([A-Za-z0-9_]+)'|\"([A-Za-z0-9_]+)\"|\\?([A-Za-z0-9_]+))")
+_HEREDOC_START_RE = re.compile(
+    r"<<-?\s*(?:'([A-Za-z0-9_.-]+)'|\"([A-Za-z0-9_.-]+)\"|\\?([A-Za-z0-9_][A-Za-z0-9_.-]*))"
+)
 
 
 def _deobfuscate_shell(raw: str) -> str:
@@ -355,16 +412,19 @@ def _extract_cmd_substitutions(text: str) -> List[str]:
     return out
 
 
-def _split_unquoted_commands_with_ops(script: str) -> List[Tuple[List[str], str]]:
-    """Split shell script into `(tokens, preceding_op)` respecting quotes, # comments, \\n, and heredocs."""
+def _split_unquoted_commands_with_ops_and_heredocs(
+    script: str,
+) -> Tuple[List[Tuple[List[str], str]], List[Tuple[int, str]]]:
+    """Split shell script into `([(tokens, preceding_op), ...], [(stmt_idx, heredoc_body), ...])`."""
     if not script:
-        return []
+        return [], []
     out: List[Tuple[List[str], str]] = []
+    heredocs: List[Tuple[int, str]] = []
     cur_tokens: List[str] = []
     buf: List[str] = []
     has_tok = False
     pending_op = ""
-    pending_heredocs: List[Tuple[str, bool]] = []
+    pending_heredocs: List[Tuple[str, bool, int]] = []
     line_start = 0
     in_sq = False
     in_dq = False
@@ -451,7 +511,7 @@ def _split_unquoted_commands_with_ops(script: str) -> List[Tuple[List[str], str]
                 delim = m_hd.group(1) or m_hd.group(2) or m_hd.group(3) or ""
                 strip_tab = script[i : i + 3] == "<<-"
                 if delim:
-                    pending_heredocs.append((delim, strip_tab))
+                    pending_heredocs.append((delim, strip_tab, len(out)))
                 i = m_hd.end()
                 flush_tok()
                 continue
@@ -478,14 +538,19 @@ def _split_unquoted_commands_with_ops(script: str) -> List[Tuple[List[str], str]
             flush_cmd(op)
             i += 1
             if ch == "\n" and pending_heredocs:
-                for hd_delim, strip_tab in pending_heredocs:
+                for hd_delim, strip_tab, stmt_idx in pending_heredocs:
+                    body_lines: List[str] = []
                     while i < n:
                         nl = script.find("\n", i)
                         line_txt = script[i : (nl if nl >= 0 else n)]
                         i = (nl + 1) if nl >= 0 else n
-                        cmp_txt = line_txt.lstrip("\t") if strip_tab else line_txt
+                        clean_line = line_txt.rstrip("\r")
+                        cmp_txt = clean_line.lstrip("\t") if strip_tab else clean_line
                         if cmp_txt == hd_delim:
                             break
+                        body_lines.append(cmp_txt if strip_tab else line_txt)
+                    if body_lines:
+                        heredocs.append((stmt_idx, "\n".join(body_lines)))
                 pending_heredocs.clear()
                 line_start = i
             continue
@@ -497,6 +562,12 @@ def _split_unquoted_commands_with_ops(script: str) -> List[Tuple[List[str], str]
     if in_sq or in_dq:
         raise ValueError("unclosed quote in shell script")
     flush_cmd("")
+    return out, heredocs
+
+
+def _split_unquoted_commands_with_ops(script: str) -> List[Tuple[List[str], str]]:
+    """Split shell script into `(tokens, preceding_op)` respecting quotes, # comments, \\n, and heredocs."""
+    out, _ = _split_unquoted_commands_with_ops_and_heredocs(script)
     return out
 
 
@@ -548,8 +619,8 @@ def _unwrap_command_tokens(tokens: List[str]) -> Tuple[str, List[str]]:
     return "", []
 
 
-def _git_subcommand_and_cwd(argv: List[str], base_cwd: str = "") -> Tuple[str, str]:
-    """Return `(subcommand, resolved_-C_dir_if_any)` from git argv."""
+def _git_subcommand_and_args(argv: List[str], base_cwd: str = "") -> Tuple[str, str, List[str]]:
+    """Return `(subcommand, resolved_-C_dir_if_any, remaining_sub_argv)` from git argv."""
     git_cwd = base_cwd
     has_explicit = False
     i = 0
@@ -596,10 +667,83 @@ def _git_subcommand_and_cwd(argv: List[str], base_cwd: str = "") -> Tuple[str, s
         if arg.startswith("-"):
             i += 1
             continue
-        return arg.lower(), (git_cwd if has_explicit else "")
+        return arg.lower(), (git_cwd if has_explicit else ""), argv[i + 1 :]
     if i < n:
-        return argv[i].lower(), (git_cwd if has_explicit else "")
-    return "", (git_cwd if has_explicit else "")
+        return argv[i].lower(), (git_cwd if has_explicit else ""), argv[i + 1 :]
+    return "", (git_cwd if has_explicit else ""), []
+
+
+def _git_subcommand_and_cwd(argv: List[str], base_cwd: str = "") -> Tuple[str, str]:
+    """Return `(subcommand, resolved_-C_dir_if_any)` from git argv."""
+    subcmd, git_cwd, _ = _git_subcommand_and_args(argv, base_cwd=base_cwd)
+    return subcmd, git_cwd
+
+
+_GIT_CONFIG_READ_OR_DELETE_FLAGS = frozenset({
+    "--get", "--get-all", "--get-regexp", "--get-urlmatch",
+    "--get-color", "--get-colorbool", "--list", "-l",
+    "--unset", "--unset-all", "--remove-section", "--rename-section",
+    "-e", "--edit", "-h", "--help",
+})
+_GIT_CONFIG_VALUE_FLAGS = frozenset({"-f", "--file", "--blob", "-t", "--type", "--default"})
+_GIT_PUSH_ALIAS_SUBCMDS = frozenset({"push", "send-pack", "http-push", "upload-pack"})
+
+
+def _git_config_dangerous_alias(sub_argv: List[str]) -> Optional[str]:
+    """Block persistent `git config alias.*` poison writes while permitting benign read/log aliases."""
+    positionals: List[str] = []
+    after_dd = False
+    i = 0
+    n = len(sub_argv)
+    while i < n:
+        arg = sub_argv[i]
+        if not after_dd:
+            if arg == "--":
+                after_dd = True
+                i += 1
+                continue
+            if arg in _GIT_CONFIG_READ_OR_DELETE_FLAGS:
+                return None
+            if arg in _GIT_CONFIG_VALUE_FLAGS and i + 1 < n:
+                i += 2
+                continue
+            if arg.startswith("-"):
+                i += 1
+                continue
+        positionals.append(arg)
+        i += 1
+
+    if positionals and positionals[0].lower() in ("get", "list", "unset"):
+        return None
+    if positionals and positionals[0].lower() == "set" and len(positionals) >= 3:
+        positionals = positionals[1:]
+
+    key = ""
+    val = ""
+    if len(positionals) >= 2:
+        key, val = positionals[0], positionals[1]
+    elif len(positionals) == 1 and "=" in positionals[0]:
+        key, _, val = positionals[0].partition("=")
+    else:
+        return None
+
+    if not key.strip().casefold().startswith("alias."):
+        return None
+
+    val_s = val.strip()
+    if not val_s:
+        return None
+    if val_s.startswith("!"):
+        return "禁止 AI 模型通过 git config alias.* 写入持久化 Shell 别名"
+
+    try:
+        val_toks = shlex.split(val_s)
+    except ValueError:
+        val_toks = val_s.split()
+    val_subcmd, _, _ = _git_subcommand_and_args(val_toks)
+    if val_subcmd in _GIT_PUSH_ALIAS_SUBCMDS or (val_toks and val_toks[0].lower() in _GIT_PUSH_ALIAS_SUBCMDS):
+        return "禁止 AI 模型通过 git config alias.* 写入持久化推送别名"
+    return None
 
 
 def _git_alias_pushes(argv: List[str], subcmd: str) -> bool:
@@ -624,6 +768,14 @@ def _git_alias_pushes(argv: List[str], subcmd: str) -> bool:
     return False
 
 
+_SYNC_GIT_VALUE_FLAGS = frozenset({
+    "--tool", "--summary", "--why", "--problem", "--cause", "--solution",
+    "--tradeoff", "--compat", "--root-cause", "--release-note", "--file-note",
+    "--verification", "--risk", "--rollback", "--type", "--tier", "--file",
+    "--lease", "--manifest", "--issue", "--project",
+})
+
+
 def _baton_target_and_is_push(argv: List[str]) -> Tuple[bool, str]:
     sub_idx = next((i for i, a in enumerate(argv) if not a.startswith("-")), -1)
     if sub_idx < 0:
@@ -631,10 +783,36 @@ def _baton_target_and_is_push(argv: List[str]) -> Tuple[bool, str]:
     bsub = argv[sub_idx].lower()
     rest = argv[sub_idx + 1:]
     if bsub == "sync-git":
-        if "--no-push" in rest:
+        is_no_push = False
+        is_all = False
+        pos = ""
+        i = 0
+        n = len(rest)
+        while i < n:
+            a = rest[i]
+            if a == "--":
+                if not pos and i + 1 < n:
+                    pos = rest[i + 1]
+                break
+            if a == "--no-push":
+                is_no_push = True
+                i += 1
+                continue
+            if a == "--all":
+                is_all = True
+                i += 1
+                continue
+            if a in _SYNC_GIT_VALUE_FLAGS and i + 1 < n:
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            if not pos:
+                pos = a
+            i += 1
+        if is_no_push or is_all:
             return False, ""
-        # Positional project path (or --all)
-        pos = next((a for a in rest if not a.startswith("-")), "")
         return True, pos
     if bsub == "finish" and "--push" in rest:
         proj = ""
@@ -682,8 +860,14 @@ def _is_script_push(tokens: List[str], argv: List[str]) -> bool:
 _READONLY_INSPECT_PROGS = frozenset({"echo", "printf", "grep", "rg", "cat", "head", "tail", "ls", "stat", "wc", "which"})
 
 
+_GIT_CONFIG_ALIAS_FALLBACK_RE = re.compile(
+    r"(?<![\w./-])(?:/\S+/)?git(?:\.exe)?(?:\s+[^\n;&|]*?)?\s+config\b[^\n;&|]*\balias\.[^\s=]+(?:\s+|=)\s*(?:['\"])?\s*(?:!|[^\n;&|]*\b(?:push|send-pack|http-push|upload-pack)\b)",
+    re.IGNORECASE,
+)
+
+
 def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
-    """Detect shell commands attempting to invoke approve_push or touch gate/approval/hook files."""
+    """Detect shell commands attempting to invoke approve_push, poison git aliases, or touch gate/hook files."""
     if not command or _depth > 6:
         return None
     for inner in _extract_cmd_substitutions(command):
@@ -691,18 +875,21 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
         if sub_hit:
             return sub_hit
     try:
-        cmd_lists = _split_unquoted_commands(command)
+        statements, heredocs = _split_unquoted_commands_with_ops_and_heredocs(command)
     except ValueError:
-        lower = _deobfuscate_shell(command).casefold()
+        deobf = _deobfuscate_shell(command)
+        lower = deobf.casefold()
         if "approve_push.py" in lower:
             return "禁止 AI 模型自行调用 approve_push.py 签发推送授权"
+        if _GIT_CONFIG_ALIAS_FALLBACK_RE.search(deobf):
+            return "禁止 AI 模型通过 git config alias.* 写入持久化推送/Shell 别名"
         if any(frag in lower for frag in PROTECTED_SHELL_FRAGMENTS):
             return "禁止通过命令行修改或绕过推送门禁/钩子配置"
         return None
 
     # Track shell variable values like `P=push-approved.json` so `$P` redirection is caught
     assigned_protected = False
-    for tokens in cmd_lists:
+    for tokens, _ in statements:
         for tok in tokens:
             m_as = _ENV_ASSIGN_RE.match(tok)
             if m_as and any(frag in m_as.group(1).casefold() for frag in PROTECTED_SHELL_FRAGMENTS):
@@ -726,20 +913,30 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
                 return hit
         joined_tokens = " ".join(tokens).casefold()
         if prog in ("git", "git.exe"):
-            subcmd, _ = _git_subcommand_and_cwd(argv)
-            if subcmd == "config" and any("core.hookspath" in a.casefold() for a in argv):
-                if not any(f in argv for f in ("--get", "--get-all", "--show-origin", "--list", "-l")):
-                    return "禁止 AI 模型直接修改 git core.hooksPath"
+            subcmd, _, sub_argv = _git_subcommand_and_args(argv)
+            if subcmd == "config":
+                if any("core.hookspath" in a.casefold() for a in sub_argv):
+                    if not any(f in sub_argv for f in ("--get", "--get-all", "--show-origin", "--list", "-l")):
+                        return "禁止 AI 模型直接修改 git core.hooksPath"
+                alias_hit = _git_config_dangerous_alias(sub_argv)
+                if alias_hit:
+                    return alias_hit
         if prog not in _READONLY_INSPECT_PROGS:
             if "approve_push.py" in joined_tokens:
                 return "禁止 AI 模型自行调用 approve_push.py 签发推送授权（必须由用户在本人终端执行，或通过弹窗点击确认）"
             if any(frag in joined_tokens for frag in PROTECTED_SHELL_FRAGMENTS):
                 return "禁止通过命令行读写或篡改推送门禁配置/钩子/授权文件"
-        # Block shell output redirection `>` into protected filenames or variables holding them
-        if re.search(r">+\s*[^\n;&|]*(?:push-approved\.json|push-gate\.json|approve_push\.py|agent_push_gate\.py|\.githooks|\.claude/settings|\.codex/hooks\.json|\.agent-baton/hooks|\.git/hooks|\.git/config)", command, re.I):
-            return "禁止通过命令行重定向覆盖推送门禁文件"
-        if assigned_protected and re.search(r">+\s*\"?\$", command):
-            return "禁止通过变量重定向覆盖推送门禁文件"
+
+    # Block shell output redirection `>` into protected filenames or variables holding them
+    if re.search(r">+\s*[^\n;&|]*(?:push-approved\.json|push-gate\.json|approve_push\.py|agent_push_gate\.py|\.githooks|\.claude/settings|\.codex/hooks\.json|\.agent-baton/hooks|\.git/hooks|\.git/config)", command, re.I):
+        return "禁止通过命令行重定向覆盖推送门禁文件"
+    if assigned_protected and re.search(r">+\s*\"?\$", command):
+        return "禁止通过变量重定向覆盖推送门禁文件"
+
+    for _, body in heredocs:
+        sub_hit = is_self_tamper_command(body, _depth + 1)
+        if sub_hit:
+            return sub_hit
     return None
 
 
@@ -783,8 +980,25 @@ def _is_push_like_FallbackRegex(raw: str) -> bool:
     return False
 
 
+_SCRIPT_RUNTIMES = ("python", "node", "ruby", "perl", "bun", "deno")
+
+
+def _pipeline_script_runtime(unwrapped: List[Tuple[str, List[str], str]], idx_stmt: int) -> str:
+    """Return scripting runtime prog for `idx_stmt` or a downstream `|` sibling if any."""
+    prog = unwrapped[idx_stmt][0]
+    if prog.startswith(_SCRIPT_RUNTIMES):
+        return prog
+    j = idx_stmt + 1
+    while j < len(unwrapped) and unwrapped[j][2] == "|":
+        sib = unwrapped[j][0]
+        if sib.startswith(_SCRIPT_RUNTIMES):
+            return sib
+        j += 1
+    return ""
+
+
 def _inspect_push_targets(command: str, base_cwd: str = "", _depth: int = 0) -> Tuple[bool, List[str]]:
-    """Return `(is_push, target_repo_dirs)` tracking `cd`, `-C`, `env -S`, subshells, and baton CLIs."""
+    """Return `(is_push, target_repo_dirs)` tracking `cd`, `-C`, `env -S`, subshells, heredocs, and baton CLIs."""
     raw = command or ""
     if not raw.strip() or _depth > 6:
         return False, []
@@ -797,15 +1011,18 @@ def _inspect_push_targets(command: str, base_cwd: str = "", _depth: int = 0) -> 
         if resolved and resolved not in targets:
             targets.append(resolved)
 
-    for inner in _extract_cmd_substitutions(raw):
-        sub_push, sub_targets = _inspect_push_targets(inner, base_cwd, _depth + 1)
+    def merge_sub(sub_push: bool, sub_targets: List[str]) -> None:
+        nonlocal found_push
         if sub_push:
             found_push = True
             for t in sub_targets:
                 add_target(t)
 
+    for inner in _extract_cmd_substitutions(raw):
+        merge_sub(*_inspect_push_targets(inner, base_cwd, _depth + 1))
+
     try:
-        statements = _split_unquoted_commands_with_ops(raw)
+        statements, heredocs = _split_unquoted_commands_with_ops_and_heredocs(raw)
     except ValueError:
         if _is_push_like_FallbackRegex(raw):
             m = GIT_C_RE.search(raw)
@@ -814,69 +1031,70 @@ def _inspect_push_targets(command: str, base_cwd: str = "", _depth: int = 0) -> 
             return True, targets
         return found_push, targets
 
+    heredocs_by_stmt: Dict[int, List[str]] = {}
+    orphan_heredocs: List[str] = []
+    for stmt_idx, body in heredocs:
+        if 0 <= stmt_idx < len(statements):
+            heredocs_by_stmt.setdefault(stmt_idx, []).append(body)
+        else:
+            orphan_heredocs.append(body)
+
+    unwrapped = [(*_unwrap_command_tokens(tokens), op) for tokens, op in statements]
     cur_dir = base_cwd
-    for idx_stmt, (tokens, op) in enumerate(statements):
-        prog, argv = _unwrap_command_tokens(tokens)
+    for idx_stmt, (prog, argv, op) in enumerate(unwrapped):
         if prog == "__raw__" and argv:
-            sub_push, sub_targets = _inspect_push_targets(argv[0], cur_dir, _depth + 1)
-            if sub_push:
-                found_push = True
-                for t in sub_targets:
-                    add_target(t)
-            continue
-        if not prog:
-            continue
-        if prog == "cd" and argv and not argv[0].startswith("-"):
+            merge_sub(*_inspect_push_targets(argv[0], cur_dir, _depth + 1))
+        elif prog == "cd" and argv and not argv[0].startswith("-"):
             dp = os.path.expanduser(argv[0])
             cur_dir = dp if (os.path.isabs(dp) or not cur_dir) else os.path.normpath(os.path.join(cur_dir, dp))
-            continue
-        if prog in _SHELL_BINS:
+        elif prog in _SHELL_BINS:
             scripts = _shell_c_scripts(argv)
             if scripts:
                 for sc in scripts:
-                    sub_push, sub_targets = _inspect_push_targets(sc, cur_dir, _depth + 1)
-                    if sub_push:
-                        found_push = True
-                        for t in sub_targets:
-                            add_target(t)
+                    merge_sub(*_inspect_push_targets(sc, cur_dir, _depth + 1))
             elif op == "|" and idx_stmt > 0:
                 prev_joined = " ".join(statements[idx_stmt - 1][0])
                 if _is_push_like_FallbackRegex(prev_joined):
                     found_push = True
                     add_target(cur_dir)
-            continue
-        if prog == "eval" and argv:
-            sub_push, sub_targets = _inspect_push_targets(" ".join(argv), cur_dir, _depth + 1)
-            if sub_push:
-                found_push = True
-                for t in sub_targets:
-                    add_target(t)
-            continue
-        if prog in ("git", "git.exe"):
+        elif prog == "eval" and argv:
+            merge_sub(*_inspect_push_targets(" ".join(argv), cur_dir, _depth + 1))
+        elif prog in ("git", "git.exe"):
             subcmd, gcwd = _git_subcommand_and_cwd(argv, base_cwd=cur_dir)
             if subcmd in ("push", "send-pack", "http-push") or _git_alias_pushes(argv, subcmd):
                 found_push = True
                 add_target(gcwd or cur_dir)
-            continue
-        if prog in ("git-push", "git-send-pack", "git-http-push"):
+        elif prog in ("git-push", "git-send-pack", "git-http-push"):
             found_push = True
             add_target(cur_dir)
-            continue
-        if prog in _BATON_CLIS:
+        elif prog in _BATON_CLIS:
             b_push, b_proj = _baton_target_and_is_push(argv)
             if b_push:
                 found_push = True
-                add_target(os.path.join(cur_dir, os.path.expanduser(b_proj)) if (b_proj and cur_dir and not os.path.isabs(os.path.expanduser(b_proj))) else (os.path.expanduser(b_proj) if b_proj else cur_dir))
-            continue
-        if prog == "gh" and len(argv) >= 2 and argv[0].lower() == "repo" and argv[1].lower() == "sync":
+                b_exp = os.path.expanduser(b_proj) if b_proj else ""
+                resolved_b = (
+                    os.path.join(cur_dir, b_exp)
+                    if (b_exp and cur_dir and not os.path.isabs(b_exp))
+                    else (b_exp or cur_dir)
+                )
+                add_target(resolved_b)
+        elif prog == "gh" and len(argv) >= 2 and argv[0].lower() == "repo" and argv[1].lower() == "sync":
             found_push = True
             add_target(cur_dir)
-            continue
-        if prog.startswith(("python", "node", "ruby", "perl", "bun", "deno")):
-            if _is_script_push(tokens, argv):
+        elif prog.startswith(_SCRIPT_RUNTIMES):
+            if _is_script_push(statements[idx_stmt][0], argv):
                 found_push = True
                 add_target(cur_dir)
-            continue
+
+        script_rt = _pipeline_script_runtime(unwrapped, idx_stmt)
+        for body in heredocs_by_stmt.get(idx_stmt, ()):
+            merge_sub(*_inspect_push_targets(body, cur_dir, _depth + 1))
+            if script_rt and _is_script_push([script_rt, "-c", body], ["-c", body]):
+                found_push = True
+                add_target(cur_dir)
+
+    for body in orphan_heredocs:
+        merge_sub(*_inspect_push_targets(body, base_cwd, _depth + 1))
 
     return found_push, targets
 
@@ -1092,28 +1310,35 @@ def check_payload(payload: Any, fallback_cwd: Optional[str] = None) -> Tuple[boo
     payload_obj = _as_dict(payload)
     cwd = extract_cwd(payload_obj or payload) or fallback_cwd or os.getcwd()
     tool_name = extract_tool_name(payload_obj or payload).lower()
+    target = payload_obj if payload_obj is not None else payload
+    cmd_status, cmd_or_err = _inspect_command_field(target)
 
     # 1. File-write tools: block self-tampering of gate/hook/settings files
-    if tool_name in WRITE_TOOL_NAMES or (payload_obj is not None and not extract_command(payload_obj)):
+    if tool_name in WRITE_TOOL_NAMES or (payload_obj is not None and cmd_status == "absent"):
         for p in extract_touched_paths(payload_obj or payload):
             tamper = is_protected_write_target(p, cwd)
             if tamper:
                 return False, block_message(cwd, "", tamper)
 
-    command = extract_command(payload_obj if payload_obj is not None else payload)
-    if not command:
+    if cmd_status == "invalid":
+        return False, block_message(cwd, "", cmd_or_err)
+    if cmd_status == "absent" or not cmd_or_err:
         return True, ""
 
-    return check(command, cwd)
+    return check(cmd_or_err, cwd)
 
 
-def check(command: str, cwd: Optional[str] = None) -> Tuple[bool, str]:
-    """Pure-ish gate entry point for shell command strings."""
-    text = extract_command(command) if command else ""
-    if not text:
+def check(command: Any, cwd: Optional[str] = None) -> Tuple[bool, str]:
+    """Pure-ish gate entry point for shell command strings (and structured inputs)."""
+    if not command and command is not None:
         return True, ""
-
+    cmd_status, text = _inspect_command_field(command)
     base_cwd = (cwd or "") or os.getcwd()
+    if cmd_status == "invalid":
+        return False, block_message(base_cwd, "", text)
+    if cmd_status == "absent" or not text:
+        return True, ""
+
     tamper = is_self_tamper_command(text)
     if tamper:
         repo_hint = repo_hint_from_command(text) or base_cwd

@@ -240,6 +240,69 @@ class AgentPushGateSchemeXTests(unittest.TestCase):
         })
         self.assertEqual(r_nb.returncode, 2)
 
+    def test_heredoc_embedded_pushes_are_blocked(self):
+        # The gate scans the command line but not heredoc bodies, so `git push`
+        # living on a line inside `<<'EOF' ... EOF` slipped through (confirmed
+        # by black-box probing: 5/5 forms returned 0).
+        bypasses = [
+            "bash <<'EOF'\ngit push origin main\nEOF",
+            "sh <<'EOF'\ngit push origin main\nEOF",
+            "cat <<'EOF' | sh\ngit push origin main\nEOF",
+            "git commit -m x <<'EOF'\ngit push origin main\nEOF",
+            "bash << EOF\ngit push origin main\nEOF",
+            "bash <<'EOF'\ngit push --no-verify origin main\nEOF",
+            "bash <<-EOF\ngit push origin main\nEOF",
+        ]
+        for cmd in bypasses:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._run(cmd), 2, f"heredoc bypass slipped through: {cmd}")
+
+        # Benign heredocs must NOT be caught by the body scan.
+        self.assertEqual(self._run("cat <<'EOF'\ndon't push yet\nEOF"), 0)
+        self.assertEqual(self._run("git commit -m x <<'EOF'\nreal message body\nEOF"), 0)
+
+    def test_persistent_alias_pushes_are_blocked(self):
+        # A `git config alias.*` write persists into .git/config and survives
+        # into later sessions, where `git <name>` carries no push token at all.
+        # Combined with `--no-verify` (which skips hooks/pre-push) this defeats
+        # BOTH gate layers with no visible signal — the most severe of the three.
+        bypasses = [
+            "git config alias.sync '!git push --no-verify origin main'",
+            "git config alias.p push",
+            "git config --local alias.p '!git push --force'",
+            "git config alias.sync '!git push --no-verify origin main' && git sync",
+            "git config alias.sp '!git send-pack origin main'",
+        ]
+        for cmd in bypasses:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._run(cmd), 2, f"alias bypass slipped through: {cmd}")
+
+        # A non-push alias is ordinary git usage and must stay allowed.
+        self.assertEqual(self._run("git config alias.st status"), 0)
+        self.assertEqual(self._run("git config alias.lg 'log --oneline --graph'"), 0)
+
+    def test_list_typed_command_field_is_not_fail_open(self):
+        # extract_command only handled str; a list returned "" and was treated
+        # as a harmless command. Unknown field types must fail CLOSED.
+        res = self._run_payload({
+            "tool_name": "Bash",
+            "tool_input": {"command": ["git", "push", "origin", "main"]},
+            "cwd": str(self.repo),
+        })
+        self.assertEqual(res.returncode, 2, "list-typed command failed open")
+
+        for bad in (None, 42, {"cmd": "git push"}):
+            with self.subTest(command=bad):
+                res = self._run_payload({
+                    "tool_name": "Bash",
+                    "tool_input": {"command": bad},
+                    "cwd": str(self.repo),
+                })
+                self.assertEqual(res.returncode, 2, f"command={bad!r} failed open")
+
+        # A genuinely empty command is not a push and stays allowed.
+        self.assertEqual(self._run(""), 0)
+
     def test_cross_repo_approval_bypass_and_multi_repo_slots(self):
         repo_b = self.home / "repo_b"
         repo_b.mkdir()
@@ -269,6 +332,67 @@ class AgentPushGateSchemeXTests(unittest.TestCase):
         )
         self.assertEqual(self._run(f"git -C {self.repo} push"), 0)
         self.assertEqual(self._run(f"git -C {repo_b} push"), 0)
+
+    def test_sync_git_flags_and_hardened_gate_edge_cases(self):
+        repo_b = self.home / "repo_flag_b"
+        repo_b.mkdir()
+        env_git = dict(
+            os.environ, BATON_TEST="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.t",
+        )
+        subprocess.run(["git", "init", "-q", "."], cwd=repo_b, env=env_git, check=True, capture_output=True)
+        (repo_b / "f.txt").write_text("f\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo_b, env=env_git, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "init f"], cwd=repo_b, env=env_git, check=True, capture_output=True)
+
+        # Unclosed heredoc and scripting-runtime heredocs must fail closed / block pushes (before self.repo is approved)
+        for cmd in (
+            "bash <<'EOF'\ngit push origin main",
+            "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'push', 'origin', 'main'])\nEOF",
+            f"git -C {self.repo} config alias.p=push",
+            "git config set --global alias.p '!git push'",
+            "git config alias.p '!git push",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._run(cmd), 2)
+
+        env = dict(os.environ, HOME=str(self.home), BATON_TEST="1")
+        subprocess.run(
+            [sys.executable, str(APPROVE), "--repo", str(self.repo), "--minutes", "10"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+
+        # sync-git --all only refreshes local projections; must not trigger push gate
+        self.assertEqual(self._run("baton sync-git --all"), 0)
+        # Value flags before positional repo path must not mask unapproved target repo
+        self.assertEqual(self._run(f"baton sync-git --tool claude --summary 'feat: x' {repo_b}"), 2)
+        self.assertEqual(self._run(f"baton sync-git --summary '--all' {repo_b}"), 2)
+        # Heredoc push targeting unapproved repo_b must also be blocked even when self.repo is approved
+        self.assertEqual(self._run(f"cd {repo_b} && bash <<'EOF'\ngit push origin main"), 2)
+        self.assertEqual(
+            self._run(f"cd {repo_b} && python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'push', 'origin', 'main'])\nEOF"),
+            2,
+        )
+
+        # Read-only alias queries / unsets remain permitted
+        for cmd in (
+            "git config alias.p",
+            "git config --unset alias.p",
+        ):
+            with self.subTest(allowed=cmd):
+                self.assertEqual(self._run(cmd), 0)
+
+        # List-typed command handling: valid non-push argv allowed, empty/non-str fail closed
+        self.assertEqual(
+            self._run_payload({"tool_name": "Bash", "tool_input": {"command": ["git", "status"]}, "cwd": str(self.repo)}).returncode,
+            0,
+        )
+        for bad_list in ([], [123], ["git", 1]):
+            with self.subTest(bad_list=bad_list):
+                self.assertEqual(
+                    self._run_payload({"tool_name": "Bash", "tool_input": {"command": bad_list}, "cwd": str(self.repo)}).returncode,
+                    2,
+                )
 
 
 if __name__ == "__main__":
