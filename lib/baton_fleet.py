@@ -884,13 +884,16 @@ def _decode_osc_msg(raw_val: str) -> str:
         return raw_val
 
 
-def parse_osc7501_bytes(raw: bytes) -> Dict[str, Any]:
+def parse_osc7501_bytes(
+    raw: bytes,
+    initial: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Parse raw PTY byte stream for OSC 7501 status reports (`\\x1b]7501;state=...`)."""
-    has_osc = False
-    state: Optional[str] = None
-    turn = 0
-    kind: Optional[str] = None
-    msg: Optional[str] = None
+    has_osc = bool(initial["has_osc7501"]) if initial else False
+    state: Optional[str] = initial["state"] if initial else None
+    turn = int(initial["turn"]) if initial else 0
+    kind: Optional[str] = initial["kind"] if initial else None
+    msg: Optional[str] = initial["msg"] if initial else None
 
     for match in OSC7501_RE.finditer(raw):
         payload = match.group(1).decode("utf-8", errors="replace").strip()
@@ -951,17 +954,78 @@ def _is_sensitive_path(rel: str) -> bool:
     return any(p.search(rel) for p in SENSITIVE_FILE_PATTERNS)
 
 
+_OSC_FILE_CACHE: Dict[str, Tuple[int, int, int, int, bytes, bytes, Dict[str, Any]]] = {}
+
+
+def _osc_safe_resume_offset(chunk: bytes, base_offset: int) -> int:
+    """Find a byte offset at or past any complete OSC7501 match so partial trailing ESC sequences re-scan cleanly."""
+    last_end = 0
+    for m in OSC7501_RE.finditer(chunk):
+        last_end = m.end()
+    tail = chunk[last_end:]
+    incomplete_idx = tail.rfind(b"\x1b]7501;")
+    if incomplete_idx >= 0:
+        return base_offset + last_end + incomplete_idx
+    # Also guard a tiny partial `\x1b]7501` prefix split across reads
+    for prefix_len in range(min(7, len(tail)), 0, -1):
+        if b"\x1b]7501;"[:prefix_len] == tail[-prefix_len:]:
+            return base_offset + len(chunk) - prefix_len
+    return base_offset + len(chunk)
+
+
 def _read_osc_file(log_s: Optional[str]) -> Dict[str, Any]:
+    empty = {"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None}
     if not log_s:
-        return {"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None}
+        return empty
     lpath = pathlib.Path(log_s)
+    try:
+        st = lpath.stat()
+    except OSError:
+        return empty
     if not lpath.is_file():
-        return {"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None}
+        return empty
+    key = str(lpath)
+    cached = _OSC_FILE_CACHE.get(key)
+    if cached is not None:
+        c_ino, c_size, c_mtime, resume_off, anchor_head, anchor_tail, prev_state = cached
+        if c_ino == st.st_ino and c_size == st.st_size and c_mtime == st.st_mtime_ns:
+            return dict(prev_state)
+        if c_ino == st.st_ino and st.st_size > c_size and 0 < resume_off <= st.st_size:
+            try:
+                with open(lpath, "rb") as fh:
+                    head_check = fh.read(len(anchor_head))
+                    tail_pos = max(0, resume_off - len(anchor_tail))
+                    fh.seek(tail_pos)
+                    tail_check = fh.read(len(anchor_tail))
+                    if head_check == anchor_head and tail_check == anchor_tail:
+                        fh.seek(resume_off)
+                        tail = fh.read()
+                        parsed = parse_osc7501_bytes(tail, initial=prev_state)
+                        new_resume = _osc_safe_resume_offset(tail, resume_off)
+                        fh.seek(max(0, new_resume - 64))
+                        new_anchor_tail = fh.read(min(64, new_resume))
+                        if len(_OSC_FILE_CACHE) > 256:
+                            _OSC_FILE_CACHE.clear()
+                        _OSC_FILE_CACHE[key] = (
+                            st.st_ino, st.st_size, st.st_mtime_ns, new_resume,
+                            anchor_head, new_anchor_tail, parsed,
+                        )
+                        return dict(parsed)
+            except OSError:
+                return empty
     try:
         raw = lpath.read_bytes()
     except OSError:
-        return {"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None}
-    return parse_osc7501_bytes(raw)
+        return empty
+    parsed = parse_osc7501_bytes(raw)
+    new_resume = _osc_safe_resume_offset(raw, 0)
+    if len(_OSC_FILE_CACHE) > 256:
+        _OSC_FILE_CACHE.clear()
+    _OSC_FILE_CACHE[key] = (
+        st.st_ino, st.st_size, st.st_mtime_ns, new_resume,
+        raw[:min(64, len(raw))], raw[max(0, new_resume - 64):new_resume], parsed,
+    )
+    return dict(parsed)
 
 
 def _read_done_sentinel(worker: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -3243,13 +3307,14 @@ class FleetManager:
             ["git", "-C", str(project), *args],
             capture_output=True,
             text=True,
+            errors="replace",
             env=run_env,
             timeout=timeout,
         )
 
     def _porcelain_lines(self, project: pathlib.Path) -> List[str]:
         """Filtered ``git status --porcelain=v1`` lines (noise paths removed)."""
-        res = self._git(project, "status", "--porcelain=v1", "-uall")
+        res = self._git(project, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall")
         if res.returncode != 0:
             return []
         lines = []
@@ -3387,7 +3452,15 @@ class FleetManager:
             )
             self._git(sandbox_dir, "add", "-A", env=iso_env)
             self.store.filter_staged_sensitive_files(sandbox_dir, iso_env, timeout=15)
-            self._git(sandbox_dir, "commit", "--allow-empty", "-qm", "wip(fleet-base): pre-dispatch baseline", env=iso_env)
+            base_commit = self._git(
+                sandbox_dir, "-c", "commit.gpgsign=false",
+                "commit", "--no-verify", "--allow-empty", "-qm", "wip(fleet-base): pre-dispatch baseline",
+                env=iso_env,
+            )
+            if base_commit.returncode != 0:
+                raise RuntimeError(
+                    f"failed to create sandbox baseline commit: {(base_commit.stderr or base_commit.stdout).strip()}"
+                )
             head_res = self._git(sandbox_dir, "rev-parse", "--verify", "HEAD", env=iso_env)
             if head_res.returncode != 0:
                 raise RuntimeError(f"failed to resolve sandbox HEAD: {head_res.stderr.strip()}")
@@ -3623,12 +3696,18 @@ class FleetManager:
                 raise ValueError(f"worker {w['name']!r}: remote `--on {machine}` only supports ':ro:' workers; local sandbox cloning cannot span machines")
             base_name = w["name"]
             if base_name in seen_names:
-                w["name"] = f"{base_name[:13]}-{idx}"
+                suffix_num = idx
+                while True:
+                    cand_name = f"{base_name[:12]}-{suffix_num}"
+                    if cand_name not in seen_names:
+                        w["name"] = cand_name
+                        break
+                    suffix_num += 1
             seen_names.add(w["name"])
             parsed_workers.append(w)
 
         short_tok = secrets.token_hex(2)
-        ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%m%d%H%M%S")
+        ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
         run_id = f"fl-{ts_slug}-{short_tok}"
         rdir = self._run_dir(project, run_id, is_git=is_git)
         workers_dir = rdir / "workers"
@@ -4262,7 +4341,11 @@ class FleetManager:
             shutil.rmtree(rdir, ignore_errors=True)
             latest_file = self._fleets_dir(project, is_git=is_git) / "latest"
             if latest_file.is_file() and latest_file.read_text(encoding="utf-8").strip() == rid:
-                remaining = sorted(self._fleets_dir(project, is_git=is_git).glob("*/manifest.json"), reverse=True)
+                remaining = sorted(
+                    self._fleets_dir(project, is_git=is_git).glob("*/manifest.json"),
+                    key=self._manifest_sort_key,
+                    reverse=True,
+                )
                 if remaining:
                     next_id = remaining[0].parent.name
                     atomic_write(latest_file, next_id + "\n", mode=0o644)
@@ -4276,13 +4359,22 @@ class FleetManager:
             "run_dir": str(rdir) if not purge_reports else None,
         }
 
+    @staticmethod
+    def _manifest_sort_key(mpath: pathlib.Path) -> Tuple[str, str]:
+        try:
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            created = str(data.get("created_at") or "")
+        except Exception:
+            created = ""
+        return (created, mpath.parent.name)
+
     def list_runs(self, project: pathlib.Path, limit: int = 15) -> List[Dict[str, Any]]:
         project, is_git = self._resolve_workspace(project)
         fdir = self._fleets_dir(project, is_git=is_git)
         if not fdir.is_dir():
             return []
         runs: List[Dict[str, Any]] = []
-        for mpath in sorted(fdir.glob("*/manifest.json"), reverse=True):
+        for mpath in sorted(fdir.glob("*/manifest.json"), key=self._manifest_sort_key, reverse=True):
             try:
                 m = json.loads(mpath.read_text(encoding="utf-8"))
                 runs.append({

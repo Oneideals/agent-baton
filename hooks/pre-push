@@ -54,6 +54,32 @@ EOF
   exit 1
 }
 
+# Only treat `chore(baton):` commits as projection-only when ALL touched files
+# stay strictly within Baton projection artifacts; code commits using that prefix
+# must still require explicit USER_APPROVED=1.
+baton_commits_touch_source() {
+  _range_type="$1"
+  _rsha="$2"
+  _lsha="$3"
+  if [ "$_range_type" = "range" ]; then
+    _files=$(git log "${_rsha}..${_lsha}" --grep="^chore(baton):" --name-only --pretty=format:"" 2>/dev/null) || return 0
+  else
+    _files=$(git log "${_lsha}" --grep="^chore(baton):" --name-only --pretty=format:"" --not --remotes 2>/dev/null) || return 0
+  fi
+  _old_ifs="$IFS"
+  IFS='
+'
+  for _f in $_files; do
+    [ -z "$_f" ] && continue
+    case "$_f" in
+      PROGRESS.md|.agent-baton.md|.agent-baton/*) ;;
+      *) IFS="$_old_ifs"; return 0 ;;
+    esac
+  done
+  IFS="$_old_ifs"
+  return 1
+}
+
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -z "$local_sha" ] && continue
 
@@ -73,11 +99,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     else
       NON_PROJECTION_COMMITS=$(git log "${remote_sha}..${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null) || NEEDS_APPROVAL="git-log-failed"
       [ -n "$NON_PROJECTION_COMMITS" ] && NEEDS_APPROVAL="commits"
+      [ -z "$NEEDS_APPROVAL" ] && baton_commits_touch_source "range" "$remote_sha" "$local_sha" && NEEDS_APPROVAL="commits"
     fi
   else
     # New branch (remote_sha is all zeros): compare against ALL remotes.
     NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not --remotes 2>/dev/null) || NEEDS_APPROVAL="git-log-failed"
     [ -n "$NON_PROJECTION_COMMITS" ] && NEEDS_APPROVAL="commits"
+    [ -z "$NEEDS_APPROVAL" ] && baton_commits_touch_source "new" "" "$local_sha" && NEEDS_APPROVAL="commits"
   fi
 
   if [ -n "$NEEDS_APPROVAL" ] && [ "$USER_APPROVED" != "1" ]; then

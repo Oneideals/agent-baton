@@ -500,7 +500,24 @@ def _handle_rollback(store: baton_core.Store, arguments: Dict[str, Any], project
     )
 
 
+def _reject_mojibake_tree(value: Any, path: str = "arguments") -> None:
+    if isinstance(value, str):
+        if "\ufffd" in value:
+            bad = value.index("\ufffd")
+            raise ValueError(
+                f"{path} 含 U+FFFD 替换字符（第 {bad} 字符附近：{value[max(0, bad - 12):bad + 12]!r}），拒绝写入提交历史"
+            )
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _reject_mojibake_tree(item, f"{path}[{idx}]")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _reject_mojibake_tree(k, f"{path}.key")
+            _reject_mojibake_tree(v, f"{path}.{k}")
+
+
 def _handle_commit(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    _reject_mojibake_tree(arguments, "commit")
     return store.commit(
         project,
         tool=_opt_str(arguments, "tool") or "agent",
@@ -530,6 +547,7 @@ def _handle_commit(store: baton_core.Store, arguments: Dict[str, Any], project: 
 
 
 def _handle_amend(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    _reject_mojibake_tree(arguments, "amend")
     return store.amend(
         project,
         tool=_opt_str(arguments, "tool") or "agent",

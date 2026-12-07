@@ -173,7 +173,7 @@ def add_commit_body_args(x) -> None:
                    metavar="TEXT", help="五段式第 5 段：风险、回滚与待办中的回滚说明")
 
 
-def add_commit_targeting_args(x, *, default_tier: str = "auto") -> None:
+def add_commit_targeting_args(x, *, default_tier: Optional[str] = "auto") -> None:
     """分级、选文件、上下文自动收集与钩子门禁参数。"""
     x.add_argument("--type", dest="commit_type", choices=sorted(VALID_COMMIT_TYPES), default=None,
                    help="Conventional Commit 类型（docs/test/chore/style/ci/build/refactor/fix/feat/perf/revert）")
@@ -228,6 +228,7 @@ def _build_commit_kwargs_from_args(st: Store, args: Any, *, has_all_flag: bool =
     kwargs: Dict[str, Any] = {
         "summary": _pick_str(getattr(args, "summary", None), "summary"),
         "commit_type": _pick_str(getattr(args, "commit_type", None), "commit_type", "type"),
+        "explicit_tier": _pick_str(getattr(args, "tier", None), "tier"),
         "tier": _pick_str(getattr(args, "tier", None), "tier") or "auto",
         "why": _pick_str(getattr(args, "why", None), "why"),
         "problem": _pick_str(getattr(args, "problem", None), "problem"),
@@ -452,7 +453,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--dry-run", action="store_true", help="preview amended commit message without modifying HEAD")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
-    add_commit_targeting_args(x, default_tier="auto")
+    add_commit_targeting_args(x, default_tier=None)
 
     x = sub.add_parser("trace", help="inspect commit provenance in refs/notes/baton alongside active checkpoints & undo backups")
     add_project_arg(x)
@@ -775,14 +776,34 @@ def main(argv: List[str] = None) -> int:
             if target_git:
                 try:
                     proj = st.project_root(pathlib.Path(args.project))
+                    gr = subprocess.run(["git", "-C", str(proj), "rev-parse", "--git-common-dir", "--git-dir"],
+                                        capture_output=True, text=True)
+                    if gr.returncode != 0 or len(gr.stdout.splitlines()) < 2:
+                        raise ValueError(f"cannot resolve git dir: {gr.stderr.strip()}")
+                    gd_lines = [l.strip() for l in gr.stdout.splitlines() if l.strip()]
+                    common_raw = pathlib.Path(gd_lines[0]).expanduser()
+                    gitdir_raw = pathlib.Path(gd_lines[1]).expanduser()
+                    common_dir = (common_raw if common_raw.is_absolute() else (proj / common_raw)).resolve()
+                    git_dir = (gitdir_raw if gitdir_raw.is_absolute() else (proj / gitdir_raw)).resolve()
+
                     origin = subprocess.run(["git", "-C", str(proj), "config", "--show-origin", "--get", "core.hooksPath"],
                                             capture_output=True, text=True)
                     hp_val = hp_origin = ""
                     if origin.returncode == 0 and origin.stdout.strip():
                         hp_origin, _, hp_val = origin.stdout.strip().partition("\t")
                     hp_val = hp_val.strip()
-                    origin_file = pathlib.PurePosixPath(hp_origin.split(":", 1)[1]).name if ":" in hp_origin else ""
-                    is_local_hp = bool(hp_val) and origin_file in ("config", "config.worktree")
+                    origin_path = None
+                    if hp_origin.startswith("file:"):
+                        raw_origin = hp_origin.split(":", 1)[1]
+                        if raw_origin:
+                            p_or = pathlib.Path(raw_origin).expanduser()
+                            origin_path = (p_or if p_or.is_absolute() else (proj / p_or)).resolve()
+                    local_cfg_paths = {
+                        common_dir / "config",
+                        git_dir / "config",
+                        git_dir / "config.worktree",
+                    }
+                    is_local_hp = bool(hp_val) and origin_path in local_cfg_paths
                     warned_global = bool(hp_val) and not is_local_hp
                     hooks_dir = None
                     if args.hooks_dir:
@@ -792,12 +813,7 @@ def main(argv: List[str] = None) -> int:
                         p_hp = pathlib.Path(hp_val).expanduser()
                         hooks_dir = p_hp if p_hp.is_absolute() else (proj / p_hp)
                     if hooks_dir is None:
-                        gr = subprocess.run(["git", "-C", str(proj), "rev-parse", "--git-common-dir"],
-                                            capture_output=True, text=True)
-                        if gr.returncode != 0:
-                            raise ValueError(f"cannot resolve git dir: {gr.stderr.strip()}")
-                        gd = pathlib.Path(gr.stdout.strip()).expanduser()
-                        hooks_dir = (gd / "hooks") if gd.is_absolute() else (proj / gd / "hooks")
+                        hooks_dir = common_dir / "hooks"
                     hooks_dir.mkdir(parents=True, exist_ok=True)
                     src_hooks = baton_root / "hooks"
                     for hname in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
@@ -1013,7 +1029,7 @@ def main(argv: List[str] = None) -> int:
                 tool=args.tool,
                 summary=ck["summary"],
                 commit_type=ck["commit_type"],
-                tier=ck["tier"] if (getattr(args, "tier", None) != "auto" or any([ck["root_causes"], ck["problem"], ck["cause"], ck["solution"], ck["release_notes"], ck["compat"], ck["risks"], ck["rollback"]])) else None,
+                tier=ck["explicit_tier"],
                 why=ck["why"],
                 problem=ck["problem"],
                 cause=ck["cause"],

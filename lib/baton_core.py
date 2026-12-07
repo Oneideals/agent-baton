@@ -883,7 +883,7 @@ class Store:
             ts = parse_ts(lease.get("ts", ""))
             if ts and cutoff > ts >= floor:
                 out.append(lease)
-        out.sort(key=lambda e: e.get("ts", ""), reverse=True)
+        out.sort(key=lambda e: ts_sort_key(e.get("ts", "")), reverse=True)
         return out
 
     @staticmethod
@@ -935,9 +935,12 @@ class Store:
         if not active:
             return None
         touched_tool = _canon_tool_name(str(touched.get("tool", "")))
+        touched_sid = str(touched.get("session_id") or "").strip()
         drifts: List[Dict[str, Any]] = []
         for lease in active:
-            if _canon_tool_name(str(lease.get("tool", ""))) == touched_tool:
+            same_tool = _canon_tool_name(str(lease.get("tool", ""))) == touched_tool
+            other_owner = (not same_tool) or (bool(touched_sid) and lease.get("session_id") != touched_sid)
+            if not other_owner:
                 continue
             overlap = [f for f in touched_files if self.paths_overlap([f], lease.get("files", []))]
             if not overlap:
@@ -953,20 +956,21 @@ class Store:
                 "project": str(project),
             })))
         same_leases = [l for l in active if _canon_tool_name(str(l.get("tool", ""))) == touched_tool]
-        touched_sid = str(touched.get("session_id") or "")
-        scoped_same = [l for l in same_leases if touched_sid and l.get("session_id") == touched_sid] or same_leases
-        if scoped_same:
+        own_leases = [l for l in same_leases if touched_sid and l.get("session_id") == touched_sid]
+        if not touched_sid and len(same_leases) == 1:
+            own_leases = same_leases
+        if own_leases:
             outside = [
                 f for f in touched_files
-                if not any(self.paths_overlap([f], l.get("files", [])) for l in scoped_same)
+                if not any(self.paths_overlap([f], l.get("files", [])) for l in own_leases)
             ]
             if outside:
                 drifts.append(self._append_unlocked(path, self._event({
                     "kind": "lease_drift",
                     "tool": touched.get("tool", "agent"),
-                    "session_id": scoped_same[0].get("session_id", ""),
-                    "owner_tool": scoped_same[0].get("tool", ""),
-                    "intent": scoped_same[0].get("intent", "write"),
+                    "session_id": own_leases[0].get("session_id", ""),
+                    "owner_tool": own_leases[0].get("tool", ""),
+                    "intent": own_leases[0].get("intent", "write"),
                     "summary": f"Touched files outside active lease: {', '.join(outside)}",
                     "files": outside,
                     "project": str(project),
@@ -1149,7 +1153,7 @@ class Store:
                     handoffs[hid]["dismissed_by"] = e.get("tool")
                     handoffs[hid]["dismissed_at"] = e.get("ts")
         items = list(handoffs.values())
-        items.sort(key=lambda h: (h.get("ts", ""), int(h.get("seq", 0) or 0)))
+        items.sort(key=lambda h: (ts_sort_key(h.get("ts", "")), int(h.get("seq", 0) or 0)))
         return items
 
     def _collect_pending_handoffs_from_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2005,7 +2009,7 @@ class Store:
                 if ev.get("private") or "_malformed" in ev:
                     continue
                 ev_seq = int(ev.get("seq", 0) or 0)
-                is_newer = (ev_seq > since_seq) if since_seq > 0 else ((ev.get("ts") or "") > since_ts)
+                is_newer = (ev_seq > since_seq) if since_seq > 0 else (ts_sort_key(ev.get("ts")) > ts_sort_key(since_ts))
                 if is_newer:
                     for iss in ev.get("issues") or []:
                         if isinstance(iss, dict) and iss.get("id"):
@@ -2352,19 +2356,21 @@ class Store:
                     and self._can_accept_handoff(p, req_canon, session_id, account, allow_same_tool)
                 ]
                 if claimable:
-                    # Pick the newest claimable pending handoff in auto mode, unless a newer local session ran after it
+                    # Pick the newest claimable pending handoff in auto mode; only skip an older
+                    # auto-synthesized rescue handoff when a newer local session ran after it.
                     newest_p = claimable[-1]
                     chosen_handoff_id = newest_p.get("handoff_id")
-                    newer_cands = self._rescue_candidates(project, exclude_sessions=exclude_self, limit=3)
-                    if newer_cands:
-                        top_dt = parse_ts(newer_cands[0].updated_at)
-                        env_dt = parse_ts(str(newest_p.get("ts") or ""))
-                        if (
-                            top_dt is not None
-                            and env_dt is not None
-                            and (top_dt - env_dt).total_seconds() > 60
-                        ):
-                            skip_obsolete_pending = True
+                    if newest_p.get("mode") == "rescue":
+                        newer_cands = self._rescue_candidates(project, exclude_sessions=exclude_self, limit=3)
+                        if newer_cands:
+                            top_dt = parse_ts(newer_cands[0].updated_at)
+                            env_dt = parse_ts(str(newest_p.get("ts") or ""))
+                            if (
+                                top_dt is not None
+                                and env_dt is not None
+                                and (top_dt - env_dt).total_seconds() > 60
+                            ):
+                                skip_obsolete_pending = True
 
             picked = [] if skip_obsolete_pending else self.pickup(
                 project,
@@ -2555,19 +2561,33 @@ class Store:
             mode="rescue",
         )
         hid = created["handoff_id"]
-        picked = self.pickup(
-            project,
-            target_tool,
-            accept=True,
-            session_id=session_id or f"resume-{hid}",
-            account=account,
-            allow_same_tool=True,
-            handoff_id=hid,
-            pid=pid,
-            pid_ephemeral=pid_ephemeral,
-        )
-        if not picked:
-            raise RuntimeError(f"failed to claim synthesized rescue handoff {hid}")
+        target_sid = session_id or f"resume-{hid}"
+        try:
+            picked = self.pickup(
+                project,
+                target_tool,
+                accept=True,
+                session_id=target_sid,
+                account=account,
+                allow_same_tool=True,
+                handoff_id=hid,
+                pid=pid,
+                pid_ephemeral=pid_ephemeral,
+            )
+            if not picked:
+                raise RuntimeError(f"failed to claim synthesized rescue handoff {hid}")
+        except Exception:
+            try:
+                self.dismiss_handoff(
+                    project,
+                    handoff_id=hid,
+                    tool=target_tool,
+                    session_id=target_sid,
+                    reason="cleanup orphaned rescue handoff after pickup failure",
+                )
+            except Exception:
+                pass
+            raise
         env = picked[0]
         # Auto-dismiss any older unclaimed rescue previews/envelopes for the same source session
         try:
@@ -2732,7 +2752,7 @@ class Store:
                     continue
                 by_id[eid] = ev
             ordered.append(ev)
-        ordered.sort(key=lambda e: (str(e.get("ts", "")), int(e.get("seq", 0) or 0), str(e.get("id", ""))))
+        ordered.sort(key=lambda e: (ts_sort_key(e.get("ts", "")), int(e.get("seq", 0) or 0), str(e.get("id", ""))))
         # Ensure winning memory version (higher memory_version, then latest ts/seq) always lands last for its key
         mem_winners: Dict[tuple, int] = {}
         for idx, ev in enumerate(ordered):
@@ -2745,7 +2765,7 @@ class Store:
                     prev = ordered[prev_idx]
                     pv = int(prev.get("memory_version", 0) or 0)
                     nv = int(ev.get("memory_version", 0) or 0)
-                    if nv > pv or (nv == pv and (str(ev.get("ts", "")), int(ev.get("seq", 0) or 0)) >= (str(prev.get("ts", "")), int(prev.get("seq", 0) or 0))):
+                    if nv > pv or (nv == pv and (ts_sort_key(ev.get("ts", "")), int(ev.get("seq", 0) or 0)) >= (ts_sort_key(prev.get("ts", "")), int(prev.get("seq", 0) or 0))):
                         mem_winners[mk] = idx
         reordered: List[Dict[str, Any]] = []
         deferred_winners: Dict[tuple, Dict[str, Any]] = {}
@@ -3554,10 +3574,13 @@ class Store:
             raise ValueError("--checkpoint requires a ref name or short name")
 
         git_env = self._git_env()
+        _has_head, _cur_sha, cur_branch = self._head_and_branch(project, git_env, timeout=timeout)
         candidates: List[str] = []
         if ref.startswith("refs/"):
             candidates.append(ref)
         else:
+            if cur_branch and cur_branch != "DETACHED":
+                candidates.append(f"{self.CHECKPOINT_REF_PREFIX}/{cur_branch}/{ref}")
             candidates.append(f"{self.CHECKPOINT_REF_PREFIX}/{ref}")
             candidates.append(f"{self.CHECKPOINT_REF_PREFIX}/{ref}/latest")
         target = None
@@ -3572,16 +3595,26 @@ class Store:
                 target_sha = res.stdout.strip()[:7]
                 break
         if target is None:
-            # Look up by short ref suffix (timestamp-sha7 or branch name).
+            # Look up by short ref suffix, timestamp-<sha>, or commit SHA prefix.
             listing = subprocess.run(
                 ["git", "-C", str(project), "for-each-ref",
-                 "--format=%(refname)", self.CHECKPOINT_REF_PREFIX],
+                 "--sort=-committerdate", "--format=%(refname)\t%(objectname)", self.CHECKPOINT_REF_PREFIX],
                 capture_output=True, text=True, env=git_env, timeout=timeout,
             )
             if listing.returncode == 0:
-                matches = [line.strip() for line in listing.stdout.splitlines()
-                           if line.strip().endswith("/" + ref)]
-                if len(matches) == 1:
+                rows = [tuple(line.split("\t", 1)) for line in listing.stdout.splitlines() if "\t" in line]
+                ref_low = ref.lower()
+                is_hex = bool(re.fullmatch(r"[0-9a-f]{4,40}", ref_low))
+                matches = [
+                    rname for rname, obj_sha in rows
+                    if rname.endswith("/" + ref)
+                    or (
+                        is_hex
+                        and not rname.endswith("/latest")
+                        and (obj_sha.lower().startswith(ref_low) or bool(re.search(rf"/[^/]*-{re.escape(ref_low)}[0-9a-f]*$", rname.lower())))
+                    )
+                ]
+                if len(matches) == 1 or (ref == "latest" and matches):
                     target = matches[0]
                     target_sha = subprocess.run(
                         ["git", "-C", str(project), "rev-parse", "--short", target],
@@ -4141,8 +4174,32 @@ class Store:
         if category is not None and category not in MEMORY_CATEGORIES:
             raise ValueError(f"invalid memory category: {category}")
         project_path = str(self.project_root(project)) if project is not None else None
+        if project_path is None and all_scopes:
+            source_events = self.all_events(include_private=True)
+        else:
+            source_events = []
+            archive_dir = self.root / "archive"
+            if archive_dir.is_dir():
+                for apath in sorted(archive_dir.glob("workbench-*.jsonl")):
+                    try:
+                        source_events.extend(self.read_jsonl(apath))
+                    except OSError:
+                        continue
+            try:
+                source_events.extend(self.read_jsonl(self.workbench_path))
+            except OSError:
+                pass
+            if project_path is not None:
+                try:
+                    source_events.extend(self.read_jsonl(pathlib.Path(project_path) / ".agent-baton" / "events.jsonl"))
+                except OSError:
+                    pass
+            source_events = sorted(
+                (e for e in source_events if "_malformed" not in e),
+                key=lambda e: ts_sort_key(e.get("ts", "")),
+            )
         latest = {}
-        for event in self.all_events(include_private=True):
+        for event in source_events:
             if event.get("kind") != "memory":
                 continue
             scope = event.get("project") or "global"
@@ -4720,15 +4777,16 @@ class Store:
 
     def _install_file(self, source: pathlib.Path, target: pathlib.Path, force: bool) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            if target.read_bytes() == source.read_bytes():
+        if target.exists() or target.is_symlink():
+            if not target.is_symlink() and target.read_bytes() == source.read_bytes():
                 return "unchanged"
             if not force:
                 raise ValueError(f"refusing to overwrite {target}; use --force")
             backup = target.with_name(target.name + ".bak")
-            if backup.exists():
+            if backup.exists() or backup.is_symlink():
                 backup = target.with_name(target.name + ".bak." + now_utc().replace(":", ""))
-            shutil.copy2(target, backup)
+            # Rename aside rather than copying through an existing symlink destination.
+            target.rename(backup)
         shutil.copy2(source, target)
         return "written"
 
@@ -5045,7 +5103,7 @@ class Store:
                     e for e in self.read_jsonl(self.project_root(project) / ".agent-baton" / "events.jsonl")
                     if "_malformed" not in e and (include_private or not e.get("private"))
                 ]
-            fallback = sorted(fallback, key=lambda event: (event.get("ts", ""), int(event.get("seq", 0) or 0)))
+            fallback = sorted(fallback, key=lambda event: (ts_sort_key(event.get("ts", "")), int(event.get("seq", 0) or 0)))
             return fallback[-limit_n:][::-1]
 
     def export_events(self, include_private: bool = False) -> List[Dict[str, Any]]:
@@ -6482,23 +6540,62 @@ class Store:
     ) -> List[str]:
         targets: List[str] = []
         seen: set[str] = set()
-        for f in (files or []):
-            norm = str(f).strip()
-            if norm and norm not in seen and norm not in BATON_META_PATHS:
-                seen.add(norm)
-                targets.append(norm)
+
+        def _add_raw(raw_list: Iterable[Any]) -> None:
+            for f in raw_list:
+                raw = str(f).strip()
+                if not raw:
+                    continue
+                for norm in self.normalize_files(project, [raw]):
+                    fold = norm.casefold()
+                    if fold not in seen and not _is_baton_meta(norm):
+                        seen.add(fold)
+                        targets.append(norm)
+
+        _add_raw(files or [])
         if lease_id:
             ev = self._session_event_for_id(project, lease_id)
             if not ev:
                 raise ValueError(f"lease session not found for {project}: {lease_id}")
-            for f in (ev.get("files") or []):
-                norm = str(f).strip()
-                if norm and norm not in seen and norm not in BATON_META_PATHS:
-                    seen.add(norm)
-                    targets.append(norm)
+            _add_raw(ev.get("files") or [])
             if not targets and not files:
                 raise ValueError(f"lease {lease_id!r} has no recorded files; pass --file or --all")
         return targets
+
+    @staticmethod
+    def _validate_full_tier_fields(
+        *,
+        why: Optional[str],
+        root_causes: Optional[List[Dict[str, Any]]],
+        problem: Optional[str],
+        cause: Optional[str],
+        solution: Optional[str],
+        release_notes: Optional[List[str]],
+        verifications: Optional[List[str]],
+        risks: Optional[List[str]],
+        compat: Optional[str],
+        allow_placeholders: bool,
+    ) -> Tuple[List[str], Optional[str]]:
+        eff_risks = list(risks or [])
+        eff_compat = compat
+        if not allow_placeholders:
+            missing_fields: List[str] = []
+            if not any([root_causes, problem, cause, solution, why]):
+                missing_fields.append("--why 或 --problem/--cause/--solution 或 --root-cause")
+            if not [n for n in (release_notes or []) if n and n.strip()]:
+                missing_fields.append("--release-note")
+            if not [v for v in (verifications or []) if v and v.strip()]:
+                missing_fields.append("--verification")
+            if missing_fields:
+                raise ValueError(
+                    "Tier 2 formal commit requires complete fields (pass --tier compact for internal fix/refactor/docs/test commits, or supply): "
+                    + ", ".join(missing_fields)
+                )
+            if not eff_risks:
+                eff_risks = ["影响范围局限在本次已验证文件，异常可通过回滚指令恢复。"]
+            if not eff_compat:
+                eff_compat = "兼容既有命令行、配置与数据格式。"
+        return eff_risks, eff_compat
 
     def commit(
         self,
@@ -6623,23 +6720,19 @@ class Store:
             eff_verifications = list(verifications or [])
             eff_risks = list(risks or [])
             eff_compat = compat
-            if eff_tier == "full" and not allow_placeholders:
-                missing_fields: List[str] = []
-                if not any([root_causes, problem, cause, solution, why]):
-                    missing_fields.append("--why 或 --problem/--cause/--solution 或 --root-cause")
-                if not [n for n in eff_release_notes if n and n.strip()]:
-                    missing_fields.append("--release-note")
-                if not [v for v in eff_verifications if v and v.strip()]:
-                    missing_fields.append("--verification")
-                if missing_fields:
-                    raise ValueError(
-                        "Tier 2 formal commit requires complete fields (pass --tier compact for internal fix/refactor/docs/test commits, or supply): "
-                        + ", ".join(missing_fields)
-                    )
-                if not eff_risks:
-                    eff_risks = ["影响范围局限在本次已验证文件，异常可通过回滚指令恢复。"]
-                if not eff_compat:
-                    eff_compat = "兼容既有命令行、配置与数据格式。"
+            if eff_tier == "full":
+                eff_risks, eff_compat = self._validate_full_tier_fields(
+                    why=why,
+                    root_causes=root_causes,
+                    problem=problem,
+                    cause=cause,
+                    solution=solution,
+                    release_notes=eff_release_notes,
+                    verifications=eff_verifications,
+                    risks=eff_risks,
+                    compat=eff_compat,
+                    allow_placeholders=allow_placeholders,
+                )
 
             resolved_tier, resolved_type, subject, commit_msg = self._build_commit_subject_and_body(
                 summary=summary,
@@ -6803,6 +6896,7 @@ class Store:
         stage_all: bool = False,
         dry_run: bool = False,
         strict_hooks: bool = False,
+        allow_placeholders: bool = False,
         timeout: int = 30,
     ) -> Dict[str, Any]:
         """Safely amend the latest unpushed HEAD commit while preserving and merging Baton metadata."""
@@ -6897,16 +6991,62 @@ class Store:
             merged_issues = issues if issues is not None else existing_note.get("issues")
 
             if has_overrides or existing_note:
+                first_existing = existing_msg.splitlines()[0] if existing_msg else "Update project state"
+                m_subj = re.match(r"^([a-zA-Z]+)(?:\(([^\)]+)\))?(!)?:\s*(.+)$", first_existing)
+                orig_type = m_subj.group(1).lower() if (m_subj and m_subj.group(1).lower() in VALID_COMMIT_TYPES) else None
+                orig_scope = m_subj.group(2) if m_subj else None
+                orig_bang = (m_subj.group(3) or "") if m_subj else ""
                 if not eff_summary:
-                    first_existing = existing_msg.splitlines()[0] if existing_msg else "Update project state"
-                    m_subj = re.match(r"^[a-zA-Z]+(?:\([^\)]+\))?!?:\s*(.+)$", first_existing)
-                    eff_summary = (m_subj.group(1) if m_subj else first_existing).replace("[DONE]", "").replace("[TODO]", "").strip()
+                    eff_summary = (m_subj.group(4) if m_subj else first_existing).replace("[DONE]", "").replace("[TODO]", "").strip()
+                eff_commit_type = commit_type or existing_note.get("commit_type") or orig_type
+                if (
+                    eff_summary
+                    and not re.match(r"^[a-zA-Z]+(?:\([^\)]+\))?!?:", eff_summary.splitlines()[0].strip())
+                    and not existing_note
+                    and (orig_scope or orig_bang)
+                    and eff_commit_type
+                ):
+                    eff_summary = f"{eff_commit_type}{f'({orig_scope})' if orig_scope else ''}{orig_bang}: {eff_summary}"
+
+                resolved_type_pre = self._infer_commit_type(
+                    eff_summary.strip(),
+                    change_info,
+                    eff_commit_type,
+                    default_code_type="feat" if (tier or existing_note.get("tier")) == "full" else "fix",
+                )
+                req_tier = tier or existing_note.get("tier") or "auto"
+                eff_tier_pre = self._resolve_commit_tier(
+                    resolved_type_pre,
+                    eff_summary.splitlines()[0].strip(),
+                    req_tier,
+                    default_tier="auto",
+                    has_full_args=any([
+                        root_causes, problem, cause, solution, tradeoff,
+                        merged_release_notes, merged_compat, merged_risks, merged_rollback,
+                    ]),
+                )
+                eff_risks_val = list(merged_risks or [])
+                eff_compat_val = merged_compat
+                if eff_tier_pre == "full":
+                    eff_risks_val, eff_compat_val = self._validate_full_tier_fields(
+                        why=merged_why,
+                        root_causes=root_causes,
+                        problem=problem,
+                        cause=cause,
+                        solution=solution,
+                        release_notes=merged_release_notes,
+                        verifications=merged_verifications,
+                        risks=eff_risks_val,
+                        compat=eff_compat_val,
+                        allow_placeholders=allow_placeholders,
+                    )
+
                 resolved_tier, resolved_type, subject, new_msg = self._build_commit_subject_and_body(
                     summary=eff_summary,
                     change_info=change_info,
                     status=status,
-                    commit_type=commit_type or existing_note.get("commit_type"),
-                    requested_tier=tier or existing_note.get("tier") or "auto",
+                    commit_type=eff_commit_type,
+                    requested_tier=req_tier,
                     default_tier="auto",
                     why=merged_why,
                     problem=problem,
@@ -6917,8 +7057,8 @@ class Store:
                     release_notes=merged_release_notes,
                     file_notes=merged_file_notes or None,
                     verifications=merged_verifications,
-                    risks=merged_risks,
-                    compat=merged_compat,
+                    risks=eff_risks_val or None,
+                    compat=eff_compat_val,
                     rollback=merged_rollback,
                     issues=merged_issues,
                     trace_trailer=True,
@@ -7138,6 +7278,7 @@ class Store:
         lease_id: Optional[str] = None,
         from_context: bool = False,
         strict_hooks: bool = False,
+        allow_placeholders: bool = True,
     ) -> Dict[str, Any]:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
@@ -7248,6 +7389,7 @@ class Store:
                         squashed_shas = list(wip_tail)
                         squashed_notes = self._read_baton_notes_for_range(project, wip_tail, git_env, timeout=timeout)
                         squash_target: Optional[str] = None
+                        is_unborn_root_squash = False
                         if upstream_sha and len(wip_tail) == len(pairs):
                             squash_target = upstream_sha
                         else:
@@ -7257,12 +7399,36 @@ class Store:
                             )
                             if base_res.returncode == 0 and base_res.stdout.strip():
                                 squash_target = base_res.stdout.strip()
+                            elif not upstream_sha and len(wip_tail) == len(pairs):
+                                par_res = subprocess.run(
+                                    ["git", "-C", str(project), "rev-list", "--parents", "-n", "1", wip_tail[-1]],
+                                    capture_output=True, text=True, env=git_env, timeout=timeout,
+                                )
+                                sym_res = subprocess.run(
+                                    ["git", "-C", str(project), "symbolic-ref", "-q", "HEAD"],
+                                    capture_output=True, text=True, env=git_env, timeout=timeout,
+                                )
+                                if (
+                                    par_res.returncode == 0
+                                    and len(par_res.stdout.split()) == 1
+                                    and sym_res.returncode == 0
+                                    and sym_res.stdout.strip().startswith("refs/heads/")
+                                ):
+                                    is_unborn_root_squash = True
                         if squash_target:
                             rst = subprocess.run(
                                 ["git", "-C", str(project), "reset", "--soft", squash_target],
                                 capture_output=True, env=git_env, timeout=timeout,
                             )
                             if rst.returncode == 0:
+                                orig_head_before_squash = saved_head
+                        elif is_unborn_root_squash:
+                            sym_ref = sym_res.stdout.strip()
+                            del_res = subprocess.run(
+                                ["git", "-C", str(project), "update-ref", "-d", sym_ref],
+                                capture_output=True, env=git_env, timeout=timeout,
+                            )
+                            if del_res.returncode == 0:
                                 orig_head_before_squash = saved_head
 
             if target_files:
@@ -7293,6 +7459,7 @@ class Store:
             solution=solution, tradeoff=tradeoff, compat=compat,
             squashed_notes=squashed_notes, squashed_shas=squashed_shas, ctx=ctx,
             pathspecs=target_files or None,
+            allow_placeholders=allow_placeholders,
         )
 
     def _git_sync_staged(
@@ -7329,9 +7496,16 @@ class Store:
         squashed_shas: Optional[List[str]] = None,
         ctx: Optional[Dict[str, Any]] = None,
         pathspecs: Optional[List[str]] = None,
+        allow_placeholders: bool = True,
     ) -> Dict[str, Any]:
+        has_head_now = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, env=git_env, timeout=timeout,
+        ).returncode == 0
+        # When squashing WIP commits into the index, keep all squashed paths in scope;
+        # `git commit --only` is invalid on unborn HEAD and must also never drop squashed files.
         other_pre_staged = [p for p in (pre_staged or []) if pathspecs and p not in set(pathspecs)]
-        use_only_mode = bool(pathspecs and other_pre_staged)
+        use_only_mode = bool(pathspecs and other_pre_staged and has_head_now and not orig_head)
         active_pathspecs = pathspecs if use_only_mode else None
 
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
@@ -7377,6 +7551,40 @@ class Store:
                     why=why,
                 )
 
+            summary_text = (summary or "").strip() or "Update project state"
+            pre_type = self._infer_commit_type(
+                summary_text, change_info, commit_type, default_code_type="feat",
+            )
+            pre_tier = self._resolve_commit_tier(
+                pre_type,
+                summary_text.splitlines()[0].strip(),
+                tier,
+                default_tier="full",
+                has_full_args=any([root_causes, problem, cause, solution, tradeoff, release_notes, compat, risks, rollback]),
+            )
+            eff_risks = list(risks or [])
+            eff_compat = compat
+            if pre_tier == "full" and not allow_placeholders:
+                try:
+                    eff_risks, eff_compat = self._validate_full_tier_fields(
+                        why=why,
+                        root_causes=merged_root_causes,
+                        problem=problem,
+                        cause=cause,
+                        solution=solution,
+                        release_notes=release_notes,
+                        verifications=verifications,
+                        risks=eff_risks,
+                        compat=eff_compat,
+                        allow_placeholders=False,
+                    )
+                except ValueError:
+                    self._reset_and_restore_staged(
+                        project, git_env, pre_staged or [], timeout=timeout,
+                        pre_index_tree=pre_index_tree, orig_head=orig_head,
+                    )
+                    raise
+
             resolved_tier, resolved_type, subject, commit_msg = self._build_commit_subject_and_body(
                 summary=summary,
                 change_info=change_info,
@@ -7393,8 +7601,8 @@ class Store:
                 release_notes=release_notes,
                 file_notes=file_notes,
                 verifications=verifications,
-                risks=risks,
-                compat=compat,
+                risks=eff_risks or None,
+                compat=eff_compat,
                 rollback=rollback,
                 issues=issues,
                 trace_trailer=bool(any([why, problem, cause, solution, ctx, squashed_notes, issues, verifications])),

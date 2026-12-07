@@ -11,7 +11,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0%20%7C%20Stdlib%20Only-6366F1?style=flat-square)](#)
 [![Tools](https://img.shields.io/badge/local%20AI%20tools-9%20CLIs-A78BFA?style=flat-square)](#5-跨工具跨账号零遗漏交接与-9-工具离线救援)
 [![Fleet](https://img.shields.io/badge/fleet%20orchestration-6%20CLIs%20via%20hc-10B981?style=flat-square)](#4-多-cli-异构舰队编排baton-fleet)
-[![MCP](https://img.shields.io/badge/MCP%20server-18%20Tools%20%7C%206%20Resources-F59E0B?style=flat-square)](#7-长期记忆obsidian-复盘mcp-与生命周期-hooks)
+[![MCP](https://img.shields.io/badge/MCP%20server-21%20Tools%20%7C%206%20Resources-F59E0B?style=flat-square)](#7-长期记忆obsidian-复盘mcp-与生命周期-hooks)
 [![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
 [核心定位与全景](#1-它解决什么问题与能力全景) · [安装与快速上手](#2-快速安装与-5-分钟上手) · [租约与漂移检测](#3-核心机制租约防踩踏与漂移检测) · [多 CLI 舰队编排](#4-多-cli-异构舰队编排baton-fleet) · [零遗漏交接与救援](#5-跨工具跨账号零遗漏交接与-9-工具离线救援) · [快照与方案 X 门禁](#6-三阶段交付闭环与方案-x-物理隔离门禁) · [记忆 / MCP / Hooks](#7-长期记忆obsidian-复盘mcp-与生命周期-hooks) · [命令速查](#8-完整命令速查)
@@ -35,7 +35,7 @@
 | **单模型死磕 / 并发写冲突** | 多路任务要么只能做无头一次性进程，要么在主工作区互相覆盖 | **多 CLI 异构舰队 (`baton fleet`)**：基于 `hc` 后台真实交互式 PTY 并发调度 6 大 CLI，`:rw:` 走 APFS CoW 零拷贝沙盒 |
 | **AI 未经验收抢跑推送** | 模型自己拼凑 `USER_APPROVED=1` 或直接 `git push` 绕过拦截 | **三阶段交付 + 方案 X 物理隔离 (`agent_push_gate.py`)**：双模式本地快照、人类点击弹窗或 TTY 签票方可执行五段式发版 |
 | **排查结论随会话消失** | 两小时排障得出的避坑结论随窗口关闭而遗失 | **按 Key 演进的长期记忆 (`remember` / `recall` / `why`)**：支持中文 bigram 检索、置信度/过期/作废链及 Obsidian 复盘 |
-| **依赖 Agent “自觉记忆”** | 模型上下文一拥挤就忘记调用记忆和状态检查命令 | **MCP + 全生命周期 Hooks**：`baton-mcp` 暴露 18 工具 + 6 资源；`SessionStart` / Codex 6 阶段 / Antigravity 自动注入 |
+| **依赖 Agent “自觉记忆”** | 模型上下文一拥挤就忘记调用记忆和状态检查命令 | **MCP + 全生命周期 Hooks**：`baton-mcp` 暴露 21 工具 + 6 资源；`SessionStart` / Codex 6 阶段 / Antigravity 自动注入 |
 
 ### 系统架构全景
 

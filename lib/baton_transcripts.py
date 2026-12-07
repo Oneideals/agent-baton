@@ -302,7 +302,7 @@ def normalize_timestamp(value: Any) -> str:
             parsed = parsed.replace(tzinfo=dt.timezone.utc)
         return parsed.astimezone(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     except ValueError:
-        return s
+        return ""
 
 
 def _file_mtime_iso(path: pathlib.Path) -> str:
@@ -1979,21 +1979,59 @@ def _parse_antigravity_brain_logs(
     return turns, str(log_files[0])
 
 
+def _safe_antigravity_brain_dir(root: pathlib.Path, session_ref: str) -> Optional[pathlib.Path]:
+    """Return resolved `<root>/brain/<session_ref>` only if it stays strictly inside `<root>/brain`."""
+    if not session_ref:
+        return None
+    if pathlib.Path(session_ref).is_absolute() or pathlib.PurePosixPath(session_ref).is_absolute():
+        return None
+    try:
+        brain_root = (root / "brain").resolve()
+        candidate = (brain_root / session_ref).resolve()
+    except OSError:
+        return None
+    if candidate == brain_root or not candidate.is_relative_to(brain_root):
+        return None
+    return candidate
+
+
 def _collect_antigravity_brain_artifacts(brain_dir: pathlib.Path) -> Tuple[List[str], List[Dict[str, str]]]:
     if not brain_dir.exists() or not brain_dir.is_dir():
         return [], []
-    brain_files = sorted(str(p.relative_to(brain_dir)) for p in brain_dir.rglob("*") if p.is_file())[:50]
+    try:
+        resolved_root = brain_dir.resolve()
+    except OSError:
+        return [], []
+    brain_files: List[str] = []
+    for p in sorted(brain_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if not rp.is_relative_to(resolved_root):
+            continue
+        brain_files.append(str(p.relative_to(brain_dir)))
+        if len(brain_files) >= 50:
+            break
     artifacts: List[Dict[str, str]] = []
     for md_path in sorted(brain_dir.glob("*.md"))[:15]:
         if not md_path.is_file():
+            continue
+        try:
+            if not md_path.resolve().is_relative_to(resolved_root):
+                continue
+        except OSError:
             continue
         summary = ""
         meta_path = md_path.with_name(md_path.name + ".metadata.json")
         if meta_path.is_file():
             try:
-                m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(m_obj, dict) and isinstance(m_obj.get("summary"), str):
-                    summary = m_obj["summary"].strip()
+                if meta_path.resolve().is_relative_to(resolved_root):
+                    m_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(m_obj, dict) and isinstance(m_obj.get("summary"), str):
+                        summary = m_obj["summary"].strip()
             except Exception:
                 pass
         if not summary:
@@ -2015,7 +2053,8 @@ def _load_antigravity(session_ref: str, project: Optional[pathlib.Path]) -> Opti
         return None
     for root in _antigravity_roots():
         db_path = root / "conversation_summaries.db"
-        brain_dir = root / "brain" / session_ref
+        safe_brain = _safe_antigravity_brain_dir(root, session_ref)
+        brain_dir = safe_brain if safe_brain is not None else (root / "brain" / "__invalid_traversal__")
         loss = LossAccounting()
         turns: List[CanonicalTurn] = []
         fts_turns: List[CanonicalTurn] = []

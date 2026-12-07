@@ -272,12 +272,17 @@ def _check_pre_tool_lease(
                 return True
         return False
 
+    same_tool_leases = [l for l in leases if canon_tool(l.get("tool")) == cur_tool]
+
     def is_other_owner(lease: Dict[str, Any]) -> bool:
         lt = canon_tool(lease.get("tool"))
         ls = str(lease.get("session_id") or "").strip()
         if lt != cur_tool:
             return True
-        if cur_session and ls and ls != cur_session:
+        if cur_session:
+            return bool(ls and ls != cur_session)
+        # Caller omitted session_id: only assume ownership when at most one lease exists for cur_tool.
+        if ls and len(same_tool_leases) > 1:
             return True
         return False
 
