@@ -285,7 +285,7 @@ class HandoffBundleCoreTests(unittest.TestCase):
 
         # checkpoint with summary starting with 'wip ' still gets wip(scope): prefix
         (self.project / "app.py").write_text("print('v2')\n", encoding="utf-8")
-        self.store.checkpoint(self.project, tool="claude", summary="wip step")
+        self.store.checkpoint(self.project, tool="claude", summary="wip step", mode="commit")
         subj = subprocess.run(["git", "-C", str(self.project), "log", "-1", "--pretty=%s"], capture_output=True, text=True).stdout.strip()
         self.assertRegex(subj, r"^wip\([^)]+\):")
 

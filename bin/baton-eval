@@ -92,13 +92,45 @@ def scenario_wip_history(root: pathlib.Path, env) -> bool:
         git(repo, "add", "a.txt")
         if cli(repo, local_env, "init", str(repo)).returncode:
             return False
-        if cli(repo, local_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip one").returncode:
+        if cli(repo, local_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--mode", "commit", "--summary", "wip one").returncode:
             return False
         (repo / "a.txt").write_text("two\n")
-        if cli(repo, local_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "wip two").returncode:
+        if cli(repo, local_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--mode", "commit", "--summary", "wip two").returncode:
             return False
         log = git(repo, "log", "--oneline")
         return log.returncode == 0 and len(log.stdout.strip().splitlines()) >= 2
+
+
+def scenario_ref_checkpoint_and_commit(root: pathlib.Path, env) -> bool:
+    with tempfile.TemporaryDirectory(prefix="baton-eval-ref-commit-") as tmp:
+        base = pathlib.Path(tmp)
+        local_env = isolated_env(base, env)
+        repo = make_repo(base)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        git(repo, "add", "app.py")
+        subprocess.run(["git", "-C", str(repo), "commit", "--no-verify", "-qm", "chore(init): seed repo"], env=local_env, capture_output=True, text=True, check=True)
+        if cli(repo, local_env, "init", str(repo)).returncode:
+            return False
+        (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        cp1 = cli(repo, local_env, "checkpoint", "--project", str(repo), "--tool", "codex", "--summary", "step 1", "--json")
+        if cp1.returncode != 0 or json.loads(cp1.stdout).get("mode") != "ref":
+            return False
+        # Default ref mode must NOT add commits to HEAD log
+        if len(git(repo, "log", "--oneline").stdout.strip().splitlines()) != 1:
+            return False
+        cm = cli(
+            repo, local_env, "commit", "--project", str(repo), "--tool", "codex",
+            "--all", "--type", "fix", "--summary", "fix x baseline",
+            "--why", "update initial value for eval",
+            "--verification", "baton eval self-check", "--json",
+        )
+        if cm.returncode != 0 or not json.loads(cm.stdout).get("note_written"):
+            return False
+        tr = cli(repo, local_env, "trace", "--project", str(repo), "--json")
+        if tr.returncode != 0:
+            return False
+        commits = json.loads(tr.stdout).get("commits") or []
+        return bool(commits and commits[0].get("has_note"))
 
 
 def scenario_five_section(root: pathlib.Path, env) -> bool:
@@ -236,6 +268,7 @@ SCENARIOS = {
     "conflict": scenario_conflict,
     "recall": scenario_recall,
     "wip-history": scenario_wip_history,
+    "ref-checkpoint-and-commit": scenario_ref_checkpoint_and_commit,
     "five-section-gate": scenario_five_section,
     "handoff": scenario_handoff,
     "installer-repair": scenario_installer,

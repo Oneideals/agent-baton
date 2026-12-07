@@ -51,10 +51,10 @@
 | **租约与协同** | `start` / `heartbeat` / `finish` / `abort`；4 小时硬过期；文件重叠拒签 | `--intent`（`read`/`write`/`delete`/`generate`）、`--pid` 存活探测与 `lease-break --stale`、7 天过期租约回看、`PostToolUse` 自动触发 `lease_drift` 检测 |
 | **多 CLI 并发编排** | — | **`baton fleet`**（`dispatch`/`wait`/`collect`/`send`/`attach`/`apply`/`clean`/`list`）+ `/baton-fleet` 技能：支持 **`hc`、`tmux` 与零依赖 Python `pty` 三后端自动适配**，后台交互式 PTY 调度 6 类 CLI，共享 `brief.md`，APFS CoW / `git worktree` 沙盒写隔离 |
 | **跨工具 / 跨账号交接** | 基础 `handoff` / `pickup`（受 `MAX_FIELD=4000` 截断、同工具自认领受限） | **L0+L1+L2 无截断交接包**、**9 工具只读本地会话扫描与离线救援 (`sessions`/`resume --rescue`)**、同工具跨账号原子租约过户、`Workstream Delta`、`transcript` 原文溯源、`/baton-handoff` & `/baton-resume` |
-| **快照、回滚与发版** | `checkpoint` / `rollback` / `sync-git` / 五段式提交校验 | **`--mode ref` 无侵入快照**（`refs/baton/checkpoints/*` 不碰 `HEAD` 与暂存区）、单文件精准回滚、`checkpoints` 列表、默认保留历史（`--squash` 可选）、**新版五段正文规范** |
-| **物理安全防线** | `pre-push` `USER_APPROVED=1` 门禁、`commit-msg` 校验、密钥扫描 | **方案 X Agent 层门禁 (`agent_push_gate.py` + `approve_push.py`)**：POSIX `shlex` 词法分析消除文档误报、拒信内联授权、防 AI 自篡改、macOS 弹窗确认、`pre-commit` (`gitleaks`)、`doctor --hooks` 全仓一致性巡检 |
+| **快照、回滚与发版** | `checkpoint` / `rollback` / `sync-git` / 分级提交校验 | **默认链式 `ref` 零污染快照**（`refs/baton/checkpoints/*` + Stop/PreCompact 自动快照）、`rollback --undo` 安全备份、`baton commit` / `amend` / `trace`（Tier 1/2 + `refs/notes/baton`）、`pre-push` 拦截主干 WIP、`sync-git --squash` 折叠尾随 WIP |
+| **物理安全防线** | `pre-push` `USER_APPROVED=1` 门禁、`commit-msg` 校验、密钥扫描 | **方案 X Agent 层门禁 (`agent_push_gate.py` + `approve_push.py`)**：POSIX `shlex` 词法分析消除文档误报、拒信内联授权、防 AI 自篡改、macOS 弹窗确认、`pre-commit` (`gitleaks`)、`doctor --hooks` 全仓一致性巡检 & 提交前漂移告警 |
 | **长期记忆与复盘** | Key-Value 记忆、`superseded` 作废、`--private` 隔离、`recall` 中文 bigram、`review` 写 Obsidian | `--scope` / `--source-session` / `--confidence` / `--expires-at` / `--superseded-by`、**`baton why <key>` 演进链溯源**、投影防抖（仅耐久性内容变更才落盘） |
-| **接入、可观测与评测** | `status` / `log` / `overview` / `doctor` / `archive` | **`baton-mcp`**（18 Tools / 6 Resources / 3 Prompts）、**Codex 6 阶段 & Antigravity 生命周期 Hooks**、`timeline` / `export` / `index rebuild`、`doctor --fix` / `--security` / `--hooks`、**`baton eval`（8 场景 E2E 评测）** |
+| **接入、可观测与评测** | `status` / `log` / `overview` / `doctor` / `archive` | **`baton-mcp`**（21 Tools / 6 Resources / 3 Prompts）、**Codex 6 阶段 & Antigravity 生命周期 Hooks**、`timeline` / `export` / `index rebuild`、`doctor --fix` / `--security` / `--hooks`、**`baton eval`（9 场景 E2E 评测）** |
 
 </details>
 
@@ -95,20 +95,23 @@ baton start --tool claude --session fix-auth \
 # 2) 超过 4 小时的长任务定期发心跳续期（空 --summary 保持原任务语义）
 baton heartbeat --tool claude --session fix-auth
 
-# 3) 每轮修改完成：先打本地轻量快照（不推送），再释放租约
+# 3) 每轮修改完成：先打零历史污染的本地链式快照（默认 ref 模式，不污染 git log），再释放租约
 baton checkpoint --tool claude --summary '为 refresh_token 添加互斥锁与边界单测'
 baton finish --tool claude --session fix-auth \
   --summary '已修复并发刷新竞态并通过全部单测' \
   --issue 'retry-backoff:open:重试退避仍是固定间隔，待改为指数退避'
 
-# 4) 若需撤销本轮改动，秒级回退
-baton rollback                     # 回退最新 1 轮本地快照
-baton rollback --file src/auth.py  # 或仅精准回滚单个文件
+# 4) 如需撤销或形成原子本地提交：
+baton rollback                     # 秒级回退最新快照（自动保存 undo 安全点）
+baton rollback --undo --force      # 误回退/误 amend 后一键救回
+baton commit --all --from-context --type fix --why '修复刷新令牌竞态条件' --verification 'pytest -> 18 passed'
 
-# 5) 人类实测验收通过并明确授权后，按五段式规范发版推送
-USER_APPROVED=1 baton sync-git --tool claude \
+# 5) 人类实测验收通过并明确授权后，整理推送（主分支禁止推送未合并 WIP）
+USER_APPROVED=1 baton sync-git --tool claude --squash --from-context \
   --summary 'fix(auth): 修复并发刷新令牌偶发失效 [DONE]' \
-  --root-cause '{"title":"并发刷新竞态","symptom":"并发请求偶发 401","cause":"读旧令牌后覆盖写回","fixes":["增加异步互斥锁"]}' \
+  --problem '高并发下 refresh_token 偶发返回 401' \
+  --cause '并发协程读写同一旧令牌发生覆盖' \
+  --solution '引入会话级异步互斥锁' \
   --release-note '修复高并发场景下登录态偶发失效的问题' \
   --file-note 'src/auth.py=为刷新令牌逻辑添加锁保护' \
   --verification 'pytest tests/test_auth.py -> 18 passed' \
@@ -287,46 +290,46 @@ baton handoff-dismiss --stale-rescue               # 清理过期未认领的救
 
 ![三阶段交付闭环与方案 X 物理隔离门禁](docs/assets/delivery-security-gates.svg)
 
-### 双模式本地快照与精准回滚
+### 链式零污染快照、分级原子提交与可撤销回滚
 
-| 模式 | 命令示例 | 工作机制 | 适用场景 |
+| 模式 / 命令 | 命令示例 | 工作机制 | 适用场景 |
 | --- | --- | --- | --- |
-| **`commit` 模式（默认）** | `baton checkpoint --tool claude --summary "完成锁修复"` | 创建 `wip(<scope>): ...` 本地快照提交，自动排除密钥文件与投影；若触发密钥拦截会**无损还原用户原暂存区** | 常规多轮迭代，希望清晰保留每轮本地 WIP 节点 |
-| **`ref` 模式（零侵入）** | `baton checkpoint --mode ref --tool claude --summary "实验快照"`<br>*(或设 `BATON_CHECKPOINT_MODE=ref`)* | 利用独立临时 `GIT_INDEX_FILE` 将工作区树写入 `refs/baton/checkpoints/<ts>-<sha7>`，**完全不触碰 `HEAD` 与用户暂存区** | 不想产生任何 WIP 提交历史、仅需安全存档点 |
+| **`ref` 模式（默认，零历史污染）** | `baton checkpoint --tool claude --summary "完成锁修复"`<br>*(或 `--auto` / `Stop` & `PreCompact` 自动触发)* | 利用独立临时 `GIT_INDEX_FILE` 将工作区树写入链式 `refs/baton/checkpoints/<branch>/*`（含 Tree-SHA 去重、未出生 HEAD 支持），**完全不污染 `git log` 与暂存区** | **默认推荐**：日常高频迭代、生命周期兜底快照 |
+| **`commit` 模式（显式 WIP 提交）** | `baton checkpoint --mode commit --tool claude --summary "实验存档"`<br>*(或设 `BATON_CHECKPOINT_MODE=commit`)* | 创建 `wip(<scope>): ...` 本地快照提交，自动排除敏感文件与投影；失败时**无损还原原暂存区** | 需要显式分支上可见的临时提交或推送 `wip/*` 分支 |
+| **分级原子提交 (`baton commit`)** | `baton commit --all --from-context --why "..." --verification "..."`<br>*(支持 `--file` / `--lease` / `--manifest` / `--dry-run`)* | 按类型自动分级（Tier 1 紧凑结构 / Tier 2 五段式），保护无关已暂存文件，同时写入 **`refs/notes/baton` 全链路溯源**并推进活跃快照链 | 需要干净、可查、信息完整的本地 Git 提交历史 |
+| **安全修正与溯源 (`amend` / `trace`)** | `baton amend --all --why "..."` / `baton trace` | 仅允许修改未推送 `HEAD`（推送后硬拒绝），合并 `refs/notes/baton` 且事前写入 `refs/baton/undo/*` | 补漏修正未推送提交或按 commit 反查动机、检查点与验证 |
 
 ```bash
-baton checkpoints                                  # 列出所有未推送 WIP 提交与 [ref] 快照
-baton rollback                                     # 回退最新 1 轮快照
-baton rollback 2                                   # 连续回退最近 2 轮
-baton rollback --commit <sha>                      # 回退到指定提交 SHA
-baton rollback --checkpoint <ref-or-timestamp-sha> # 恢复 ref 模式快照（未跟踪清理文件自动备份至 ~/.local/state/baton-rollback-trash/）
+baton checkpoints                                  # 列出活跃链式 [ref] 快照与未推送 WIP 提交
+baton trace                                        # 查看 refs/notes/baton 溯源记录、活跃快照与 undo 安全点
+baton rollback                                     # 回退最新 1 步 ref/WIP 快照（操作前自动备份到 refs/baton/undo/*）
+baton rollback --undo --force                      # 撤销上一次误回退或误 amend
+baton rollback --checkpoint <ref-or-sha> --force   # 恢复指定 ref 模式快照（支持 unborn HEAD 与未跟踪清理备份）
 baton rollback --file src/auth.py                  # 仅局部回滚指定文件，保留其他改动
 ```
 
 > 每轮代码修改结束释放租约后，Agent 必须输出 **【📌 本轮版本快照与回滚卡片】** 方便随时撤销：
 > ```markdown
 > > [!tip] 📌 本轮版本快照与回滚卡片 (Checkpoint)
-> > - **快照 ID (SHA)**: `a4c91e2`
+> > - **快照 ID (Ref/SHA)**: `a4c91e2`
 > > - **本轮摘要**: `为 refresh_token 添加互斥锁与边界单测`
-> > - **↩️ 快捷回滚**: 随时回复“回退本轮修改”或在终端运行 `baton rollback`（或 `baton rollback --commit a4c91e2`）
+> > - **↩️ 快捷回滚**: 随时回复“回退本轮修改”或在终端运行 `baton rollback`（或 `baton rollback --undo --force` 撤销误回退）
 > ```
 
-### 方案 X 物理隔离授权与五段式正式发版
+### 方案 X 物理隔离授权与分级提交 / 推送门禁
 
 在安装了 Agent 层门禁（`hooks/agent_push_gate.py`）的环境中，**Agent 在命令串里自行拼写 `USER_APPROVED=1 git push` 或 `ALLOW_PUSH=1` 不再被信任**，且任何通过 Shell 或 Write/Edit 工具篡改 `~/.config/baton/`、`~/.githooks/`、`~/.claude/settings*.json`、`~/.codex/hooks.json` 或门禁脚本的行为都会被立即硬阻断（`exit 2`）：
 
 1. **人类物理授权二选一**：
    - **方式 1（macOS 系统弹窗）**：AI 发起推送请求时触发 `Baton 推送安全门禁` 原生 `osascript` 对话框，仅当人类物理点击 **「允许」** 后放行（同仓库同 HEAD 缓存 5 分钟）。
    - **方式 2（人类终端预签票据）**：用户在自己的交互式终端运行 `python3 ~/.config/baton/approve_push.py`（默认签发绑定精确仓库路径与 `HEAD` SHA 的 30 分钟票据 `~/.config/baton/push-approved.json`）。
-2. **默认保留历史 vs 可选压缩**：
-   - `baton sync-git` 默认**保留所有本地快照提交边界**，方便线上按单轮 `git revert <sha>`；如需合并成一个整洁提交，显式追加 `--squash`。
+2. **禁止裸推 WIP 到主干 + `--squash` 折叠尾随 WIP**：
+   - `hooks/pre-push` 拦截将未合并 `wip:` / `checkpoint:` 提交直接推往 `main` / `master` 及非 `wip/*` / `draft/*` 分支（除非显式设置 `ALLOW_WIP_PUSH=1`）。
+   - `baton sync-git --squash` 会智能保留此前已有的正式提交，仅把末尾连续未推送的 WIP 提交折叠成干净正式提交并自动合并 `refs/notes/baton` 溯源，推送完成后自动清理过期 ref 快照。
    - 注意：Phase 2 `finish` 已释放租约，Phase 3 发版必须走 `baton sync-git`（再次 `finish` 会报 `no active lease`）。
-3. **五段式正文结构（由 `hooks/commit-msg` -> `hooks/commit_msg_lint.py` 强制校验）**：
-
-<details>
-<summary><b>展开查看：五段式正式发版正文规范与示例</b></summary>
-
-- **强制包含五段正文标题**（提交标题本身不计入段数；`wip(...)`、`checkpoint(...)`、`chore(baton):`、`Merge`、`fixup!`、`squash!` 豁免）：
+3. **分级正文校验（由 `hooks/commit-msg` -> `hooks/commit_msg_lint.py` 强制校验）**：
+   - **Tier 1 紧凑提交（`docs`/`test`/`chore`/`style`/`ci`/`build`/`refactor`/`fix`）**：强制 Conventional 标题 + 空行后实质正文（变更动机/范围/验证），拒绝单行无正文提交与 `未提供...` 占位符。
+   - **Tier 2 五段式正式提交（`feat`/`perf`/`revert`/`!`/`[RELEASE]` 或显式 5 段式参数）**：必须包含下列 5 个一级小节及非占位真实内容（推荐使用 `--problem`/`--cause`/`--solution` 或 `--why`，无需手拼复杂 JSON）：
   1. `## 1. 变更摘要`（`--summary`）
   2. `## 2. 根因与决策`（`--root-cause`，必须包含 `🔴 问题现象`、`🔍 根本原因`、`💡 解决方案` 三元组）
   3. `## 3. 官网/用户端发布日志`（`--release-note`，**严禁出现 `hooks/`、`tests/`、`lib/`、`bin/`、`PROTOCOL.md`、`pytest` 等内部词汇**，可直接复制到对外更新日志）
@@ -402,7 +405,7 @@ baton review --date yesterday --vault ~/Obsidian/MyVault --timezone Asia/Shangha
 
 | 能力面 | 数量 | 暴露清单 |
 | --- | --- | --- |
-| **Tools** | **18** | `status`, `start`, `heartbeat`, `finish`, `checkpoint`, `checkpoints`, `rollback`, `remember`, `recall`, `why`, `timeline`, `doctor`, `handoff`, `pickup`, `sessions`, `resume`, `handoff_dismiss`, `transcript` |
+| **Tools** | **21** | `status`, `start`, `heartbeat`, `finish`, `checkpoint`, `checkpoints`, `rollback`, `commit`, `amend`, `trace`, `remember`, `recall`, `why`, `timeline`, `doctor`, `handoff`, `pickup`, `sessions`, `resume`, `handoff_dismiss`, `transcript` |
 | **Resources** | **6** | `baton://status`, `baton://leases`, `baton://memories`, `baton://checkpoints`, `baton://issues`, `baton://handoffs` *(支持 `?include_private=true`)* |
 | **Prompts** | **3** | `session-start`, `pre-release`, `handoff-template` |
 
@@ -434,7 +437,7 @@ baton review --date yesterday --vault ~/Obsidian/MyVault --timezone Asia/Shangha
   - `baton doctor --hooks`：对比本机所有已注册仓库（含 linked worktree 与全局/局部 `core.hooksPath`）的生效钩子哈希，区分 `ok` / `drift` / `missing` 与潜在隐患 `shadowed(stale)`。
   - `baton doctor --security`：审计事件/交接目录权限（`0700`/`0600`）、异常软链、钩子权限、未忽略密钥文件与未脱敏凭据。
   - `baton doctor --fix`：幂等修复 CLI 软链、仓库 Hooks 与 `.gitignore`。
-  - `baton eval`（`bin/baton-eval`）：内置 **8 项端到端自动化评测场景**（`conflict`、`recall`、`wip-history`、`five-section-gate`、`handoff`、`installer-repair`、`cross-account-handoff`、`offline-rescue`）。
+  - `baton eval`（`bin/baton-eval`）：内置 **9 项端到端自动化评测场景**（`conflict`、`recall`、`wip-history`、`ref-checkpoint-and-commit`、`five-section-gate`、`handoff`、`installer-repair`、`cross-account-handoff`、`offline-rescue`）。
 
 ---
 
@@ -456,11 +459,14 @@ baton abort [--project 路径] --tool T --session S --summary '<中断原因>'
 baton lease-break [--project 路径] [--session S] [-f/--force] [--stale]
 baton lease-drift [--project 路径] --tool T --file F [--session S]
 baton resolve <issue-id> [--project 路径] --tool T --text '<解决说明>'
-baton checkpoint [--project 路径] --tool T --summary '...' [--session S] [--file F ...] [--mode commit|ref]
-baton checkpoints [项目路径] [--json]           # 列出所有未推送 WIP 提交与 ref 模式快照
-baton rollback [steps] [--project 路径] [--commit <sha> | --checkpoint <ref>] [--file F ...] [-f/--force]
-baton sync-git [项目路径] [--squash | --no-squash] [--no-push] --summary '<type>(<scope>): ... [DONE]' \
-  --root-cause <JSON|@file> --release-note <TEXT> --file-note <PATH=说明> [--verification <TEXT>] [--risk <TEXT>] [--rollback <TEXT>]
+baton checkpoint [--project 路径] [--tool T] --summary '...' [--session S] [--file F ...] [--mode ref|commit] [--auto]
+baton checkpoints [项目路径] [--json]           # 列出活跃链式 [ref] 快照与未推送 WIP 提交
+baton rollback [steps] [--project 路径] [--commit <sha> | --checkpoint <ref> | --undo] [--file F ...] [-f/--force]
+baton commit [--project 路径] --summary '...' [-a/--all] [--file F ...] [--lease S] [--from-context] [--manifest JSON] [--type T] [--tier auto|compact|full] [--why ...] [--dry-run]
+baton amend [--project 路径] [--summary '...'] [-a/--all] [--file F ...] [--why ...] [--dry-run]
+baton trace [项目路径] [--ref HEAD] [--limit 10] [--json]
+baton sync-git [项目路径] [--squash | --no-squash] [--no-push] [--from-context] [--manifest JSON] --summary '<type>(<scope>): ... [DONE]' \
+  [--problem <现象> --cause <根因> --solution <方案> | --root-cause <JSON|@file>] [--release-note <TEXT>] [--file-note <PATH=说明>] [--verification <TEXT>] [--risk <TEXT>] [--rollback <TEXT>]
 baton sync-git --all                            # 批量刷新所有注册项目的本地投影（不提交不推送）
 ```
 

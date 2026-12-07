@@ -39,12 +39,14 @@ TOOLS = [
                        "session": {"type": "string"}, "summary": {"type": "string"},
                        "issues": {"type": "array", "items": {"type": "object"}}},
         "required": ["tool", "session", "summary"]}},
-    {"name": "checkpoint", "description": "Create a local WIP commit", "inputSchema": {
+    {"name": "checkpoint", "description": "Create a local snapshot (defaults to zero-pollution chained ref mode; never pushes)", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "tool": {"type": "string"},
                        "summary": {"type": "string"}, "session": {"type": "string"},
-                       "files": {"type": "array", "items": {"type": "string"}}},
-        "required": ["tool", "summary"]}},
+                       "files": {"type": "array", "items": {"type": "string"}},
+                       "mode": {"type": "string", "enum": ["ref", "commit"]},
+                       "auto": {"type": "boolean"}},
+        "required": ["tool"]}},
     {"name": "remember", "description": "Store a durable memory", "inputSchema": {
         "type": "object",
         "properties": {"tool": {"type": "string"}, "key": {"type": "string"},
@@ -76,12 +78,71 @@ TOOLS = [
                        "include_private": {"type": "boolean"}}}},
     {"name": "checkpoints", "description": "List pending local WIP checkpoints", "inputSchema": {
         "type": "object", "properties": {"project": {"type": "string"}}}},
-    {"name": "rollback", "description": "Roll back local unpushed WIP checkpoints", "inputSchema": {
+    {"name": "rollback", "description": "Roll back local ref/WIP checkpoints or undo a previous rollback/amend", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "steps": {"type": "integer"},
-                       "sha": {"type": "string"}, "tool": {"type": "string"},
+                       "sha": {"type": "string"}, "checkpoint": {"type": "string"},
+                       "undo": {"type": "boolean"}, "tool": {"type": "string"},
                        "session": {"type": "string"}, "force": {"type": "boolean"},
                        "files": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "commit", "description": "Create an atomic local commit with Tier 1/2 structured body and refs/notes/baton provenance (never pushes)", "inputSchema": {
+        "type": "object",
+        "properties": {
+            "project": {"type": "string"},
+            "tool": {"type": "string"},
+            "summary": {"type": "string"},
+            "commit_type": {"type": "string"},
+            "tier": {"type": "string", "enum": ["auto", "compact", "full", "1", "2"]},
+            "why": {"type": "string"},
+            "problem": {"type": "string"},
+            "cause": {"type": "string"},
+            "solution": {"type": "string"},
+            "tradeoff": {"type": "string"},
+            "compat": {"type": "string"},
+            "root_causes": {"type": "array", "items": {"type": "object"}},
+            "release_notes": {"type": "array", "items": {"type": "string"}},
+            "file_notes": {"type": "object"},
+            "verifications": {"type": "array", "items": {"type": "string"}},
+            "risks": {"type": "array", "items": {"type": "string"}},
+            "rollback": {"type": "string"},
+            "issues": {"type": "array", "items": {"type": "object"}},
+            "files": {"type": "array", "items": {"type": "string"}},
+            "lease": {"type": "string"},
+            "all": {"type": "boolean"},
+            "from_context": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
+            "strict_hooks": {"type": "boolean"},
+        }}},
+    {"name": "amend", "description": "Safely amend the latest unpushed HEAD commit while preserving & merging refs/notes/baton provenance", "inputSchema": {
+        "type": "object",
+        "properties": {
+            "project": {"type": "string"},
+            "tool": {"type": "string"},
+            "summary": {"type": "string"},
+            "commit_type": {"type": "string"},
+            "tier": {"type": "string", "enum": ["auto", "compact", "full", "1", "2"]},
+            "why": {"type": "string"},
+            "problem": {"type": "string"},
+            "cause": {"type": "string"},
+            "solution": {"type": "string"},
+            "tradeoff": {"type": "string"},
+            "compat": {"type": "string"},
+            "root_causes": {"type": "array", "items": {"type": "object"}},
+            "release_notes": {"type": "array", "items": {"type": "string"}},
+            "file_notes": {"type": "object"},
+            "verifications": {"type": "array", "items": {"type": "string"}},
+            "risks": {"type": "array", "items": {"type": "string"}},
+            "rollback": {"type": "string"},
+            "issues": {"type": "array", "items": {"type": "object"}},
+            "files": {"type": "array", "items": {"type": "string"}},
+            "lease": {"type": "string"},
+            "all": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
+            "strict_hooks": {"type": "boolean"},
+        }}},
+    {"name": "trace", "description": "Inspect commit provenance in refs/notes/baton alongside active checkpoints and undo snapshots", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "ref": {"type": "string"}, "limit": {"type": "integer"}}}},
     {"name": "doctor", "description": "Run health or security audit", "inputSchema": {
         "type": "object", "properties": {"security": {"type": "boolean"}}}},
     {"name": "handoff", "description": "Create a structured unbounded L0+L1+L2 handoff bundle", "inputSchema": {
@@ -195,8 +256,8 @@ PROMPTS = [
 ]
 
 PROMPT_TEXT = {
-    "session-start": "Run `baton status <project>` and `baton recall --project <project>` before editing. Check for pending handoffs with `baton resume <project> --tool <tool>` (or `--rescue` if the previous account hit quota abruptly). Register files with `baton start`.",
-    "pre-release": "Run the full test suite, diff check, then use `baton sync-git` with five-section release inputs.",
+    "session-start": "Run `baton status <project>` and `baton recall --project <project>` before editing. Check for pending handoffs with `baton resume <project> --tool <tool>` (or `--rescue` if the previous account hit quota abruptly). Register files with `baton start`. Checkpoints default to zero-pollution `ref` mode.",
+    "pre-release": "Run the full test suite, inspect `baton trace` and `baton checkpoints`, create clean commits with `baton commit` (or amend unpushed HEAD with `baton amend`), then only with explicit user approval push via `USER_APPROVED=1 baton sync-git --squash` with real verification, problem/cause/solution, and release notes (no placeholders).",
     "handoff-template": "Create a lossless L0+L1+L2 handoff with `baton handoff --project <dir> --tool <tool> --account <acct> --summary <text> --goal <goal> --breakpoint <file:line> --decision <dead-end-or-choice> --next <step> --verification <cmd> --constraint <rule> --rollback <anchor>`. If switching abruptly after quota exhaustion, run `baton resume <dir> --tool <new-tool> --rescue` in the new session.",
 }
 
@@ -304,6 +365,15 @@ def _opt_project(arguments: Dict[str, Any]) -> Optional[pathlib.Path]:
     return pathlib.Path(raw).expanduser() if raw and raw.strip() else None
 
 
+def _opt_str_dict(arguments: Dict[str, Any], name: str) -> Optional[Dict[str, str]]:
+    if name not in arguments or arguments[name] is None:
+        return None
+    val = arguments[name]
+    if not isinstance(val, dict):
+        raise ValueError(f"{name} must be an object mapping file paths to notes")
+    return {str(k): str(v) for k, v in val.items() if k and v is not None}
+
+
 def _handle_status(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
     return store.project_status(project)
 
@@ -344,12 +414,21 @@ def _handle_finish(store: baton_core.Store, arguments: Dict[str, Any], project: 
 
 
 def _handle_checkpoint(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    auto_v = _parse_bool(arguments.get("auto"), False)
+    summary_v = _opt_str(arguments, "summary")
+    if not (summary_v and summary_v.strip()):
+        if auto_v:
+            summary_v = "auto safety checkpoint"
+        else:
+            raise ValueError("missing required string field: summary")
     return store.checkpoint(
         project,
         _req_str(arguments, "tool"),
-        _req_str(arguments, "summary"),
+        summary_v,
         _opt_str(arguments, "session"),
         files=_opt_str_list(arguments, "files"),
+        mode=_opt_str(arguments, "mode"),
+        auto=auto_v,
     )
 
 
@@ -416,6 +495,74 @@ def _handle_rollback(store: baton_core.Store, arguments: Dict[str, Any], project
         session_id=_opt_str(arguments, "session"),
         force=_parse_bool(arguments.get("force"), False),
         files=_opt_str_list(arguments, "files"),
+        checkpoint=_opt_str(arguments, "checkpoint"),
+        undo=_parse_bool(arguments.get("undo"), False),
+    )
+
+
+def _handle_commit(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.commit(
+        project,
+        tool=_opt_str(arguments, "tool") or "agent",
+        summary=_opt_str(arguments, "summary"),
+        commit_type=_opt_str(arguments, "commit_type"),
+        tier=_opt_str(arguments, "tier") or "auto",
+        why=_opt_str(arguments, "why"),
+        problem=_opt_str(arguments, "problem"),
+        cause=_opt_str(arguments, "cause"),
+        solution=_opt_str(arguments, "solution"),
+        tradeoff=_opt_str(arguments, "tradeoff"),
+        root_causes=_opt_dict_list(arguments, "root_causes"),
+        release_notes=_opt_str_list(arguments, "release_notes"),
+        file_notes=_opt_str_dict(arguments, "file_notes"),
+        verifications=_opt_str_list(arguments, "verifications"),
+        risks=_opt_str_list(arguments, "risks"),
+        compat=_opt_str(arguments, "compat"),
+        rollback=_opt_str(arguments, "rollback"),
+        issues=_opt_dict_list(arguments, "issues"),
+        files=_opt_str_list(arguments, "files"),
+        lease_id=_opt_str(arguments, "lease"),
+        stage_all=_parse_bool(arguments.get("all"), False),
+        from_context=_parse_bool(arguments.get("from_context"), False),
+        dry_run=_parse_bool(arguments.get("dry_run"), False),
+        strict_hooks=_parse_bool(arguments.get("strict_hooks"), False),
+    )
+
+
+def _handle_amend(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    return store.amend(
+        project,
+        tool=_opt_str(arguments, "tool") or "agent",
+        summary=_opt_str(arguments, "summary"),
+        commit_type=_opt_str(arguments, "commit_type"),
+        tier=_opt_str(arguments, "tier"),
+        why=_opt_str(arguments, "why"),
+        problem=_opt_str(arguments, "problem"),
+        cause=_opt_str(arguments, "cause"),
+        solution=_opt_str(arguments, "solution"),
+        tradeoff=_opt_str(arguments, "tradeoff"),
+        root_causes=_opt_dict_list(arguments, "root_causes"),
+        release_notes=_opt_str_list(arguments, "release_notes"),
+        file_notes=_opt_str_dict(arguments, "file_notes"),
+        verifications=_opt_str_list(arguments, "verifications"),
+        risks=_opt_str_list(arguments, "risks"),
+        compat=_opt_str(arguments, "compat"),
+        rollback=_opt_str(arguments, "rollback"),
+        issues=_opt_dict_list(arguments, "issues"),
+        files=_opt_str_list(arguments, "files"),
+        lease_id=_opt_str(arguments, "lease"),
+        stage_all=_parse_bool(arguments.get("all"), False),
+        dry_run=_parse_bool(arguments.get("dry_run"), False),
+        strict_hooks=_parse_bool(arguments.get("strict_hooks"), False),
+    )
+
+
+def _handle_trace(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    limit_v = _parse_int(arguments.get("limit"), 10, "limit", min_value=1)
+    return store.trace(
+        project,
+        ref=_opt_str(arguments, "ref") or "HEAD",
+        limit=limit_v if limit_v is not None else 10,
     )
 
 
@@ -545,6 +692,9 @@ _TOOL_HANDLERS = {
     "timeline": _handle_timeline,
     "checkpoints": _handle_checkpoints,
     "rollback": _handle_rollback,
+    "commit": _handle_commit,
+    "amend": _handle_amend,
+    "trace": _handle_trace,
     "doctor": _handle_doctor,
     "handoff": _handle_handoff,
     "pickup": _handle_pickup,

@@ -118,30 +118,53 @@ class RefCheckpointTests(unittest.TestCase):
         events = self.run_cli("timeline", "--json")
         self.assertIn('"mode": "ref"', events.stdout)
 
-    def test_ref_mode_requires_a_commit(self):
+    def test_ref_mode_supports_unborn_head_and_rollback(self):
         empty = self.home / "empty-repo"
         empty.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=empty, check=True)
-        r = subprocess.run([str(CLI), "checkpoint", "--tool", "claude", "--summary", "x",
-                            "--mode", "ref"], cwd=empty, env=self.env,
-                           capture_output=True, text=True)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("at least one commit", r.stdout + r.stderr)
+        (empty / "first.py").write_text("v = 1\n")
+        r = subprocess.run(
+            [str(CLI), "checkpoint", "--tool", "claude", "--summary", "unborn snap", "--mode", "ref", "--json"],
+            cwd=empty, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertTrue(data["committed"])
+        self.assertEqual(data["mode"], "ref")
+        ref = data["ref"]
 
-    def test_default_mode_remains_commit(self):
+        # Modify post-snapshot and restore back onto the snapshot even before first commit
+        (empty / "first.py").write_text("v = 999\n")
+        (empty / "extra.tmp").write_text("temp\n")
+        rb = subprocess.run(
+            [str(CLI), "rollback", "--checkpoint", ref, "--force", "--json"],
+            cwd=empty, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertEqual((empty / "first.py").read_text(), "v = 1\n")
+        self.assertFalse((empty / "extra.tmp").exists())
+
+    def test_default_mode_is_ref_and_commit_mode_still_supported(self):
         from sys import path as sys_path
         sys_path.insert(0, str(ROOT / "lib"))
         from baton_core import Store
         store = Store(pathlib.Path(self.env["AGENT_BATON_HOME"]))
-        self.assertEqual(store.checkpoint_mode(), "commit")
+        self.assertEqual(store.checkpoint_mode(), "ref")
+        head_before = self.git(["rev-parse", "HEAD"]).stdout.strip()
         (self.repo / "a.txt").write_text("default mode\n")
         r = self.run_cli("checkpoint", "--tool", "claude", "--summary", "default", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
-        self.assertNotEqual(data.get("mode"), "ref")
-        self.assertTrue(data.get("commit"))
-        self.assertNotEqual(self.git(["rev-parse", "HEAD"]).stdout.strip(),
-                            self.git(["rev-parse", "HEAD~1"]).stdout.strip())
+        self.assertEqual(data.get("mode"), "ref")
+        self.assertEqual(self.git(["rev-parse", "HEAD"]).stdout.strip(), head_before)
+
+        # Explicit --mode commit remains available when requested
+        (self.repo / "b.txt").write_text("explicit commit mode\n")
+        rc = self.run_cli("checkpoint", "--tool", "claude", "--summary", "explicit", "--mode", "commit", "--json")
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+        cdata = json.loads(rc.stdout)
+        self.assertEqual(cdata.get("mode"), "commit")
+        self.assertNotEqual(self.git(["rev-parse", "HEAD"]).stdout.strip(), head_before)
 
     def test_rollback_ref_single_file_and_untracked_backup(self):
         (self.repo / "a.txt").write_text("snap-a\n")

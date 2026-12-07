@@ -204,8 +204,9 @@ if root:
         f"本会话若修改文件:动手前 `baton start --project <root> --tool {tool_arg} --session <id> --summary <任务> --file <path>` 登记租约;"
         f"若存在待接力任务先执行 `baton resume <root> --tool {tool_arg}` 接手上下文(账号突然耗尽未交接则加 `--rescue`);"
         f"换账号/换工具前执行 `baton handoff --project <root> --tool {tool_arg} --summary <摘要> --goal <目标> --breakpoint <断点> --next <下一步>` 导出零遗漏交接包;"
-        f"每轮修改完成打本地快照 `baton checkpoint --summary <简述>` 并释放租约(严禁擅自 --push),并在回复末尾附上【📌 本轮快照与回滚卡片】(含 SHA 与回滚指令);"
-        f"想回退某步执行 `baton rollback`;释放租约后,用户确认验收通过方可 `USER_APPROVED=1 baton sync-git <root> --tool {tool_arg} --summary '<type>(<scope>): <总结> [DONE]'` 五段式正式发版(--root-cause/--release-note/--file-note 必带,可选 --verification/--risk/--rollback；wip/checkpoint/chore(baton) 豁免；勿再 finish 已释放的会话);"
+        f"每轮修改完成打本地快照 `baton checkpoint --summary <简述>`（默认写零污染 `ref` 链式快照，不污染 git log）并释放租约(严禁擅自 --push),并在回复末尾附上【📌 本轮快照与回滚卡片】(含 SHA/ref 与回滚指令);"
+        f"本地形成干净提交用 `baton commit --all --from-context --why '<原因>'`（`docs/test/chore/refactor/fix` 走 Tier 1 紧凑格式，`feat/perf/revert` 走 Tier 2 五段式，支持 `--file`/`--lease`/`--manifest`/`--dry-run`）；修正未推送提交用 `baton amend`，查溯源用 `baton trace`;"
+        f"想回退执行 `baton rollback`（误回退可用 `baton rollback --undo --force` 救回）；释放租约后,用户确认验收通过方可 `USER_APPROVED=1 baton sync-git <root> --tool {tool_arg} --squash --from-context --summary '<type>(<scope>): <总结> [DONE]' --problem '<现象>' --cause '<根因>' --solution '<方案>' --release-note '<发布日志>' --verification '<验证>'`（禁止推送未合并 wip 到主干，禁止 `未提供` 空占位）;"
         f"若已有活跃租约覆盖同一批文件则停下协调或另开 worktree;产出可复用结论用 `baton remember --tool {tool_arg} --key <key> --category <decision|lesson|plan|preference|progress|project> --text <事实>`;"
         "**PROGRESS.md 是自动生成的只读投影,禁止手工编辑——下一次 baton 事件就会整文件覆盖它;要记里程碑用 `baton remember --category progress` 或写项目自己的 docs/milestones.md**。"
     )

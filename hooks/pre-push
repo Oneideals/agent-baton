@@ -34,6 +34,26 @@ EOF
   exit 1
 }
 
+reject_wip_push() {
+  msg=$(cat <<EOF
+
+🚫 [PUSH REJECTED] 检测到未合并的 WIP / Checkpoint 临时提交！
+---------------------------------------------------------------
+❌ 目标分支：$remote_ref
+❌ 待推送范围包含未整理提交：
+$WIP_COMMITS
+💡 修复方式：
+   1. 用 \`USER_APPROVED=1 baton sync-git <root> --squash --summary "..." ...\` 将 WIP 合并为正式提交后再推送；
+   2. 或推送到 \`wip/*\` / \`draft/*\` 临时分支；
+   3. 如确实有意推送 WIP 到目标分支，请显式追加环境变量 \`ALLOW_WIP_PUSH=1\`。
+---------------------------------------------------------------
+EOF
+)
+  printf '%s\n' "$msg"
+  printf '%s\n' "$msg" >&2
+  exit 1
+}
+
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -z "$local_sha" ] && continue
 
@@ -62,6 +82,24 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 
   if [ -n "$NEEDS_APPROVAL" ] && [ "$USER_APPROVED" != "1" ]; then
     reject_push
+  fi
+
+  # Even when USER_APPROVED=1, guard non-wip/draft branches against unconsolidated wip/checkpoint commits.
+  if [ "$ALLOW_WIP_PUSH" != "1" ]; then
+    case "$remote_ref" in
+      refs/heads/wip/*|refs/heads/draft/*)
+        ;;
+      *)
+        if [ -n "$remote_sha" ] && [ "$remote_sha" != "0000000000000000000000000000000000000000" ] && git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+          WIP_COMMITS=$(git log "${remote_sha}..${local_sha}" --format="%h %s" 2>/dev/null | grep -iE '^[0-9a-f]+ (wip|checkpoint)(\([^)]+\))?!?: ' || true)
+        else
+          WIP_COMMITS=$(git log "${local_sha}" --format="%h %s" --not --remotes 2>/dev/null | grep -iE '^[0-9a-f]+ (wip|checkpoint)(\([^)]+\))?!?: ' || true)
+        fi
+        if [ -n "$WIP_COMMITS" ]; then
+          reject_wip_push
+        fi
+        ;;
+    esac
   fi
 done
 

@@ -341,7 +341,7 @@ class CheckpointPartialFailureTests(OptimizeBase):
         (self.project / ".gitignore").write_text("ignored-dir/\n")
         with self.assertRaises(ValueError) as ctx:
             self.store.checkpoint(self.project, tool="t", summary="snap",
-                                  files=["user.py", "ignored-dir/x.py"])
+                                  files=["user.py", "ignored-dir/x.py"], mode="commit")
         self.assertIn("cannot stage checkpoint files", str(ctx.exception))
         staged = git(self.project, "diff", "--cached", "--name-only").stdout.split()
         self.assertIn("user.py", staged, "部分失败路径也要恢复用户暂存")

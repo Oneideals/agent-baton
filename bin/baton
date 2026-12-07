@@ -21,6 +21,7 @@ from baton_core import (
     MEMORY_CATEGORIES,
     MEMORY_STATES,
     Store,
+    VALID_COMMIT_TYPES,
     atomic_write,
     canon_tool_name,
     now_utc,
@@ -145,7 +146,19 @@ def add_project_arg(x, name: str = "--project") -> None:
 
 
 def add_commit_body_args(x) -> None:
-    """五段式第 2、3、4、5 段的语义入参。"""
+    """分级/五段式提交语义入参（Tier 1 紧凑提交与 Tier 2 五段式正式发版通用）。"""
+    x.add_argument("--why", default=None, type=commit_section_arg("--why"),
+                   metavar="TEXT", help="变更动机 / 为什么这样改（Tier 1 自动写入正文，Tier 2 可替代繁琐 JSON）")
+    x.add_argument("--problem", default=None, type=commit_section_arg("--problem"),
+                   metavar="TEXT", help="第 2 段：🔴 问题现象")
+    x.add_argument("--cause", default=None, type=commit_section_arg("--cause"),
+                   metavar="TEXT", help="第 2 段：🔍 根本原因")
+    x.add_argument("--solution", default=None, type=commit_section_arg("--solution"),
+                   metavar="TEXT", help="第 2 段：💡 解决方案")
+    x.add_argument("--tradeoff", default=None, type=commit_section_arg("--tradeoff"),
+                   metavar="TEXT", help="第 2 段：决策取舍")
+    x.add_argument("--compat", default=None, type=commit_section_arg("--compat"),
+                   metavar="TEXT", help="第 5 段：兼容性说明")
     x.add_argument("--root-cause", action="append", default=[], type=root_cause_arg,
                    metavar="JSON", help="五段式第 2 段：根因与决策，JSON 或 @file，可重复")
     x.add_argument("--release-note", action="append", default=[], type=release_note_arg,
@@ -158,6 +171,84 @@ def add_commit_body_args(x) -> None:
                    metavar="TEXT", help="五段式第 5 段：风险、回滚与待办中的风险说明，可重复")
     x.add_argument("--rollback", default="", type=commit_section_arg("--rollback"),
                    metavar="TEXT", help="五段式第 5 段：风险、回滚与待办中的回滚说明")
+
+
+def add_commit_targeting_args(x, *, default_tier: str = "auto") -> None:
+    """分级、选文件、上下文自动收集与钩子门禁参数。"""
+    x.add_argument("--type", dest="commit_type", choices=sorted(VALID_COMMIT_TYPES), default=None,
+                   help="Conventional Commit 类型（docs/test/chore/style/ci/build/refactor/fix/feat/perf/revert）")
+    x.add_argument("--tier", choices=["auto", "compact", "full", "1", "2"], default=default_tier,
+                   help="提交体格式分级: auto (按类型自动选 Tier 1/2)、compact (Tier 1 紧凑)、full (Tier 2 五段式)")
+    x.add_argument("--file", action="append", default=[], help="仅提交指定文件（可重复；支持保护其他已暂存文件）")
+    x.add_argument("--lease", dest="lease_id", default=None, help="按指定租约 session_id 关联的 files 范围暂存并记录溯源")
+    x.add_argument("--from-context", action="store_true", help="自动从活跃租约、checkpoint 快照与 open issues 汇总摘要和动机")
+    x.add_argument("--manifest", default=None, help="从 JSON 文件读取结构化提交字段（支持 @path）")
+    x.add_argument("--strict-hooks", action="store_true", help="若生效 git hooks 缺失或发生漂移则中止提交")
+    x.add_argument("--issue", action="append", default=[], type=issue_arg,
+                   metavar="ID:status:TEXT", help="关联问题状态（例如: BUG-1:resolved:修复边界条件），可重复")
+
+
+def _build_commit_kwargs_from_args(st: Store, args: Any, *, has_all_flag: bool = False) -> Dict[str, Any]:
+    manifest: Dict[str, Any] = {}
+    if getattr(args, "manifest", None):
+        raw_path = str(args.manifest).strip()
+        if raw_path.startswith("@"):
+            raw_path = raw_path[1:]
+        manifest = st.load_commit_manifest(pathlib.Path(raw_path))
+
+    def _pick_str(cli_val: Any, *keys: str) -> Any:
+        if cli_val is not None and str(cli_val).strip() != "":
+            return _reject_mojibake(str(cli_val), "--manifest/arg")
+        for k in keys:
+            v = manifest.get(k)
+            if isinstance(v, str) and v.strip():
+                return _reject_mojibake(v, f"manifest.{k}")
+        return None
+
+    m_file_notes = manifest.get("file_notes") or {}
+    merged_file_notes: Dict[str, str] = {}
+    if isinstance(m_file_notes, dict):
+        for k, v in m_file_notes.items():
+            if k and v:
+                merged_file_notes[str(k)] = _reject_mojibake(str(v), "manifest.file_notes")
+    for k, v in (getattr(args, "file_note", None) or []):
+        merged_file_notes[k] = v
+
+    m_release_notes = [validate_release_note(_reject_mojibake(str(x), "manifest.release_notes"))
+                       for x in (manifest.get("release_notes") or []) if str(x).strip()]
+    m_verifications = [_reject_mojibake(str(x), "manifest.verifications")
+                       for x in (manifest.get("verifications") or []) if str(x).strip()]
+    m_risks = [_reject_mojibake(str(x), "manifest.risks")
+               for x in (manifest.get("risks") or []) if str(x).strip()]
+    m_root_causes = [dict(x) for x in (manifest.get("root_causes") or []) if isinstance(x, dict)]
+    m_issues = [dict(x) for x in (manifest.get("issues") or []) if isinstance(x, dict)]
+    m_files = [str(x).strip() for x in (manifest.get("files") or []) if str(x).strip()]
+
+    target_files = list(dict.fromkeys(m_files + list(getattr(args, "file", None) or [])))
+    kwargs: Dict[str, Any] = {
+        "summary": _pick_str(getattr(args, "summary", None), "summary"),
+        "commit_type": _pick_str(getattr(args, "commit_type", None), "commit_type", "type"),
+        "tier": _pick_str(getattr(args, "tier", None), "tier") or "auto",
+        "why": _pick_str(getattr(args, "why", None), "why"),
+        "problem": _pick_str(getattr(args, "problem", None), "problem"),
+        "cause": _pick_str(getattr(args, "cause", None), "cause"),
+        "solution": _pick_str(getattr(args, "solution", None), "solution"),
+        "tradeoff": _pick_str(getattr(args, "tradeoff", None), "tradeoff"),
+        "compat": _pick_str(getattr(args, "compat", None), "compat"),
+        "rollback": _pick_str(getattr(args, "rollback", None) or None, "rollback") or "",
+        "root_causes": m_root_causes + list(getattr(args, "root_cause", None) or []),
+        "release_notes": m_release_notes + list(getattr(args, "release_note", None) or []),
+        "file_notes": merged_file_notes,
+        "verifications": m_verifications + list(getattr(args, "verification", None) or []),
+        "risks": m_risks + list(getattr(args, "risk", None) or []),
+        "issues": m_issues + list(getattr(args, "issue", None) or []),
+        "files": target_files or None,
+        "lease_id": _pick_str(getattr(args, "lease_id", None), "lease_id", "lease"),
+        "strict_hooks": bool(getattr(args, "strict_hooks", False)),
+    }
+    if has_all_flag:
+        kwargs["stage_all"] = bool(getattr(args, "stage_all", False) or manifest.get("all", False))
+    return kwargs
 
 
 def issue_arg(value: str) -> Dict[str, str]:
@@ -333,7 +424,7 @@ def main(argv: List[str] = None) -> int:
     x = sub.add_parser("sync-git", help="commit and push; --all refreshes local baton projections only")
     add_project_arg(x, "path")
     x.add_argument("--tool", default="agent")
-    x.add_argument("--summary", default="sync project progress", type=summary_arg)
+    x.add_argument("--summary", default=None, type=summary_arg)
     x.add_argument("--all", action="store_true", help="refresh all registered projects' local projections only; no commit or push")
     x.add_argument("--no-push", dest="push", action="store_false", default=True, help="commit without pushing")
     sq_sync = x.add_mutually_exclusive_group()
@@ -341,21 +432,50 @@ def main(argv: List[str] = None) -> int:
     sq_sync.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
+    add_commit_targeting_args(x, default_tier="full")
 
-    x = sub.add_parser("checkpoint", help="create a local WIP snapshot commit for safe rollback without pushing")
+    x = sub.add_parser("commit", help="create an atomic local commit with tiered structured body & provenance note (never pushes)")
     add_project_arg(x)
-    x.add_argument("--tool", required=True)
-    x.add_argument("--summary", required=True, type=summary_arg)
-    x.add_argument("--session")
-    x.add_argument("--file", action="append", default=[])
-    x.add_argument("--mode", choices=["commit", "ref"], help="snapshot mode: commit (default) creates a WIP commit; ref writes to refs/baton/checkpoints without touching HEAD")
+    x.add_argument("--tool", default="agent")
+    x.add_argument("--summary", default=None, type=summary_arg, help="commit summary line (or use --from-context)")
+    x.add_argument("-a", "--all", dest="stage_all", action="store_true", help="stage all worktree modifications before committing")
+    x.add_argument("--dry-run", action="store_true", help="preview generated commit message without committing or changing staging")
+    x.add_argument("--json", action="store_true")
+    add_commit_body_args(x)
+    add_commit_targeting_args(x, default_tier="auto")
+
+    x = sub.add_parser("amend", help="safely amend the latest unpushed HEAD commit while preserving & merging provenance notes")
+    add_project_arg(x)
+    x.add_argument("--tool", default="agent")
+    x.add_argument("--summary", default=None, type=summary_arg, help="updated commit summary (defaults to existing HEAD summary)")
+    x.add_argument("-a", "--all", dest="stage_all", action="store_true", help="include all current worktree modifications in the amended commit")
+    x.add_argument("--dry-run", action="store_true", help="preview amended commit message without modifying HEAD")
+    x.add_argument("--json", action="store_true")
+    add_commit_body_args(x)
+    add_commit_targeting_args(x, default_tier="auto")
+
+    x = sub.add_parser("trace", help="inspect commit provenance in refs/notes/baton alongside active checkpoints & undo backups")
+    add_project_arg(x)
+    x.add_argument("--ref", default="HEAD", help="git revision or branch to inspect (default: HEAD)")
+    x.add_argument("--limit", type=positive_int_arg, default=10, help="maximum recent commits/snapshots to show")
     x.add_argument("--json", action="store_true")
 
-    x = sub.add_parser("rollback", help="safely roll back local unpushed WIP checkpoint(s)")
+    x = sub.add_parser("checkpoint", help="create a local snapshot for safe rollback without pushing (defaults to zero-pollution ref mode)")
+    add_project_arg(x)
+    x.add_argument("--tool", default="agent")
+    x.add_argument("--summary", default=None, type=summary_arg)
+    x.add_argument("--session")
+    x.add_argument("--file", action="append", default=[])
+    x.add_argument("--auto", action="store_true", help="mark snapshot as automatic safety checkpoint (used by Stop/PreCompact hooks)")
+    x.add_argument("--mode", choices=["commit", "ref"], help="snapshot mode: ref (default) writes chained snapshots to refs/baton/checkpoints without touching HEAD; commit creates a local WIP commit")
+    x.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("rollback", help="safely roll back local ref/WIP checkpoint(s) or undo a previous rollback/amend")
     x.add_argument("steps", nargs="?", type=int, default=1, help="number of checkpoint steps to roll back (default 1)")
     add_project_arg(x)
     x.add_argument("--commit", dest="sha", help="specific commit SHA to roll back to")
-    x.add_argument("--checkpoint", help="restore a ref-mode checkpoint (full ref, short name, or timestamp-sha7)")
+    x.add_argument("--checkpoint", help="restore a ref-mode checkpoint (full ref, short name, 'latest', or sha)")
+    x.add_argument("--undo", action="store_true", help="restore from the latest pre-rollback / pre-amend undo safety snapshot (refs/baton/undo/*)")
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
     x.add_argument("--file", action="append", default=[], help="selectively roll back specific file(s) only")
@@ -803,30 +923,174 @@ def main(argv: List[str] = None) -> int:
                 if failed:
                     return 3
             else:
-                res = st.git_sync(pathlib.Path(args.path), tool=args.tool, summary=args.summary, push=args.push,
-                                  root_causes=args.root_cause, release_notes=args.release_note,
-                                  file_notes=dict(args.file_note), no_squash=args.no_squash,
-                                  squash=args.squash, verifications=args.verification,
-                                  risks=args.risk, rollback=args.rollback)
+                ck = _build_commit_kwargs_from_args(st, args, has_all_flag=False)
+                if not ck["summary"] and not args.from_context:
+                    ck["summary"] = "sync project progress"
+                res = st.git_sync(
+                    pathlib.Path(args.path),
+                    tool=args.tool,
+                    summary=ck["summary"],
+                    issues=ck["issues"],
+                    push=args.push,
+                    root_causes=ck["root_causes"],
+                    release_notes=ck["release_notes"],
+                    file_notes=ck["file_notes"],
+                    no_squash=args.no_squash,
+                    squash=args.squash,
+                    verifications=ck["verifications"],
+                    risks=ck["risks"],
+                    rollback=ck["rollback"],
+                    commit_type=ck["commit_type"],
+                    tier=ck["tier"],
+                    why=ck["why"],
+                    problem=ck["problem"],
+                    cause=ck["cause"],
+                    solution=ck["solution"],
+                    tradeoff=ck["tradeoff"],
+                    compat=ck["compat"],
+                    files=ck["files"],
+                    lease_id=ck["lease_id"],
+                    from_context=args.from_context,
+                    strict_hooks=ck["strict_hooks"],
+                )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
                     c = f"commit={res.get('commit')}" if res.get("committed") else "clean"
                     p = "pushed" if res.get("pushed") else ("push-error: " + str(res.get("push_error")) if res.get("push_error") else "not-pushed")
                     print(f"git-sync: {res['project']} ({c}, {p})")
+                    if res.get("hook_warning"):
+                        print(f"⚠️ {res['hook_warning']}", file=sys.stderr)
                     if res.get("note"):
                         print(f"note: {res['note']}")
                 if res.get("push_error"):
                     return 3
+        elif args.command == "commit":
+            ck = _build_commit_kwargs_from_args(st, args, has_all_flag=True)
+            res = st.commit(
+                pathlib.Path(args.project),
+                tool=args.tool,
+                summary=ck["summary"],
+                commit_type=ck["commit_type"],
+                tier=ck["tier"],
+                why=ck["why"],
+                problem=ck["problem"],
+                cause=ck["cause"],
+                solution=ck["solution"],
+                tradeoff=ck["tradeoff"],
+                root_causes=ck["root_causes"],
+                release_notes=ck["release_notes"],
+                file_notes=ck["file_notes"],
+                verifications=ck["verifications"],
+                risks=ck["risks"],
+                compat=ck["compat"],
+                rollback=ck["rollback"],
+                issues=ck["issues"],
+                files=ck["files"],
+                lease_id=ck["lease_id"],
+                stage_all=ck["stage_all"],
+                from_context=args.from_context,
+                dry_run=args.dry_run,
+                strict_hooks=ck["strict_hooks"],
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.dry_run:
+                print(f"🔍 [DRY-RUN:{res['tier']}] {res['subject']} ({len(res['files'])} files)\n")
+                print(res["message"])
+                if res.get("hook_warning"):
+                    print(f"⚠️ {res['hook_warning']}", file=sys.stderr)
+            else:
+                print(f"✅ [COMMIT:{res['tier']}] {res['commit']} — {res['subject']} ({len(res['files'])} files)")
+                if res.get("unstaged_sensitive"):
+                    print(f"⚠️ unstaged sensitive files: {', '.join(res['unstaged_sensitive'])}", file=sys.stderr)
+                if res.get("hook_warning"):
+                    print(f"⚠️ {res['hook_warning']}", file=sys.stderr)
+        elif args.command == "amend":
+            ck = _build_commit_kwargs_from_args(st, args, has_all_flag=True)
+            res = st.amend(
+                pathlib.Path(args.project),
+                tool=args.tool,
+                summary=ck["summary"],
+                commit_type=ck["commit_type"],
+                tier=ck["tier"] if (getattr(args, "tier", None) != "auto" or any([ck["root_causes"], ck["problem"], ck["cause"], ck["solution"], ck["release_notes"], ck["compat"], ck["risks"], ck["rollback"]])) else None,
+                why=ck["why"],
+                problem=ck["problem"],
+                cause=ck["cause"],
+                solution=ck["solution"],
+                tradeoff=ck["tradeoff"],
+                root_causes=ck["root_causes"] or None,
+                release_notes=ck["release_notes"] or None,
+                file_notes=ck["file_notes"] or None,
+                verifications=ck["verifications"] or None,
+                risks=ck["risks"] or None,
+                compat=ck["compat"],
+                rollback=ck["rollback"] or None,
+                issues=ck["issues"] or None,
+                files=ck["files"],
+                lease_id=ck["lease_id"],
+                stage_all=ck["stage_all"],
+                dry_run=args.dry_run,
+                strict_hooks=ck["strict_hooks"],
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.dry_run:
+                print(f"🔍 [AMEND DRY-RUN] {res['previous_commit']} -> ({res['tier']}) {res['subject']}\n")
+                print(res["message"])
+            else:
+                print(f"✏️  [AMEND:{res['tier']}] {res['previous_commit']} -> {res['commit']} — {res['subject']}")
+                if res.get("undo_ref"):
+                    print(f"   ↩️  Undo amend: `baton rollback --undo --force` ({res['undo_ref']})")
+                if res.get("hook_warning"):
+                    print(f"⚠️ {res['hook_warning']}", file=sys.stderr)
+        elif args.command == "trace":
+            res = st.trace(pathlib.Path(args.project), ref=args.ref, limit=args.limit)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"🔎 Baton Trace ({res['branch']} @ {res['ref']}):\n")
+                for c in res.get("commits") or []:
+                    note = c.get("note") or {}
+                    tier_tag = f"[{note.get('tier', '-')}]" if c.get("has_note") else "[no-note]"
+                    print(f"  {c['short_sha']} {tier_tag:<9} {c['committed_at'][:19]} {c['subject']}")
+                    if note.get("why"):
+                        print(f"           why: {note['why']}")
+                    if note.get("checkpoints"):
+                        print(f"           checkpoints: {', '.join(note['checkpoints'])}")
+                    if note.get("issues"):
+                        print(f"           issues: {len(note['issues'])}")
+                if res.get("checkpoints"):
+                    print(f"\n📌 Active Ref/WIP Checkpoints ({len(res['checkpoints'])}):")
+                    for cp in res["checkpoints"]:
+                        print(f"  [{cp.get('mode', '?')}] {cp.get('sha')} {cp.get('summary')}")
+                if res.get("undo_refs"):
+                    print(f"\n🛟 Undo Safety Refs ({len(res['undo_refs'])}):")
+                    for u in res["undo_refs"]:
+                        print(f"  {u['sha']} {u['ref']} — {u['subject']}")
         elif args.command == "checkpoint":
-            res = st.checkpoint(pathlib.Path(args.project), args.tool, args.summary, session_id=args.session, files=args.file, mode=args.mode)
+            cp_summary = args.summary or ("auto safety checkpoint" if args.auto else "")
+            if not cp_summary.strip():
+                raise ValueError("checkpoint requires --summary (unless --auto is specified)")
+            res = st.checkpoint(
+                pathlib.Path(args.project),
+                args.tool,
+                cp_summary,
+                session_id=args.session,
+                files=args.file,
+                mode=args.mode,
+                auto=args.auto,
+            )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 if res.get("committed"):
                     sha = res.get("commit")
                     summary = res.get("summary")
-                    print(f"📌 [CHECKPOINT:{res.get('mode', 'commit')}] {sha} — {summary}")
+                    tag = ":auto" if res.get("auto") else ""
+                    print(f"📌 [CHECKPOINT:{res.get('mode', 'ref')}{tag}] {sha} — {summary}")
+                    if res.get("deduped"):
+                        print("   (deduped: worktree matches latest checkpoint)")
                     if res.get("ref"):
                         print(f"   ref: {res['ref']}")
                         print(f"   ↩️  Rollback: `baton rollback --checkpoint {res['ref']} --force`")
@@ -835,13 +1099,26 @@ def main(argv: List[str] = None) -> int:
                 else:
                     print(f"checkpoint: {res.get('message', 'clean')}")
         elif args.command == "rollback":
-            if args.checkpoint and args.sha:
-                raise ValueError("--checkpoint and --commit are mutually exclusive")
-            res = st.rollback(pathlib.Path(args.project), steps=args.steps, sha=args.sha, tool=args.tool, session_id=args.session, force=args.force, files=args.file, checkpoint=args.checkpoint)
+            chosen_modes = sum([bool(args.checkpoint), bool(args.sha), bool(args.undo)])
+            if chosen_modes > 1:
+                raise ValueError("--checkpoint, --commit, and --undo are mutually exclusive")
+            res = st.rollback(
+                pathlib.Path(args.project),
+                steps=args.steps,
+                sha=args.sha,
+                tool=args.tool,
+                session_id=args.session,
+                force=args.force,
+                files=args.file,
+                checkpoint=args.checkpoint,
+                undo=args.undo,
+            )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 print(f"rollback: {res.get('summary')}")
+                if res.get("undo_ref"):
+                    print(f"🛟 safety backup saved: {res['undo_ref']} (restore via `baton rollback --undo --force`)")
         elif args.command == "lease-break":
             res = st.break_lease(pathlib.Path(args.project), tool=args.tool, session_id=args.session, force=args.force, stale_only=args.stale)
             if args.json:
@@ -1031,37 +1308,46 @@ def main(argv: List[str] = None) -> int:
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
-                count = res.get("count", 0)
                 branch = res.get("branch", "main")
                 upstream = res.get("upstream", "origin/main")
                 note = res.get("note")
                 ref_cps = res.get("ref_checkpoints") or []
-                if note:
+                commit_cps = [cp for cp in res["checkpoints"] if cp.get("mode") != "ref"]
+                if note and not ref_cps:
                     print(f"ℹ️ {note}")
                 if ref_cps:
-                    print(f"📌 Ref 快照 (refs/baton/checkpoints): 共 {len(ref_cps)} 个\n")
+                    active_cnt = res.get("active_ref_count", 0)
+                    print(f"📌 Ref 快照 (refs/baton/checkpoints): 共 {len(ref_cps)} 个（当前活跃链 {active_cnt} 个，零提交历史污染）\n")
                     for cp in ref_cps:
-                        print(f"  [ref] {cp['sha']} {cp['time']:<10} {cp['summary']}")
+                        badges = []
+                        if cp.get("is_latest"):
+                            badges.append("latest")
+                        elif cp.get("active"):
+                            badges.append("active")
+                        badge_str = f" ({','.join(badges)})" if badges else ""
+                        print(f"  [ref] {cp['sha']}{badge_str:<10} {cp['time']:<10} {cp['summary']}")
                         print(f"       {cp['ref']}")
-                commit_cps = [cp for cp in res["checkpoints"] if cp.get("mode") != "ref"]
-                if not note and not commit_cps:
-                    print(f"✨ 当前没有待发版的未推送快照 (Local branch `{branch}` is clean and up to date with `{upstream}`).")
-                    return 0
-                if not note:
-                    print(f"📌 当前待发版的本地快照 (Ahead of {upstream}): 共 {len(commit_cps)} 个\n")
+                if commit_cps:
+                    print(f"📌 未推送 WIP 提交快照 (Ahead of {upstream}): 共 {len(commit_cps)} 个\n")
                     for cp in commit_cps:
                         head_tag = " (HEAD)" if cp["is_head"] else "       "
                         print(f"  [{cp['index']}] {cp['sha']}{head_tag} {cp['time']:<10} {cp['summary']}")
+                if not ref_cps and not commit_cps and not note:
+                    print(f"✨ 当前没有待发版的未推送快照 (Local branch `{branch}` is clean and up to date with `{upstream}`).")
+                    return 0
+                if ref_cps or commit_cps:
                     print("\n" + "-" * 68)
-                    print("💡 快捷回退指令：")
-                    print("   - 撤销最新一轮快照: `baton rollback` 或 `git reset --hard HEAD~1`")
+                    print("💡 快捷回退指令（回退前自动保存 `refs/baton/undo/*`）：")
+                    print("   - 回退最近一步快照: `baton rollback` (或带未提交改动手强制回退 `--force`)")
+                    if ref_cps:
+                        print(f"   - 恢复指定 Ref 快照: `baton rollback --checkpoint {ref_cps[0]['ref']} --force`")
                     if len(commit_cps) >= 2:
                         second_sha = commit_cps[1]["sha"]
-                        print(f"   - 回退到指定快照: `baton rollback --commit <sha>` (例如: `baton rollback --commit {second_sha}`)")
-                        print("   - 撤销最近 N 轮: `baton rollback <N>` (例如: `baton rollback 2`)")
-                    print("🚀 正式发版推送指令：")
-                    # 发版用 sync-git:checkpoint 阶段租约通常已释放,再跑 finish 必报 no active lease。
-                    print(f"   - 验收后推送: `USER_APPROVED=1 baton sync-git --summary '<type>(<scope>): <总结> [DONE]'` (默认当前目录并保留提交历史；如需压缩合并上述 {len(commit_cps)} 个快照请追加 --squash)")
+                        print(f"   - 回退到指定 WIP 提交: `baton rollback --commit {second_sha}` / `baton rollback 2`")
+                    print("   - 撤销误回退/误 amend: `baton rollback --undo --force`")
+                    print("🚀 正式提交与推送指令：")
+                    print("   - 本地生成清晰原子提交: `baton commit --all --from-context --why '<原因>'`")
+                    print(f"   - 用户验收后整理并推送: `USER_APPROVED=1 baton sync-git --squash --from-context --summary '<type>(<scope>): <总结> [DONE]'`")
         elif args.command == "workbench":
             ev_payload: Dict[str, Any] = {
                 "kind": "workbench", "tool": args.tool, "summary": args.summary,
@@ -1249,6 +1535,8 @@ def main(argv: List[str] = None) -> int:
                 for row in st.prune_all_project_heartbeats(keep_days=args.project_keep_days):
                     if row.get("archived"):
                         print(f"heartbeat-archived: {row['project']} ({row['archived']})")
+                    if row.get("pruned_checkpoints"):
+                        print(f"checkpoints-pruned: {row['project']} ({row['pruned_checkpoints']})")
                     elif row.get("error"):
                         print(f"heartbeat-archive-error: {row['project']}: {row['error']}", file=sys.stderr)
         elif args.command == "migrate":

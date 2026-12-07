@@ -406,23 +406,55 @@ def run_post_tool_use(hook_dir: pathlib.Path) -> int:
     return 0
 
 
+def _maybe_auto_checkpoint(
+    cli: Optional[str],
+    root: str,
+    ev_name: str,
+    payload: Dict[str, Any],
+    dirty_count: int,
+) -> Optional[Dict[str, Any]]:
+    if not cli or not root or dirty_count <= 0 or os.environ.get("BATON_AUTO_CHECKPOINT") == "0":
+        return None
+    cur_tool = canon_tool(os.environ.get("BATON_TOOL") or "codex")
+    cur_session = session_id_from_payload(payload)
+    cmd = [
+        cli, "checkpoint", "--project", root, "--tool", cur_tool,
+        "--mode", "ref", "--auto", "--summary", f"auto safety checkpoint on {ev_name}", "--json",
+    ]
+    if cur_session:
+        cmd.extend(["--session", cur_session])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            if isinstance(data, dict) and data.get("committed"):
+                return data
+    except Exception:
+        pass
+    return None
+
+
 def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
     payload = read_payload()
     ev_name = str(payload.get("hook_event_name") or payload.get("event") or default_event)
     cwd = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
     root, branch, head, dirty_count = git_repo_state(str(cwd))
+    cli = find_baton_cli(hook_dir)
+    auto_cp = _maybe_auto_checkpoint(cli, root, ev_name, payload, dirty_count)
     if root:
         try:
             write_last_anchor(root, payload, ev_name, branch, head, dirty_count)
         except Exception:
             pass
     if default_event == "pre_compact":
-        print(f"baton: {ev_name} context captured; run baton status and baton checkpoints before continuing.")
+        msg = f"baton: {ev_name} context captured; run baton status and baton checkpoints before continuing."
+        if auto_cp:
+            msg = f"baton: auto ref-checkpoint saved {auto_cp.get('ref')} ({auto_cp.get('commit')})\n" + msg
+        print(msg)
         return 0
 
     verb = "exiting" if default_event == "session_end" else "ending"
     warnings: List[str] = []
-    cli = find_baton_cli(hook_dir)
     if cli and root:
         try:
             st = json.loads(subprocess.run([cli, "status", root, "--json"], capture_output=True, text=True, timeout=8).stdout or "{}")
@@ -431,6 +463,8 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
                 warnings.append(f"baton: WARNING {len(leases)} active lease(s) still open; run baton finish or baton handoff before {verb}.")
         except Exception:
             pass
+    if auto_cp:
+        warnings.append(f"baton: auto ref-checkpoint saved {auto_cp.get('ref')} ({auto_cp.get('commit')}).")
     if dirty_count > 0:
         stop_verb = "exiting" if default_event == "session_end" else "stopping"
         warnings.append(f"baton: WARNING {dirty_count} uncheckpointed modified file(s); run baton checkpoint before {stop_verb}.")

@@ -4,7 +4,7 @@ Supports lossless, zero-omission context handoff across **9 local AI tools** (`c
 
 ## 1. Planned Handoff (Quota Low or Switching Tool/Account)
 
-1. Checkpoint local edits first (`baton checkpoint --project <root> --tool <tool> --summary '...'`) so code state is safely snapshotted without pushing.
+1. Checkpoint local edits first (`baton checkpoint --project <root> --tool <tool> --summary '...'`, defaulting to zero-pollution `ref` mode) so code state is safely snapshotted without polluting Git history or pushing.
 2. Create an unbounded L0+L1+L2 handoff bundle:
    ```bash
    baton handoff --project <root> --tool claude --account acct-a --session <sid> \

@@ -32,19 +32,23 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
    - **Phase 1: Starting Work (Register Lease)**:
      `baton start --project <root> --tool <tool> --summary <task> --session <session-id> --file <path> ...`
    - **Phase 2: Code Edits Completed (Local Snapshot & Rollback Safety — NO PUSH)**:
-     Create a local lightweight checkpoint commit to guarantee instant, zero-loss rollback:
+     Create a zero-pollution local checkpoint snapshot to guarantee instant, zero-loss rollback:
      `baton checkpoint --project <root> --tool <tool> --summary "<requirement summary>"`
+     (Defaults to **chained `ref` mode** under `refs/baton/checkpoints/<branch>/*` — leaves `HEAD` and `git log` completely clean, deduplicates identical trees, and also auto-triggers on dirty worktrees in Stop/SessionEnd/PreCompact hooks; pass `--mode commit` only if an explicit local `wip:` commit is desired.)
      And release the lease:
      `baton finish --project <root> --tool <tool> --session <session-id> --summary <result>`
      - **Conversational Rollback Badge (Mandatory)**: Always present the **【📌 本轮版本快照与回滚卡片】** at the end of the assistant response:
        ```markdown
        > [!tip] 📌 本轮版本快照与回滚卡片 (Checkpoint)
-       > - **快照 ID (SHA)**: `<commit-sha>`
+       > - **快照 ID (Ref/SHA)**: `<ref-or-sha>`
        > - **本轮摘要**: `<requirement summary>`
-       > - **↩️ 快捷回滚**: 随时回复“回退本轮修改”或在终端运行 `baton rollback`（或 `baton rollback --commit <commit-sha>`）
+       > - **↩️ 快捷回滚**: 随时回复“回退本轮修改”或在终端运行 `baton rollback`（或 `baton rollback --checkpoint <ref>`；误回退可用 `baton rollback --undo --force` 撤回）
        ```
-     - **Review Pending Checkpoints**: Run `baton checkpoints` to inspect all unpushed local snapshots, their SHAs, relative times, and summaries before release.
-     - **Deterministic Rollback**: If the user wants to revert any turn, run `baton rollback [steps]` or `git reset --hard HEAD~1`. Use `baton rollback --file <path>` for selective single-file rollback without touching other modifications.
+     - **Review Pending Checkpoints & Provenance**: Run `baton checkpoints` to inspect active chained `[ref]` snapshots and unpushed WIP commits, or `baton trace` to inspect `refs/notes/baton` provenance + undo safety refs.
+     - **Atomic Local Commit (`baton commit` / `baton amend`)**: Before delivery (or whenever separating clean commits locally without pushing), run:
+       `baton commit --project <root> --all --from-context --why "<motivation>" [--problem ... --cause ... --solution ...] [--verification "..."] [--release-note "..."]`
+       Supports `--file`, `--lease`, `--manifest <json>`, `--dry-run`, Tier 1 compact (`docs/test/chore/style/ci/build/refactor/fix`), and Tier 2 five-section (`feat/perf/revert/!/[RELEASE]`), writing provenance to `refs/notes/baton` and advancing the checkpoint chain cleanly. Fix an unpushed `HEAD` with `baton amend`.
+     - **Deterministic Rollback**: Run `baton rollback [steps]`, `baton rollback --checkpoint <ref>`, or `baton rollback --file <path>`. Every destructive reset or amend first saves an automatic safety backup under `refs/baton/undo/<branch>/*` restorable via `baton rollback --undo --force`.
      - **STRICT GATE**: Present the results to the user and **WAIT FOR USER VALIDATION in UI/environment**. Do NOT push to remote!
    - **Phase 3: User Verified & Explicit Push Instruction (Delivery & Push)**:
      ONLY after the user explicitly verifies and instructs to commit/push.
@@ -53,21 +57,24 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
      session always fails with `no active lease for session`.
      ```bash
      USER_APPROVED=1 baton sync-git <root> --tool <tool> \
+       --squash --from-context \
        --summary "<type>(<scope>): <concise summary> [DONE]" \
-       --root-cause @/path/to/root_cause.json \
+       --problem "<problem>" --cause "<root cause>" --solution "<fix>" \
        --release-note "<user facing release note>" \
        --file-note "<path>=<code-level explanation>" \
        --verification "<verification evidence>" \
        --risk "<risk>" \
-       --rollback "<rollback command>" \
-       [--squash]
+       --rollback "<rollback command>"
      ```
-     *(By default, all intermediate commit history is preserved. When `--squash` is specified, local unpushed WIP checkpoints are compressed into a single clean 5-section release commit. `--no-squash` remains as a compatibility alias for the default behavior.)*
+     *(Clean formal commits in local history are preserved while trailing unconsolidated `wip:`/`checkpoint:` commits are squashed cleanly with `refs/notes/baton` provenance merged.)*
 
    ### 🚫 Physical Human-in-the-Loop Pre-Push Approval Gate
    All projects managed by Baton have physical Git hooks (`hooks/pre-push` & `hooks/commit-msg`):
-   - **Enforcement**: Any `git push` attempt containing code commits without `USER_APPROVED=1` is **hard-blocked** by Git at the transport layer.
-   - **Commit-Msg Enforcement**: Every formal release commit must follow the five-section body structure below. WIP, checkpoint, `chore(baton)`, Merge, fixup, and squash commits are exempt.
+   - **Enforcement**: Any `git push` attempt containing code commits without `USER_APPROVED=1` is **hard-blocked** by Git at the transport layer. Pushing unconsolidated `wip:`/`checkpoint:` commits to `main`/`master` or non-draft branches is also blocked unless `ALLOW_WIP_PUSH=1` or targeting `wip/*`/`draft/*`.
+   - **Tiered Commit-Msg Enforcement**:
+     - **Tier 1 (`docs`, `test`, `chore`, `style`, `ci`, `build`, `refactor`, `fix`)**: Requires Conventional Commit header + substantive body explaining motivation/changes (single-line commits & `"未提供"` placeholders rejected).
+     - **Tier 2 (`feat`, `perf`, `revert`, `!`, `[RELEASE]`)**: Requires all five sections below plus non-placeholder real content.
+     - `wip(...)`, `checkpoint(...)`, `chore(baton)`, `Merge`, `fixup!`, and `squash!` subjects are exempt from body structure checks.
    - **Rule**: AI agents are strictly forbidden from bypassing this check. Premature commits or pushes before user verification will be rejected.
 
    The commit body always follows this five-section format. The commit subject is not

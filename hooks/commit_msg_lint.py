@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Five-section release commit message linter (stdlib only).
+"""Tiered commit message linter (Tier 1 compact / Tier 2 5-section release, stdlib only).
 
-Faithful, data-driven port of the historical shell commit-msg hook.
 Usage: python3 hooks/commit_msg_lint.py <path-to-COMMIT_EDITMSG>
 Exit 0 accept, exit 1 reject.
 """
@@ -19,6 +18,18 @@ EXEMPT_FIRST_LINE = re.compile(
     r"^(Merge\b|fixup!|squash!|wip(\([^)]+\))?:|checkpoint(\([^)]+\))?:|chore\(baton\):)",
     re.IGNORECASE,
 )
+
+HEADER_PREFIX_RE = re.compile(r"^([a-zA-Z]+)(?:\([^\)]+\))?(!)?:\s+\S")
+COMPACT_TYPES = frozenset({"docs", "test", "tests", "chore", "style", "ci", "build", "refactor", "fix"})
+FULL_TYPES = frozenset({"feat", "perf", "revert"})
+KNOWN_TRAILER_RE = re.compile(
+    r"^(?:Signed-off-by|Co-Authored-By|Baton-Trace|Change-Id|Reviewed-by|Acked-by):\s+",
+    re.IGNORECASE,
+)
+PLACEHOLDER_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:[^：\n:]{0,40}[：:]\s*)?未提供(?:根因信息|用户向发布日志|验证证据|风险说明|兼容性说明)?[。.]?\s*$"
+)
+ANY_FIVE_SECTION_HEADING = re.compile(r"^\s*## [1-5]\.\s")
 
 SCISSORS_LINE_RE = re.compile(r"^#\s*-+\s*>8\s*-+\s*$")
 GIT_COMMENT_LINE_RE = re.compile(r"^#(?:\s|$)")
@@ -59,8 +70,12 @@ SECTION2_HEADING = re.compile(r"^\s*## 2\. 根因与决策(\s|$)")
 SECTION3_HEADING = re.compile(r"^\s*## 3\. 官网/用户端发布日志(\s|$)")
 NEXT_SECTION_HEADING = re.compile(r"^\s*## [0-9]+\.")
 
-HEADER = "❌ [COMMIT REJECTED] 本项目强制执行【5段式发版级提交规范】！"
-HINT = "📋 请参考 AGENTS.md 或 .gitmessage 标准模版补全后重新提交。"
+HEADER = "❌ [COMMIT REJECTED] Commit Message 未通过 Baton 分级规范校验！"
+HINT = (
+    "📋 Tier 1（docs/test/chore/style/ci/build/refactor/fix）需 Conventional 标题 + 实质正文；"
+    "Tier 2（feat/perf/revert/!/[RELEASE]）需完整【5段式提交规范】且禁止 `未提供` 占位。"
+    "详见 AGENTS.md / PROTOCOL.md，或直接使用 `baton commit`。"
+)
 
 
 def _strip_comments_and_verbose_diff(message: str) -> str:
@@ -108,8 +123,33 @@ def _check_universal_hygiene(message: str) -> list[str]:
     return violations
 
 
+def _find_placeholder_violations(lines: list[str]) -> list[str]:
+    for line in lines:
+        if PLACEHOLDER_LINE_RE.match(line):
+            return ["  - 提交正文包含空模板占位符（`未提供...`），请补充真实工程说明或降级为 Tier 1 提交。"]
+    return []
+
+
+def lint_compact(message: str) -> list[str]:
+    """Validate Tier 1 compact commit: hygiene + substantive body + no empty placeholders."""
+    cleaned = _strip_comments_and_verbose_diff(message)
+    violations = _check_universal_hygiene(cleaned)
+    lines = cleaned.splitlines()
+    body_lines = [
+        line.strip()
+        for line in lines[1:]
+        if line.strip() and not KNOWN_TRAILER_RE.match(line.strip())
+    ]
+    if not body_lines or sum(len(x) for x in body_lines) < 8:
+        violations.append(
+            "  - Tier 1 提交禁止单行无说明提交，请在空行后补充变更动机与改动摘要（或使用 `baton commit`）。"
+        )
+    violations.extend(_find_placeholder_violations(lines))
+    return violations
+
+
 def lint(message: str) -> list[str]:
-    """Return human-facing violation strings; empty list means accept."""
+    """Return Tier 2 five-section violation strings; empty list means accept."""
     cleaned = _strip_comments_and_verbose_diff(message)
     violations = _check_universal_hygiene(cleaned)
     lines = cleaned.splitlines()
@@ -131,16 +171,37 @@ def lint(message: str) -> list[str]:
             "（hooks/、tests/、lib/、bin/、PROTOCOL.md、pytest）"
         )
 
+    violations.extend(_find_placeholder_violations(lines))
     return violations
 
 
-def lint_message(message: str) -> tuple[bool, list[str]]:
-    """Return (accepted, violations), applying the first-line exemption after hygiene checks."""
-    cleaned = _strip_comments_and_verbose_diff(message)
-    lines = cleaned.splitlines()
+def classify_tier(cleaned_message: str) -> str:
+    """Return 'exempt', 'compact' (Tier 1), or 'full' (Tier 2)."""
+    lines = cleaned_message.splitlines()
     first_line = lines[0] if lines else ""
     if EXEMPT_FIRST_LINE.match(first_line):
+        return "exempt"
+    m = HEADER_PREFIX_RE.match(first_line)
+    has_five_section_heading = any(ANY_FIVE_SECTION_HEADING.match(line) for line in lines[1:])
+    if m:
+        ctype = m.group(1).lower()
+        breaking = bool(m.group(2))
+        if ctype in FULL_TYPES or breaking or "[RELEASE]" in first_line.upper() or has_five_section_heading:
+            return "full"
+        if ctype in COMPACT_TYPES:
+            return "compact"
+    return "full"
+
+
+def lint_message(message: str) -> tuple[bool, list[str]]:
+    """Return (accepted, violations), enforcing Tier 1 or Tier 2 rules after hygiene checks."""
+    cleaned = _strip_comments_and_verbose_diff(message)
+    tier = classify_tier(cleaned)
+    if tier == "exempt":
         violations = _check_universal_hygiene(cleaned)
+        return (not violations), violations
+    if tier == "compact":
+        violations = lint_compact(cleaned)
         return (not violations), violations
     violations = lint(cleaned)
     return (not violations), violations

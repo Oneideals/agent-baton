@@ -95,7 +95,7 @@ class CoreFixTests(unittest.TestCase):
         git(self.project, "push", "-q", "-u", "origin", "HEAD:main")
         # a wip commit + a projection commit, both unpushed
         (self.project / "x.py").write_text("x\n")
-        self.store.checkpoint(self.project, tool="t", summary="step 1")
+        self.store.checkpoint(self.project, tool="t", summary="step 1", mode="commit")
         (self.project / "PROGRESS.md").write_text("proj\n")
         git(self.project, "add", "PROGRESS.md")
         git(self.project, "commit", "-qm", "chore(baton): 同步进度投影")

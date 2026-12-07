@@ -255,7 +255,8 @@ class CliTests(unittest.TestCase):
         r_cp = self.run_cli("checkpoints", cwd=sub)
         self.assertEqual(r_cp.returncode, 0, r_cp.stderr)
         self.assertIn("cp1", r_cp.stdout)
-        self.assertIn("baton sync-git --summary", r_cp.stdout)
+        self.assertIn("baton sync-git", r_cp.stdout)
+        self.assertIn("--summary", r_cp.stdout)
         self.assertNotIn("baton sync-git .", r_cp.stdout)
 
         # pickup hint omits bare `.`
@@ -270,7 +271,8 @@ class CliTests(unittest.TestCase):
     def test_cli_help_documents_current_directory_default_only_where_applicable(self):
         cwd_default_cmds = (
             "init", "unregister", "install-hooks", "status", "start", "finish",
-            "heartbeat", "abort", "resolve", "sync-git", "checkpoint", "rollback",
+            "heartbeat", "abort", "resolve", "sync-git", "commit", "amend", "trace",
+            "checkpoint", "rollback",
             "lease-break", "sessions", "handoff", "handoff-dismiss", "pickup", "resume", "transcript",
             "checkpoints", "lease-drift", "index", "migrate",
         )

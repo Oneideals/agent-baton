@@ -101,6 +101,31 @@ def _extract_session_id(payload: dict) -> str:
     return ""
 
 
+def _maybe_auto_checkpoint(root: str, payload: dict, dirty_count: int) -> Optional[Dict[str, Any]]:
+    if dirty_count <= 0 or os.environ.get("BATON_AUTO_CHECKPOINT") == "0":
+        return None
+    baton_bin = _find_baton()
+    if not baton_bin:
+        return None
+    ev_name = str(payload.get("hookEventName") or payload.get("event") or "stop")
+    cmd = [
+        baton_bin, "checkpoint", "--project", root, "--tool", "antigravity",
+        "--mode", "ref", "--auto", "--summary", f"auto safety checkpoint on {ev_name}", "--json",
+    ]
+    sid = _extract_session_id(payload)
+    if sid:
+        cmd.extend(["--session", sid])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=8)
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            if isinstance(data, dict) and data.get("committed"):
+                return data
+    except Exception:
+        pass
+    return None
+
+
 def _write_stop_anchor(root: str, payload: dict) -> None:
     try:
         if not root:
@@ -125,6 +150,7 @@ def _write_stop_anchor(root: str, payload: dict) -> None:
                 for m in ("PROGRESS.md", ".agent-baton", ".agent-baton.md")
             )
         )
+        auto_cp = _maybe_auto_checkpoint(root, payload, dirty)
         anchor_dir = pathlib.Path(root) / ".agent-baton"
         anchor_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -141,6 +167,9 @@ def _write_stop_anchor(root: str, payload: dict) -> None:
             "head": head,
             "dirty_count": dirty,
         }
+        if auto_cp:
+            anchor["auto_checkpoint"] = auto_cp.get("ref") or auto_cp.get("commit")
+            anchor["auto_checkpoint_sha"] = auto_cp.get("commit")
         target = anchor_dir / "last-anchor.json"
         fd, tmp = tempfile.mkstemp(prefix=".last-anchor-", suffix=".tmp", dir=str(anchor_dir))
         try:
@@ -333,12 +362,12 @@ def main() -> None:
         rule = (
             "【Baton 协作与交付硬性约定】\n"
             "1. 动手改代码前登记租约: `baton start --project <root> --tool antigravity --session <session-id> --summary '<任务>' --file <path1> <path2>`（`<session-id>` 可直接取自上下文 `Artifact Directory Path` 中的 `brain/<conversation-id>` UUID）\n"
-            "2. 每轮代码修改完成时: 执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'` 打本地快照，并释放租约 `baton finish --project <root> ...`（严禁擅自 --push）\n"
-            "3. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA、修改摘要与快捷回退指令（如 `baton rollback` 或指定 SHA），方便用户随时撤销！\n"
-            "4. 用户若指示回退: 执行 `baton rollback [steps]` 或 `baton rollback --commit <sha>` 精准恢复\n"
-            "5. 用户确认验证通过 / 明确指示提交时: 方可执行 5 段式正式发版推送(租约已在第 2 条释放,发版走 sync-git,再跑 finish 必报 no active lease): `USER_APPROVED=1 baton sync-git <root> --tool antigravity --summary '<type>(<scope>): <总结> [DONE]' --root-cause @<file> --release-note '<发布日志>' --file-note '<path>=<说明>' --verification '<验证证据>' --risk '<风险>' --rollback '<回滚方式>' [--squash]；五段正文强制检查，wip/checkpoint/chore(baton) 豁免`（默认保留每次提交历史；如需压缩本地 WIP 快照请追加 `--squash`）\n"
+            "2. 每轮代码修改完成时: 执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'`（默认写零历史污染的 `ref` 链式快照，无须制造 wip commit），并释放租约 `baton finish --project <root> ...`（严禁擅自 --push）\n"
+            "3. 需要形成清晰本地 Git 提交时: 使用 `baton commit --project <root> --all --from-context --why '<原因>'`（`docs/test/chore/refactor/fix` 自动走 Tier 1 紧凑结构，含变更动机与验证；`feat/perf/revert` 走 Tier 2 五段式；支持 `--file`/`--lease`/`--manifest`/`--dry-run`）；未推送修正用 `baton amend`，溯源查询用 `baton trace`。\n"
+            "4. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA/ref、修改摘要与快捷回退指令（如 `baton rollback`、`baton rollback --checkpoint <ref>`；误操作可用 `baton rollback --undo --force` 撤回）！\n"
+            "5. 用户确认验证通过 / 明确指示推送时: 方可带授权执行 `USER_APPROVED=1 baton sync-git <root> --tool antigravity --squash --from-context --summary '<type>(<scope>): <总结> [DONE]' --problem '<现象>' --cause '<根因>' --solution '<方案>' --release-note '<用户向发布日志>' --verification '<验证证据>'`（`main`/`master` 禁止推送未合并的 `wip:`/`checkpoint:` 提交，且禁止 `未提供` 空占位）\n"
             "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
-            "7. 严禁使用单行 `git commit -m` 绕过 5 段式发版标准。\n"
+            "7. 严禁使用单行 `git commit -m` 绕过分级提交标准。\n"
             "8. `PROGRESS.md` 是自动生成的只读投影，**严禁手工编辑**——下一次 baton 事件就会整文件覆盖它。"
             "要记里程碑用 `baton remember --category progress`，或写项目自己的 `docs/milestones.md`。"
         )

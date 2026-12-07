@@ -431,8 +431,8 @@ class CoreTests(unittest.TestCase):
         self.store.register_project(self.project)
         (self.project / "feature.py").write_text("def hello(): return 1\n")
 
-        # Create checkpoint
-        cp_res = self.store.checkpoint(self.project, tool="antigravity", summary="add hello function", session_id="s1")
+        # Create checkpoint (explicit commit mode test)
+        cp_res = self.store.checkpoint(self.project, tool="antigravity", summary="add hello function", session_id="s1", mode="commit")
         self.assertTrue(cp_res["committed"])
         self.assertIsNotNone(cp_res["commit"])
 
@@ -452,7 +452,7 @@ class CoreTests(unittest.TestCase):
         (self.project / "feature.py").write_text("real work\n")
         (self.project / "PROGRESS.md").write_text("new projection\n")
 
-        res = self.store.checkpoint(self.project, tool="codex", summary="feature step")
+        res = self.store.checkpoint(self.project, tool="codex", summary="feature step", mode="commit")
 
         self.assertTrue(res["committed"])
         committed = subprocess.check_output(
@@ -477,9 +477,9 @@ class CoreTests(unittest.TestCase):
 
         # Make two WIP checkpoint commits
         (self.project / "file1.py").write_text("x = 1\n")
-        self.store.checkpoint(self.project, tool="antigravity", summary="step 1")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 1", mode="commit")
         (self.project / "file2.py").write_text("y = 2\n")
-        self.store.checkpoint(self.project, tool="antigravity", summary="step 2")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 2", mode="commit")
 
         # Assert local is ahead by 2 WIP commits
         unpushed = subprocess.check_output(["git", "log", "origin/main..HEAD", "--oneline"], cwd=self.project, text=True).splitlines()
@@ -503,9 +503,9 @@ class CoreTests(unittest.TestCase):
         subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.project, check=True)
 
         (self.project / "file1.py").write_text("x = 1\n")
-        self.store.checkpoint(self.project, tool="codex", summary="step 1")
+        self.store.checkpoint(self.project, tool="codex", summary="step 1", mode="commit")
         (self.project / "file2.py").write_text("y = 2\n")
-        self.store.checkpoint(self.project, tool="codex", summary="step 2")
+        self.store.checkpoint(self.project, tool="codex", summary="step 2", mode="commit")
 
         res = self.store.git_sync(
             self.project, tool="codex", summary="feat: ship [DONE]", push=True
@@ -534,9 +534,9 @@ class CoreTests(unittest.TestCase):
 
         # Make two checkpoints
         (self.project / "a.py").write_text("a=1\n")
-        self.store.checkpoint(self.project, tool="antigravity", summary="add a.py")
+        self.store.checkpoint(self.project, tool="antigravity", summary="add a.py", mode="commit")
         (self.project / "b.py").write_text("b=2\n")
-        self.store.checkpoint(self.project, tool="antigravity", summary="add b.py")
+        self.store.checkpoint(self.project, tool="antigravity", summary="add b.py", mode="commit")
 
         res2 = self.store.list_checkpoints(self.project)
         self.assertEqual(res2["count"], 2)
@@ -594,7 +594,7 @@ class CoreTests(unittest.TestCase):
     def test_rollback_aborts_on_uncommitted_changes_unless_forced(self):
         self.store.register_project(self.project)
         (self.project / "step1.txt").write_text("1")
-        self.store.checkpoint(self.project, tool="antigravity", summary="step 1")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 1", mode="commit")
 
         # Dirty worktree without checkpoint
         (self.project / "uncommitted.txt").write_text("dangerous")
@@ -728,9 +728,9 @@ class CoreTests(unittest.TestCase):
 
         # Make two WIP checkpoints
         (self.project / "a.txt").write_text("edit 1")
-        self.store.checkpoint(self.project, tool="antigravity", summary="step 1")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 1", mode="commit")
         (self.project / "a.txt").write_text("edit 2")
-        self.store.checkpoint(self.project, tool="antigravity", summary="step 2")
+        self.store.checkpoint(self.project, tool="antigravity", summary="step 2", mode="commit")
 
         # Finish with push and no_squash=True
         self.store.start(self.project, "antigravity", "finish task", ["a.txt"], session_id="sess-fin")
@@ -755,7 +755,7 @@ class CoreTests(unittest.TestCase):
         (self.project / "unstaged.py").write_text("u=1\n")
         subprocess.run(["git", "-C", str(self.project), "add", "pre.py"], check=True)
         with self.assertRaises(ValueError):
-            self.store.checkpoint(self.project, tool="codex", summary="fail cp")
+            self.store.checkpoint(self.project, tool="codex", summary="fail cp", mode="commit")
         self.assertEqual(
             subprocess.run(["git", "-C", str(self.project), "diff", "--cached", "--name-only"], capture_output=True, text=True).stdout.splitlines(),
             ["pre.py"],
@@ -770,9 +770,9 @@ class CoreTests(unittest.TestCase):
         # 2. squash without upstream squashes leading WIPs onto base commit and attempts push
         cm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.project), "reset", "HEAD"], capture_output=True)
-        self.store.checkpoint(self.project, tool="codex", summary="wip 1")
+        self.store.checkpoint(self.project, tool="codex", summary="wip 1", mode="commit")
         (self.project / "unstaged.py").write_text("u=2\n")
-        self.store.checkpoint(self.project, tool="codex", summary="wip 2")
+        self.store.checkpoint(self.project, tool="codex", summary="wip 2", mode="commit")
         remote = self.home / "no-upstream-remote.git"
         subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
         subprocess.run(["git", "-C", str(self.project), "remote", "add", "origin", str(remote)], check=True)

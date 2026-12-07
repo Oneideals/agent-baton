@@ -29,7 +29,11 @@ except ImportError:
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
-EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "handoff", "pickup", "handoff_dismiss", "lease_drift", "fleet_dispatch", "fleet_apply"}
+EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "commit", "amend", "handoff", "pickup", "handoff_dismiss", "lease_drift", "fleet_dispatch", "fleet_apply"}
+COMPACT_COMMIT_TYPES = frozenset({"docs", "test", "tests", "chore", "style", "ci", "build", "refactor", "fix"})
+FULL_COMMIT_TYPES = frozenset({"feat", "perf", "revert"})
+VALID_COMMIT_TYPES = COMPACT_COMMIT_TYPES | FULL_COMMIT_TYPES
+TIER2_SUBJECT_TAG_RE = re.compile(r"\[RELEASE\]", re.I)
 ISSUE_STATES = {"open", "resolved", "superseded"}
 MEMORY_CATEGORIES = {"preference", "decision", "plan", "project", "progress", "lesson"}
 MEMORY_STATES = {"active", "superseded"}
@@ -553,8 +557,8 @@ class Store:
             "",
             "1. Before making changes, register your task: `baton start --tool <tool-name> --summary \"<task-description>\"` (project path defaults to current directory)",
             "2. Review the `[TODO]` items above and implement the required features/fixes.",
-            "3. Each work turn: `baton checkpoint` for a local snapshot (never push on your own), then release the lease with `baton finish`.",
-            "4. Release to remote ONLY after the user explicitly validates: `USER_APPROVED=1 baton sync-git --tool <tool-name> --summary \"<...> [DONE]\"`",
+            "3. Each work turn: `baton checkpoint` for a zero-pollution `ref` snapshot (Stop/Compact hooks auto-save too), then release the lease with `baton finish`.",
+            "4. Shape atomic commits locally with `baton commit` / `baton amend`; release to remote ONLY after explicit user validation: `USER_APPROVED=1 baton sync-git --tool <tool-name> --summary \"<...> [DONE]\"`",
             "",
         ])
 
@@ -2690,10 +2694,15 @@ class Store:
         orig_head: Optional[str] = None,
     ) -> None:
         if orig_head:
-            subprocess.run(
+            rst_soft = subprocess.run(
                 ["git", "-C", str(project), "reset", "--soft", orig_head],
                 capture_output=True, env=git_env, timeout=timeout,
             )
+            if rst_soft.returncode != 0:
+                subprocess.run(
+                    ["git", "-C", str(project), "update-ref", "HEAD", orig_head],
+                    capture_output=True, env=git_env, timeout=timeout,
+                )
         if pre_index_tree:
             rt = subprocess.run(
                 ["git", "-C", str(project), "read-tree", pre_index_tree],
@@ -2790,74 +2799,171 @@ class Store:
 
     CHECKPOINT_MODES = ("commit", "ref")
     CHECKPOINT_REF_PREFIX = "refs/baton/checkpoints"
+    UNDO_REF_PREFIX = "refs/baton/undo"
+    BATON_NOTES_REF = "refs/notes/baton"
+    _TRAILING_TAG_RE = re.compile(r"^Baton-(Base|Branch|Tool|Session|Auto|Prev-Head|Prev-Latest-Ref|Undo-Action):\s*(.*)$")
 
-    def checkpoint_mode(self, override: Optional[str] = None) -> str:
-        """Resolve checkpoint mode: CLI override > env > config file > commit.
+    @staticmethod
+    def _git_env() -> Dict[str, str]:
+        return dict(
+            os.environ,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
+        )
 
-        ``commit`` remains the default so every existing caller gets the exact
-        same behaviour it had before ref mode existed.
-        """
-        mode = override
-        if mode is None:
-            mode = os.environ.get("BATON_CHECKPOINT_MODE")
-        if mode is None:
-            config_path = pathlib.Path.home() / ".config" / "baton" / "config.json"
-            try:
-                cfg = json.loads(config_path.read_text(encoding="utf-8"))
-                if isinstance(cfg, dict) and cfg.get("checkpoint_mode") is not None:
-                    mode = str(cfg["checkpoint_mode"])
-            except (OSError, ValueError, TypeError):
-                pass
-        mode = (mode or "commit").strip().lower()
-        if mode not in self.CHECKPOINT_MODES:
-            raise ValueError(f"invalid checkpoint mode {mode!r}; expected one of {', '.join(self.CHECKPOINT_MODES)}")
-        return mode
-
-    def _checkpoint_ref(
-        self,
-        project: pathlib.Path,
-        tool: str,
-        summary: str,
-        session_id: Optional[str],
-        files: Optional[List[str]],
-        git_env: Dict[str, str],
-        timeout: int,
-    ) -> Dict[str, Any]:
-        """Snapshot the worktree into a git ref without touching HEAD or the index."""
-        clean_summary = summary.strip()
-
+    @staticmethod
+    def _head_and_branch(project: pathlib.Path, git_env: Dict[str, str], timeout: int = 15) -> Tuple[bool, Optional[str], str]:
         head_res = subprocess.run(
             ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
             capture_output=True, text=True, env=git_env, timeout=timeout,
         )
         has_head = head_res.returncode == 0
         head_sha = head_res.stdout.strip() if has_head else None
-        # A ref-mode snapshot has no commit to parent onto in an empty repo.
-        # Git can create parentless commit objects, but a checkpoint that cannot
-        # be rolled back into a worktree is worse than a clear refusal.
-        if not has_head:
-            raise ValueError("ref-mode checkpoint requires at least one commit in the repository (HEAD is unborn); use --mode commit or make an initial commit first")
-
         branch_res = subprocess.run(
             ["git", "-C", str(project), "branch", "--show-current"],
             capture_output=True, text=True, env=git_env, timeout=timeout,
         )
-        branch = branch_res.stdout.strip() or "main"
+        branch = branch_res.stdout.strip()
+        if not branch and not has_head:
+            sym_res = subprocess.run(
+                ["git", "-C", str(project), "symbolic-ref", "--short", "HEAD"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            branch = sym_res.stdout.strip()
+        if not branch:
+            branch = "DETACHED" if has_head else "main"
+        return has_head, head_sha, branch
 
-        # Build the snapshot tree in a throwaway index.  This is the core
-        # guarantee of ref mode: GIT_INDEX_FILE isolates every git write from
-        # the user's real index -- never run a bare `git add -A` here.
+    @staticmethod
+    def _empty_tree_sha(project: pathlib.Path, git_env: Dict[str, str], timeout: int = 15) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(project), "hash-object", "-t", "tree", os.devnull],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+        return "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+    @staticmethod
+    def _latest_ref_for_branch(branch: str) -> str:
+        safe = (branch or "main").strip("/") or "main"
+        return f"refs/baton/checkpoints/{safe}/latest"
+
+    @classmethod
+    def _parse_ref_trailers(cls, message: str) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for line in (message or "").splitlines():
+            m = cls._TRAILING_TAG_RE.match(line.strip())
+            if m:
+                out[f"Baton-{m.group(1)}"] = m.group(2).strip()
+        return out
+
+    def _read_commit_meta(self, project: pathlib.Path, ref_or_sha: str, git_env: Dict[str, str], timeout: int = 15) -> Optional[Dict[str, Any]]:
+        res = subprocess.run(
+            ["git", "-C", str(project), "show", "-s", "--format=%H%x00%T%x00%s%x00%B", ref_or_sha],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        if res.returncode != 0:
+            return None
+        parts = res.stdout.split("\0", 3)
+        if len(parts) < 4:
+            return None
+        sha, tree, subject, body = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3]
+        trailers = self._parse_ref_trailers(body)
+        return {
+            "sha": sha,
+            "tree": tree,
+            "subject": subject,
+            "body": body,
+            "trailers": trailers,
+        }
+
+    def _active_ref_chain(
+        self,
+        project: pathlib.Path,
+        branch: str,
+        head_sha: Optional[str],
+        git_env: Dict[str, str],
+        timeout: int = 15,
+    ) -> List[Dict[str, Any]]:
+        """Return ordered [oldest..newest] uncommitted ref checkpoints anchored on current HEAD."""
+        latest_ref = self._latest_ref_for_branch(branch)
+        verify = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", latest_ref],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if verify.returncode != 0:
+            return []
+        latest_sha = verify.stdout.strip()
+        meta = self._read_commit_meta(project, latest_sha, git_env, timeout=timeout)
+        if not meta:
+            return []
+        base_tag = meta["trailers"].get("Baton-Base")
+        if base_tag is not None:
+            expected = head_sha if head_sha else "UNBORN"
+            if base_tag != expected:
+                return []
+        elif head_sha:
+            anc = subprocess.run(
+                ["git", "-C", str(project), "merge-base", "--is-ancestor", head_sha, latest_sha],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+            if anc.returncode != 0:
+                return []
+        else:
+            return []
+
+        rev_range = f"{head_sha}..{latest_sha}" if head_sha else latest_sha
+        rev_res = subprocess.run(
+            ["git", "-C", str(project), "rev-list", "--reverse", "--first-parent", rev_range],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if rev_res.returncode != 0:
+            return []
+        chain: List[Dict[str, Any]] = []
+        for sha in [x.strip() for x in rev_res.stdout.splitlines() if x.strip()]:
+            cmeta = self._read_commit_meta(project, sha, git_env, timeout=timeout)
+            if not cmeta:
+                continue
+            trailers = cmeta["trailers"]
+            subj = cmeta["subject"]
+            clean_subj = subj[len("baton checkpoint: "):].strip() if subj.startswith("baton checkpoint: ") else subj
+            chain.append({
+                "sha": cmeta["sha"],
+                "tree": cmeta["tree"],
+                "subject": subj,
+                "summary": clean_subj,
+                "tool": trailers.get("Baton-Tool", ""),
+                "session_id": "" if trailers.get("Baton-Session") in ("", "none", None) else trailers["Baton-Session"],
+                "base": trailers.get("Baton-Base", ""),
+                "auto": trailers.get("Baton-Auto") == "true",
+            })
+        return chain
+
+    def _build_worktree_snapshot_tree(
+        self,
+        project: pathlib.Path,
+        git_env: Dict[str, str],
+        timeout: int = 15,
+        *,
+        files: Optional[List[str]] = None,
+        base_ref: Optional[str] = None,
+        scan_secrets: bool = True,
+        abort_prefix: str = "Ref checkpoint",
+    ) -> Tuple[str, List[str]]:
+        """Build a tree SHA for the current worktree using an isolated temp GIT_INDEX_FILE."""
         with tempfile.NamedTemporaryFile(prefix="baton-checkpoint-index-", delete=False) as fh:
             tmp_index = pathlib.Path(fh.name)
         try:
-            tmp_index.unlink(missing_ok=True)  # git creates the index file itself
+            tmp_index.unlink(missing_ok=True)
             ref_env = dict(git_env, GIT_INDEX_FILE=str(tmp_index))
-            read_res = subprocess.run(
-                ["git", "-C", str(project), "read-tree", "HEAD"],
-                capture_output=True, text=True, env=ref_env, timeout=timeout,
-            )
-            if read_res.returncode != 0:
-                raise ValueError(f"ref checkpoint failed to read HEAD tree: {read_res.stderr.strip()}")
+            if base_ref:
+                read_res = subprocess.run(
+                    ["git", "-C", str(project), "read-tree", base_ref],
+                    capture_output=True, text=True, env=ref_env, timeout=timeout,
+                )
+                if read_res.returncode != 0:
+                    raise ValueError(f"ref checkpoint failed to read base tree {base_ref}: {read_res.stderr.strip()}")
 
             if files:
                 add_res = subprocess.run(
@@ -2872,17 +2978,16 @@ class Store:
             if add_res.returncode != 0:
                 raise ValueError(f"ref checkpoint failed to stage files: {add_res.stderr.strip()}")
 
-            # Keep parity with commit mode: drop baton's own projections and
-            # sensitive files from the snapshot, and refuse to record secrets.
-            self.filter_staged_sensitive_files(project, ref_env, timeout=timeout)
+            unstaged = self.filter_staged_sensitive_files(project, ref_env, timeout=timeout)
             self._unstage_baton_meta(project, ref_env, timeout=timeout)
-            secret_violation = self.scan_staged_diff_for_secrets(project, ref_env, timeout=timeout)
-            if secret_violation:
-                rule_name, redacted, filepath = secret_violation
-                raise ValueError(
-                    f"SECURITY ALERT: Ref checkpoint aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. "
-                    "HEAD and your index were never touched."
-                )
+            if scan_secrets:
+                secret_violation = self.scan_staged_diff_for_secrets(project, ref_env, timeout=timeout)
+                if secret_violation:
+                    rule_name, redacted, filepath = secret_violation
+                    raise ValueError(
+                        f"SECURITY ALERT: {abort_prefix} aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. "
+                        "HEAD and your index were never touched."
+                    )
 
             tree_res = subprocess.run(
                 ["git", "-C", str(project), "write-tree"],
@@ -2890,66 +2995,196 @@ class Store:
             )
             if tree_res.returncode != 0:
                 raise ValueError(f"ref checkpoint failed to write tree: {tree_res.stderr.strip()}")
-            tree = tree_res.stdout.strip()
-
-            head_tree_res = subprocess.run(
-                ["git", "-C", str(project), "rev-parse", "HEAD^{tree}"],
-                capture_output=True, text=True, env=git_env, timeout=timeout,
-            )
-            unchanged = (head_tree_res.returncode == 0 and head_tree_res.stdout.strip() == tree)
-            if unchanged:
-                # Mirror commit mode: nothing to snapshot, so create no commit
-                # object and no ref (an orphan ref would be listed forever).
-                return {
-                    "project": str(project),
-                    "committed": False,
-                    "commit": None,
-                    "ref": None,
-                    "mode": "ref",
-                    "summary": clean_summary,
-                    "message": "no changes to checkpoint",
-                }
-            message = f"baton checkpoint: {clean_summary}"
-            commit_cmd = ["git", "-C", str(project), "commit-tree", tree, "-p", head_sha, "-m", message]
-            commit_res = subprocess.run(
-                commit_cmd, capture_output=True, text=True, env=git_env, timeout=timeout,
-            )
-            if commit_res.returncode != 0:
-                raise ValueError(f"ref checkpoint failed to create commit object: {commit_res.stderr.strip()}")
-            commit_sha = commit_res.stdout.strip()
-
-            ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            ref_name = f"{self.CHECKPOINT_REF_PREFIX}/{ts}-{commit_sha[:7]}"
-            update_res = subprocess.run(
-                ["git", "-C", str(project), "update-ref", ref_name, commit_sha],
-                capture_output=True, text=True, env=git_env, timeout=timeout,
-            )
-            if update_res.returncode != 0:
-                raise ValueError(f"ref checkpoint failed to update {ref_name}: {update_res.stderr.strip()}")
-            latest_ref = f"{self.CHECKPOINT_REF_PREFIX}/{branch}/latest"
-            subprocess.run(
-                ["git", "-C", str(project), "update-ref", latest_ref, commit_sha],
-                capture_output=True, text=True, env=git_env, timeout=timeout,
-            )
+            return tree_res.stdout.strip(), unstaged
         finally:
             try:
                 tmp_index.unlink(missing_ok=True)
             except OSError:
                 pass
 
-        event = self.append_project_event(project, {
+    def checkpoint_mode(self, override: Optional[str] = None) -> str:
+        """Resolve checkpoint mode: CLI override > env > config file > ref.
+
+        ``ref`` is the default so iterative checkpoints stay out of the main
+        commit history until the user/agent shapes an atomic semantic commit.
+        Pass ``--mode commit`` or set ``BATON_CHECKPOINT_MODE=commit`` for
+        legacy WIP commit snapshots.
+        """
+        mode = override
+        if mode is None:
+            mode = os.environ.get("BATON_CHECKPOINT_MODE")
+        if mode is None:
+            config_path = pathlib.Path.home() / ".config" / "baton" / "config.json"
+            try:
+                cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict) and cfg.get("checkpoint_mode") is not None:
+                    mode = str(cfg["checkpoint_mode"])
+            except (OSError, ValueError, TypeError):
+                pass
+        mode = (mode or "ref").strip().lower()
+        if mode not in self.CHECKPOINT_MODES:
+            raise ValueError(f"invalid checkpoint mode {mode!r}; expected one of {', '.join(self.CHECKPOINT_MODES)}")
+        return mode
+
+    def _write_unique_baton_ref(
+        self,
+        project: pathlib.Path,
+        prefix: str,
+        commit_sha: str,
+        git_env: Dict[str, str],
+        timeout: int,
+    ) -> str:
+        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        base_ref = f"{prefix}/{ts}-{commit_sha[:7]}"
+        ref_name = base_ref
+        idx = 1
+        while True:
+            chk = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "--verify", "--quiet", ref_name],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+            if chk.returncode != 0:
+                break
+            ref_name = f"{base_ref}-{idx}"
+            idx += 1
+        update_res = subprocess.run(
+            ["git", "-C", str(project), "update-ref", ref_name, commit_sha],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if update_res.returncode != 0:
+            raise ValueError(f"failed to update {ref_name}: {update_res.stderr.strip()}")
+        return ref_name
+
+    def _checkpoint_ref(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        summary: str,
+        session_id: Optional[str],
+        files: Optional[List[str]],
+        git_env: Dict[str, str],
+        timeout: int,
+        *,
+        auto: bool = False,
+    ) -> Dict[str, Any]:
+        """Snapshot the worktree into a chained git ref without touching HEAD or the index."""
+        clean_summary = summary.strip()
+        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+        chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
+        prev_ref_sha = chain[-1]["sha"] if chain else None
+
+        base_ref = prev_ref_sha if (files and prev_ref_sha) else (head_sha if has_head else None)
+        tree, unstaged = self._build_worktree_snapshot_tree(
+            project, git_env, timeout=timeout, files=files, base_ref=base_ref, scan_secrets=True,
+        )
+
+        if chain:
+            compare_tree = chain[-1]["tree"]
+        elif has_head:
+            head_tree_res = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "HEAD^{tree}"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            compare_tree = head_tree_res.stdout.strip() if head_tree_res.returncode == 0 else ""
+        else:
+            compare_tree = self._empty_tree_sha(project, git_env, timeout=timeout)
+
+        if tree == compare_tree:
+            if chain:
+                return {
+                    "project": str(project),
+                    "committed": True,
+                    "deduped": True,
+                    "commit": chain[-1]["sha"],
+                    "full_commit": chain[-1]["sha"],
+                    "parent_ref": prev_ref_sha,
+                    "ref": self._latest_ref_for_branch(branch),
+                    "mode": "ref",
+                    "summary": clean_summary,
+                    "message": "unchanged since latest ref checkpoint (deduplicated)",
+                }
+            return {
+                "project": str(project),
+                "committed": False,
+                "deduped": False,
+                "commit": None,
+                "ref": None,
+                "mode": "ref",
+                "summary": clean_summary,
+                "message": "no changes to checkpoint",
+            }
+
+        parent_sha = prev_ref_sha or head_sha
+        message_lines = [
+            f"baton checkpoint: {clean_summary}",
+            "",
+            f"Baton-Base: {head_sha if has_head else 'UNBORN'}",
+            f"Baton-Branch: {branch}",
+            f"Baton-Tool: {_canon_tool_name(tool) or tool}",
+            f"Baton-Session: {session_id or 'none'}",
+            f"Baton-Auto: {'true' if auto else 'false'}",
+        ]
+        commit_cmd = ["git", "-C", str(project), "commit-tree", tree]
+        if parent_sha:
+            commit_cmd.extend(["-p", parent_sha])
+        commit_cmd.extend(["-m", "\n".join(message_lines) + "\n"])
+        commit_res = subprocess.run(
+            commit_cmd, capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if commit_res.returncode != 0:
+            raise ValueError(f"ref checkpoint failed to create commit object: {commit_res.stderr.strip()}")
+        commit_sha = commit_res.stdout.strip()
+
+        ref_name = self._write_unique_baton_ref(project, self.CHECKPOINT_REF_PREFIX, commit_sha, git_env, timeout)
+        latest_ref = self._latest_ref_for_branch(branch)
+        subprocess.run(
+            ["git", "-C", str(project), "update-ref", latest_ref, commit_sha],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+
+        changed_files: List[str] = []
+        if parent_sha:
+            diff_res = subprocess.run(
+                ["git", "-C", str(project), "-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", parent_sha, commit_sha],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+        else:
+            diff_res = subprocess.run(
+                ["git", "-C", str(project), "-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit_sha],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+        if diff_res.returncode == 0:
+            changed_files = [l.strip() for l in diff_res.stdout.splitlines() if l.strip()]
+
+        ev_path = project / ".agent-baton" / "events.jsonl"
+        ev_payload: Dict[str, Any] = {
             "kind": "checkpoint",
             "tool": tool,
             "session_id": session_id,
             "summary": clean_summary,
-            "commit": commit_sha,
+            "commit": commit_sha[:7],
+            "full_commit": commit_sha,
             "ref": ref_name,
             "mode": "ref",
-        })
+            "files": changed_files,
+            "project": str(project),
+        }
+        if auto:
+            ev_payload["auto"] = True
+        event = self._append_unlocked(ev_path, self._event(ev_payload))
+        try:
+            self.write_project_view(project)
+        except Exception as exc:
+            event = dict(event, projection_error=str(exc))
         event["committed"] = True
         event["mode"] = "ref"
         event["ref"] = ref_name
         event["commit"] = commit_sha
+        event["deduped"] = False
+        if prev_ref_sha:
+            event["parent_ref"] = prev_ref_sha
+        if unstaged:
+            event["unstaged_sensitive"] = unstaged
         return event
 
     def checkpoint(
@@ -2961,21 +3196,15 @@ class Store:
         files: Optional[List[str]] = None,
         timeout: int = 15,
         mode: Optional[str] = None,
+        auto: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         resolved_mode = self.checkpoint_mode(mode)
+        git_env = self._git_env()
         if resolved_mode == "ref":
-            git_env = dict(
-                os.environ,
-                GIT_TERMINAL_PROMPT="0",
-                GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
-            )
-            return self._checkpoint_ref(project, tool, summary, session_id, files, git_env, timeout)
-        git_env = dict(
-            os.environ,
-            GIT_TERMINAL_PROMPT="0",
-            GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
-        )
+            ev_path = project / ".agent-baton" / "events.jsonl"
+            with locked(self._lock_for(ev_path)):
+                return self._checkpoint_ref(project, tool, summary, session_id, files, git_env, timeout, auto=auto)
         # add 之前用户自己的暂存集。密钥中止的 reset 会把整棵暂存树清空,
         # 这里先记下来,中止后原样恢复 —— 快照失败不能顺带毁掉人的暂存状态。
         ev_path = project / ".agent-baton" / "events.jsonl"
@@ -3049,6 +3278,7 @@ class Store:
                 "session_id": session_id,
                 "summary": clean_summary,
                 "commit": sha,
+                "mode": "commit",
                 "files": [f[1] for f in change_info.get("all_files", [])],
                 "project": str(project),
             }))
@@ -3057,9 +3287,210 @@ class Store:
         except Exception as exc:
             event = dict(event, projection_error=str(exc))
         event["committed"] = True
+        event["mode"] = "commit"
         event["commit"] = sha
         if unstaged:
             event["unstaged_sensitive"] = unstaged
+        return event
+
+    def _uncommitted_dirty_paths(self, project: pathlib.Path, git_env: Dict[str, str], timeout: int = 15) -> List[str]:
+        # Read RAW `git status` here, not `git_facts(...)["changes"]`: the latter
+        # filters out baton meta (including root PROGRESS.md), so a hand-edited
+        # PROGRESS.md was invisible to this guard and a reset destroyed it.
+        raw = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        dirty_paths: List[str] = []
+        for raw_line in raw.stdout.split("\n"):
+            if not raw_line.strip():
+                continue
+            path_part = raw_line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.rsplit(" -> ", 1)[1]
+            if path_part.startswith(".agent-baton/") or path_part == ".agent-baton.md":
+                continue
+            if path_part == "PROGRESS.md" and not self._progress_md_hand_edited(project):
+                continue
+            dirty_paths.append(path_part)
+        return dirty_paths
+
+    def _backup_untracked_before_clean(self, project: pathlib.Path, git_env: Dict[str, str], timeout: int = 15) -> Optional[str]:
+        """Copy untracked non-meta files to local rollback trash before git clean removes them."""
+        dry_clean = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "clean", "-fdn", "--", ".",
+             ":(exclude).agent-baton", ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        if dry_clean.returncode != 0 or not dry_clean.stdout:
+            return None
+        trash_root = (
+            pathlib.Path.home() / ".local" / "state" / "baton-rollback-trash"
+            / f"{project.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')}"
+        )
+        for item in dry_clean.stdout.splitlines():
+            prefix = "Would remove "
+            if not item.startswith(prefix):
+                continue
+            rel_p = item[len(prefix):].rstrip("/")
+            if not rel_p or ".." in pathlib.PurePosixPath(rel_p).parts:
+                continue
+            src_p = project / rel_p
+            if not (src_p.exists() or src_p.is_symlink()):
+                continue
+            dst_p = trash_root / rel_p
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            if src_p.is_dir() and not src_p.is_symlink():
+                shutil.copytree(src_p, dst_p, symlinks=True, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src_p, dst_p, follow_symlinks=False)
+        return str(trash_root) if trash_root.exists() else None
+
+    def _restore_tree_to_worktree(
+        self,
+        project: pathlib.Path,
+        target: str,
+        git_env: Dict[str, str],
+        timeout: int = 15,
+        *,
+        empty_unborn: bool = False,
+    ) -> Optional[str]:
+        """Restore a git commit/tree into the worktree and clean post-snapshot untracked files safely."""
+        backed_up_dir = self._backup_untracked_before_clean(project, git_env, timeout=timeout)
+        if empty_unborn:
+            empty_tree = self._empty_tree_sha(project, git_env, timeout=timeout)
+            res = subprocess.run(
+                ["git", "-C", str(project), "read-tree", "--reset", "-u", empty_tree],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+        else:
+            res = subprocess.run(
+                ["git", "-C", str(project), "read-tree", "--reset", "-u", target],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+        if res.returncode != 0:
+            raise ValueError(f"ref checkpoint rollback failed: {res.stderr.strip()}")
+        clean_res = subprocess.run(
+            ["git", "-C", str(project), "clean", "-fdq", "--", ".",
+             ":(exclude).agent-baton", ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if clean_res.returncode != 0:
+            raise ValueError(f"ref checkpoint rollback failed to remove post-snapshot files: {clean_res.stderr.strip()}")
+        return backed_up_dir
+
+    def _save_undo_snapshot(
+        self,
+        project: pathlib.Path,
+        action_label: str,
+        branch: str,
+        head_sha: Optional[str],
+        prev_latest_sha: Optional[str],
+        git_env: Dict[str, str],
+        timeout: int = 15,
+    ) -> Optional[str]:
+        """Capture current worktree state under refs/baton/undo/ before any destructive rewrite."""
+        try:
+            tree, _ = self._build_worktree_snapshot_tree(
+                project, git_env, timeout=timeout, base_ref=head_sha, scan_secrets=False,
+            )
+            msg = "\n".join([
+                f"baton undo: {action_label}",
+                "",
+                f"Baton-Undo-Action: {action_label}",
+                f"Baton-Branch: {branch}",
+                f"Baton-Prev-Head: {head_sha if head_sha else 'UNBORN'}",
+                f"Baton-Prev-Latest-Ref: {prev_latest_sha or ''}",
+            ]) + "\n"
+            cmd = ["git", "-C", str(project), "commit-tree", tree]
+            if head_sha:
+                cmd.extend(["-p", head_sha])
+            cmd.extend(["-m", msg])
+            cres = subprocess.run(cmd, capture_output=True, text=True, env=git_env, timeout=timeout)
+            if cres.returncode != 0 or not cres.stdout.strip():
+                return None
+            undo_sha = cres.stdout.strip()
+            undo_ref = self._write_unique_baton_ref(project, self.UNDO_REF_PREFIX, undo_sha, git_env, timeout)
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", f"{self.UNDO_REF_PREFIX}/latest", undo_sha],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+            return undo_ref
+        except Exception:
+            return None
+
+    def _restore_undo_snapshot(
+        self,
+        project: pathlib.Path,
+        tool: str,
+        session_id: Optional[str],
+        git_env: Dict[str, str],
+        timeout: int = 15,
+    ) -> Dict[str, Any]:
+        latest_undo = f"{self.UNDO_REF_PREFIX}/latest"
+        verify = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", latest_undo],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if verify.returncode != 0 or not verify.stdout.strip():
+            raise ValueError("no undo snapshot available (refs/baton/undo/latest not found)")
+        undo_sha = verify.stdout.strip()
+        meta = self._read_commit_meta(project, undo_sha, git_env, timeout=timeout)
+        if not meta:
+            raise ValueError(f"cannot read undo snapshot {undo_sha}")
+        trailers = meta["trailers"]
+        prev_head = trailers.get("Baton-Prev-Head", "")
+        prev_latest = trailers.get("Baton-Prev-Latest-Ref", "")
+        has_head, cur_head, cur_branch = self._head_and_branch(project, git_env, timeout=timeout)
+        cur_chain = self._active_ref_chain(project, cur_branch, cur_head, git_env, timeout=timeout)
+        redo_ref = self._save_undo_snapshot(
+            project, "rollback-undo", cur_branch, cur_head,
+            cur_chain[-1]["sha"] if cur_chain else None, git_env, timeout=timeout,
+        )
+
+        if prev_head and prev_head != "UNBORN" and prev_head != cur_head:
+            rst = subprocess.run(
+                ["git", "-C", str(project), "reset", "--hard", prev_head],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            if rst.returncode != 0:
+                raise ValueError(f"undo failed to restore HEAD to {prev_head}: {rst.stderr.strip()}")
+        backed_up_dir = self._restore_tree_to_worktree(project, undo_sha, git_env, timeout=timeout)
+
+        branch = trailers.get("Baton-Branch") or cur_branch
+        latest_ref = self._latest_ref_for_branch(branch)
+        if prev_latest:
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", latest_ref, prev_latest],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+        else:
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", "-d", latest_ref],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+
+        payload: Dict[str, Any] = {
+            "kind": "rollback",
+            "tool": tool,
+            "session_id": session_id,
+            "summary": f"Undid previous rollback/rewrite from snapshot ({undo_sha[:7]})",
+            "target": latest_undo,
+            "target_sha": undo_sha[:7],
+            "mode": "undo",
+        }
+        if redo_ref:
+            payload["undo_ref"] = redo_ref
+        if backed_up_dir:
+            payload["backed_up_untracked"] = backed_up_dir
+        event = self.append_project_event(project, payload)
+        event["rolled_back"] = True
+        event["mode"] = "undo"
+        event["target_sha"] = undo_sha[:7]
+        if redo_ref:
+            event["undo_ref"] = redo_ref
+        if backed_up_dir:
+            event["backed_up_untracked"] = backed_up_dir
         return event
 
     def _checkout_rollback_files(
@@ -3070,6 +3501,8 @@ class Store:
         git_env: Dict[str, str],
         timeout: int,
         err_prefix: str,
+        *,
+        empty_unborn: bool = False,
     ) -> List[str]:
         # NOTE: no dirty-file guard here, by design. `rollback --file <path>` restores
         # exactly the named paths and discards their uncommitted edits — that IS the
@@ -3078,6 +3511,14 @@ class Store:
         # attempt to add a guard broke that contract; the full-tree path guards because
         # it resets EVERYTHING, which is a different operation.
         normalized_files = self.normalize_files(project, files)
+        if empty_unborn:
+            for f in normalized_files:
+                subprocess.run(["git", "-C", str(project), "rm", "--cached", "-f", "--ignore-unmatch", "--", f],
+                               capture_output=True, env=git_env, timeout=timeout)
+                p = project / f
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            return normalized_files
         missing = []
         for f in normalized_files:
             chk = subprocess.run(
@@ -3112,7 +3553,7 @@ class Store:
         if not ref:
             raise ValueError("--checkpoint requires a ref name or short name")
 
-        git_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        git_env = self._git_env()
         candidates: List[str] = []
         if ref.startswith("refs/"):
             candidates.append(ref)
@@ -3149,9 +3590,6 @@ class Store:
         if target is None:
             raise ValueError(f"cannot rollback: unknown checkpoint ref {checkpoint!r}")
 
-        # A ref checkpoint is a worktree snapshot; HEAD stays where it is.
-        # `git read-tree -um` moves tracked files AND removes files that the
-        # worktree gained since the snapshot (unlike `git checkout <ref> -- .`).
         if files:
             normalized_files = self._checkout_rollback_files(
                 project, target, files, git_env, timeout, "ref checkpoint rollback failed",
@@ -3174,82 +3612,43 @@ class Store:
             event["files"] = normalized_files
             return event
 
+        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+        chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
+
         if not force:
             facts = self.git_facts(project)
             if facts.get("state") == "unknown":
                 raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
-            # Read RAW `git status` here, not `git_facts(...)["changes"]`: the latter
-            # filters out baton meta (including root PROGRESS.md), so a hand-edited
-            # PROGRESS.md was invisible to this guard and the reset below destroyed it.
-            raw = subprocess.run(
-                ["git", "-C", str(project), "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
-                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
-            )
-            dirty_paths = []
-            for raw_line in raw.stdout.split("\n"):
-                if not raw_line.strip():
-                    continue
-                path_part = raw_line[3:].strip()
-                if " -> " in path_part:
-                    path_part = path_part.rsplit(" -> ", 1)[1]
-                if path_part.startswith(".agent-baton/") or path_part == ".agent-baton.md":
-                    continue
-                if path_part == "PROGRESS.md" and not self._progress_md_hand_edited(project):
-                    # baton regenerates PROGRESS.md itself; only a hand-edit is at risk.
-                    continue
-                dirty_paths.append(path_part)
-            if dirty_paths:
-                raise ValueError(
-                    f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. "
-                    "Stash or checkpoint them first, or pass force=True."
-                )
+            if chain:
+                cur_tree, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
+                if cur_tree != chain[-1]["tree"] or self._progress_md_hand_edited(project):
+                    raise ValueError(
+                        "cannot rollback: working tree has uncheckpointed changes since latest ref snapshot. "
+                        "Run baton checkpoint first, or pass force=True."
+                    )
+            else:
+                dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
+                if dirty_paths:
+                    raise ValueError(
+                        f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. "
+                        "Stash or checkpoint them first, or pass force=True."
+                    )
 
-        # Back up any untracked files BEFORE read-tree / git clean removes or overwrites them
-        backed_up_dir: Optional[str] = None
-        dry_clean = subprocess.run(
-            ["git", "-C", str(project), "-c", "core.quotePath=false", "clean", "-fdn", "--", ".", ":(exclude).agent-baton",
-             ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
-            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        undo_ref = self._save_undo_snapshot(
+            project, f"rollback-ref:{target_sha}", branch, head_sha,
+            chain[-1]["sha"] if chain else None, git_env, timeout=timeout,
         )
-        if dry_clean.returncode == 0 and dry_clean.stdout:
-            trash_root = (pathlib.Path.home() / ".local" / "state" / "baton-rollback-trash" /
-                          f"{project.name}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}")
-            for item in dry_clean.stdout.splitlines():
-                prefix = "Would remove "
-                if not item.startswith(prefix):
-                    continue
-                rel_p = item[len(prefix):].rstrip("/")
-                if not rel_p:
-                    continue
-                rel_parts = pathlib.PurePosixPath(rel_p).parts
-                if ".." in rel_parts:
-                    continue
-                src_p = project / rel_p
-                if not (src_p.exists() or src_p.is_symlink()):
-                    continue
-                dst_p = trash_root / rel_p
-                dst_p.parent.mkdir(parents=True, exist_ok=True)
-                if src_p.is_dir() and not src_p.is_symlink():
-                    shutil.copytree(src_p, dst_p, symlinks=True, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(src_p, dst_p, follow_symlinks=False)
-            if trash_root.exists():
-                backed_up_dir = str(trash_root)
+        backed_up_dir = self._restore_tree_to_worktree(project, target, git_env, timeout=timeout)
 
-        res = subprocess.run(
-            ["git", "-C", str(project), "read-tree", "--reset", "-u", target],
-            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
-        )
-        if res.returncode != 0:
-            raise ValueError(f"ref checkpoint rollback failed: {res.stderr.strip()}")
-
-        clean_res = subprocess.run(
-            ["git", "-C", str(project), "clean", "-fdq", "--", ".", ":(exclude).agent-baton",
-             ":(exclude).agent-baton.md", ":(exclude)PROGRESS.md"],
+        target_full = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", target],
             capture_output=True, text=True, env=git_env, timeout=timeout,
-        )
-        if clean_res.returncode != 0:
-            raise ValueError(f"ref checkpoint rollback failed to remove post-snapshot files: {clean_res.stderr.strip()}")
+        ).stdout.strip()
+        if any(item["sha"] == target_full for item in chain):
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", self._latest_ref_for_branch(branch), target_full],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
 
         event_payload: Dict[str, Any] = {
             "kind": "rollback",
@@ -3261,6 +3660,8 @@ class Store:
             "checkpoint": checkpoint,
             "mode": "ref",
         }
+        if undo_ref:
+            event_payload["undo_ref"] = undo_ref
         if backed_up_dir:
             event_payload["backed_up_untracked"] = backed_up_dir
         event = self.append_project_event(project, event_payload)
@@ -3268,6 +3669,8 @@ class Store:
         event["mode"] = "ref"
         event["target"] = target
         event["target_sha"] = target_sha
+        if undo_ref:
+            event["undo_ref"] = undo_ref
         if backed_up_dir:
             event["backed_up_untracked"] = backed_up_dir
         return event
@@ -3283,8 +3686,13 @@ class Store:
         force: bool = False,
         files: Optional[List[str]] = None,
         checkpoint: Optional[str] = None,
+        undo: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
+        git_env = self._git_env()
+
+        if undo:
+            return self._restore_undo_snapshot(project, tool=tool, session_id=session_id, git_env=git_env, timeout=timeout)
 
         if checkpoint:
             return self._rollback_ref_checkpoint(
@@ -3297,12 +3705,99 @@ class Store:
         if not sha:
             if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
                 raise ValueError("rollback steps must be a positive integer (or pass --commit)")
-        git_env = dict(
-            os.environ,
-            GIT_TERMINAL_PROMPT="0",
-        )
-        target = sha.strip() if sha else f"HEAD~{steps}"
 
+        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+        chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout) if not sha else []
+
+        if chain and not sha:
+            if steps > len(chain):
+                raise ValueError(
+                    f"cannot rollback {steps} step(s): only {len(chain)} un-committed ref checkpoint(s) on current HEAD. "
+                    "Pass --commit <sha> to roll back committed history."
+                )
+            target_idx = len(chain) - steps
+            empty_unborn = (target_idx == 0 and not has_head)
+            if target_idx == 0:
+                target_ref = head_sha if has_head else "UNBORN"
+                target_sha = head_sha[:7] if head_sha else "UNBORN"
+            else:
+                target_ref = chain[target_idx - 1]["sha"]
+                target_sha = target_ref[:7]
+
+            if files:
+                normalized_files = self._checkout_rollback_files(
+                    project, target_ref, files, git_env, timeout, "rollback failed",
+                    empty_unborn=empty_unborn,
+                )
+                event = self.append_project_event(project, {
+                    "kind": "rollback",
+                    "tool": tool,
+                    "session_id": session_id,
+                    "summary": f"Rolled back {len(normalized_files)} file(s) to {target_sha}",
+                    "target": target_ref,
+                    "target_sha": target_sha,
+                    "files": normalized_files,
+                    "mode": "ref",
+                })
+                event["rolled_back"] = True
+                event["mode"] = "ref"
+                event["target_sha"] = target_sha
+                event["files"] = normalized_files
+                return event
+
+            if not force:
+                facts = self.git_facts(project)
+                if facts.get("state") == "unknown":
+                    raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
+                cur_tree, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
+                if cur_tree != chain[-1]["tree"] or self._progress_md_hand_edited(project):
+                    raise ValueError(
+                        "cannot rollback: working tree has uncheckpointed changes since latest checkpoint. "
+                        "Run baton checkpoint first, or pass force=True."
+                    )
+
+            undo_ref = self._save_undo_snapshot(
+                project, f"rollback-steps:{steps}", branch, head_sha,
+                chain[-1]["sha"], git_env, timeout=timeout,
+            )
+            backed_up_dir = self._restore_tree_to_worktree(
+                project, target_ref, git_env, timeout=timeout, empty_unborn=empty_unborn,
+            )
+            latest_ref = self._latest_ref_for_branch(branch)
+            if target_idx == 0:
+                subprocess.run(
+                    ["git", "-C", str(project), "update-ref", "-d", latest_ref],
+                    capture_output=True, env=git_env, timeout=timeout,
+                )
+            else:
+                subprocess.run(
+                    ["git", "-C", str(project), "update-ref", latest_ref, target_ref],
+                    capture_output=True, env=git_env, timeout=timeout,
+                )
+            payload: Dict[str, Any] = {
+                "kind": "rollback",
+                "tool": tool,
+                "session_id": session_id,
+                "summary": f"Rolled back {steps} checkpoint step(s) to {target_sha}",
+                "target": target_ref,
+                "target_sha": target_sha,
+                "mode": "ref",
+            }
+            if undo_ref:
+                payload["undo_ref"] = undo_ref
+            if backed_up_dir:
+                payload["backed_up_untracked"] = backed_up_dir
+            event = self.append_project_event(project, payload)
+            event["rolled_back"] = True
+            event["mode"] = "ref"
+            event["target_sha"] = target_sha
+            if undo_ref:
+                event["undo_ref"] = undo_ref
+            if backed_up_dir:
+                event["backed_up_untracked"] = backed_up_dir
+            return event
+
+        target = sha.strip() if sha else f"HEAD~{steps}"
         check = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", target], capture_output=True, text=True, env=git_env, timeout=timeout)
         if check.returncode != 0:
             raise ValueError(f"cannot rollback: invalid git target {target!r}")
@@ -3330,49 +3825,146 @@ class Store:
             facts = self.git_facts(project)
             if facts.get("state") == "unknown":
                 raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
-            # Raw `git status`, not `git_facts(...)["changes"]` — see `rollback()`.
-            raw = subprocess.run(
-                ["git", "-C", str(project), "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
-                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
-            )
-            dirty_paths = []
-            for raw_line in raw.stdout.split("\n"):
-                if not raw_line.strip():
-                    continue
-                path_part = raw_line[3:].strip()
-                if " -> " in path_part:
-                    path_part = path_part.rsplit(" -> ", 1)[1]
-                if path_part.startswith(".agent-baton/") or path_part == ".agent-baton.md":
-                    continue
-                if path_part == "PROGRESS.md" and not self._progress_md_hand_edited(project):
-                    # baton regenerates PROGRESS.md itself; only a hand-edit is at risk.
-                    continue
-                dirty_paths.append(path_part)
+            dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
             if dirty_paths:
                 raise ValueError(f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. Stash or checkpoint them first, or pass force=True.")
 
+        undo_ref = self._save_undo_snapshot(
+            project, f"rollback-commit:{target_sha}", branch, head_sha,
+            chain[-1]["sha"] if chain else None, git_env, timeout=timeout,
+        )
+        backed_up_dir = self._backup_untracked_before_clean(project, git_env, timeout=timeout)
         res = subprocess.run(["git", "-C", str(project), "reset", "--hard", target], capture_output=True, text=True, env=git_env, timeout=timeout)
         if res.returncode != 0:
             raise ValueError(f"rollback failed: {res.stderr.strip()}")
 
-        event = self.append_project_event(project, {
+        payload = {
             "kind": "rollback",
             "tool": tool,
             "session_id": session_id,
             "summary": f"Rolled back to {target} ({target_sha})",
             "target": target,
             "target_sha": target_sha,
-        })
+        }
+        if undo_ref:
+            payload["undo_ref"] = undo_ref
+        if backed_up_dir:
+            payload["backed_up_untracked"] = backed_up_dir
+        event = self.append_project_event(project, payload)
         event["rolled_back"] = True
         event["target_sha"] = target_sha
+        if undo_ref:
+            event["undo_ref"] = undo_ref
+        if backed_up_dir:
+            event["backed_up_untracked"] = backed_up_dir
         return event
+
+    def prune_checkpoints(
+        self,
+        project: pathlib.Path,
+        *,
+        keep_days: int = 14,
+        keep_count: int = 20,
+        keep_undo: int = 15,
+        consumed_only: bool = False,
+        timeout: int = 15,
+    ) -> Dict[str, Any]:
+        """Clean expired or already-released baton checkpoint/undo refs."""
+        project = self.project_root(project)
+        git_env = self._git_env()
+        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+        active_shas = {c["sha"] for c in self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)}
+
+        deleted_refs: List[str] = []
+        ref_res = subprocess.run(
+            ["git", "-C", str(project), "for-each-ref", "--sort=-creatordate",
+             "--format=%(refname)%09%(objectname)%09%(creatordate:unix)", self.CHECKPOINT_REF_PREFIX],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+        cutoff_ts = now_ts - max(0, keep_days) * 86400
+        non_latest: List[Tuple[str, str, float]] = []
+        if ref_res.returncode == 0:
+            for line in ref_res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    continue
+                rname, rsha, rts_s = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                if rname.endswith("/latest"):
+                    # Clean stale branch latest pointers whose base HEAD is no longer current and already pushed/old
+                    continue
+                try:
+                    rts = float(rts_s)
+                except ValueError:
+                    rts = now_ts
+                non_latest.append((rname, rsha, rts))
+
+        for idx, (rname, rsha, rts) in enumerate(non_latest):
+            if rsha in active_shas:
+                continue
+            meta = self._read_commit_meta(project, rsha, git_env, timeout=timeout)
+            base = (meta or {}).get("trailers", {}).get("Baton-Base", "")
+            is_consumed = False
+            if base and base != "UNBORN" and head_sha and base != head_sha:
+                anc = subprocess.run(
+                    ["git", "-C", str(project), "merge-base", "--is-ancestor", base, head_sha],
+                    capture_output=True, env=git_env, timeout=timeout,
+                )
+                is_consumed = (anc.returncode == 0)
+            if consumed_only:
+                should_delete = is_consumed
+            else:
+                should_delete = is_consumed or (idx >= keep_count) or (keep_days > 0 and rts < cutoff_ts)
+            if should_delete:
+                dres = subprocess.run(
+                    ["git", "-C", str(project), "update-ref", "-d", rname],
+                    capture_output=True, env=git_env, timeout=timeout,
+                )
+                if dres.returncode == 0:
+                    deleted_refs.append(rname)
+
+        # Also clean stale /latest pointers that belong to ancestors of HEAD (already committed)
+        if has_head and head_sha:
+            latest_res = subprocess.run(
+                ["git", "-C", str(project), "for-each-ref", "--format=%(refname)%09%(objectname)", self.CHECKPOINT_REF_PREFIX],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            if latest_res.returncode == 0:
+                for line in latest_res.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) == 2 and parts[0].endswith("/latest") and parts[1] not in active_shas:
+                        meta = self._read_commit_meta(project, parts[1], git_env, timeout=timeout)
+                        base = (meta or {}).get("trailers", {}).get("Baton-Base", "")
+                        if base and base != "UNBORN" and base != head_sha:
+                            anc = subprocess.run(
+                                ["git", "-C", str(project), "merge-base", "--is-ancestor", base, head_sha],
+                                capture_output=True, env=git_env, timeout=timeout,
+                            )
+                            if anc.returncode == 0:
+                                subprocess.run(["git", "-C", str(project), "update-ref", "-d", parts[0]],
+                                               capture_output=True, env=git_env, timeout=timeout)
+                                deleted_refs.append(parts[0])
+
+        # Cap undo refs beyond keep_undo
+        undo_res = subprocess.run(
+            ["git", "-C", str(project), "for-each-ref", "--sort=-creatordate",
+             "--format=%(refname)", self.UNDO_REF_PREFIX],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if undo_res.returncode == 0:
+            undo_refs = [u.strip() for u in undo_res.stdout.splitlines() if u.strip() and not u.strip().endswith("/latest")]
+            for uref in undo_refs[max(0, keep_undo):]:
+                if subprocess.run(["git", "-C", str(project), "update-ref", "-d", uref],
+                                  capture_output=True, env=git_env, timeout=timeout).returncode == 0:
+                    deleted_refs.append(uref)
+
+        return {"project": str(project), "pruned": deleted_refs, "count": len(deleted_refs)}
 
     def list_checkpoints(self, project: pathlib.Path, timeout: int = 15) -> Dict[str, Any]:
         project = self.project_root(project)
-        git_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        git_env = self._git_env()
 
-        branch_res = subprocess.run(["git", "-C", str(project), "branch", "--show-current"], capture_output=True, text=True, env=git_env, timeout=timeout)
-        branch = branch_res.stdout.strip() or "main"
+        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
 
         upstream_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "@{u}"], capture_output=True, text=True, env=git_env, timeout=timeout)
         has_upstream = (upstream_res.returncode == 0)
@@ -3406,26 +3998,40 @@ class Store:
                         "is_head": (idx == 1),
                     })
 
+        active_chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
+        active_order = {c["sha"]: idx for idx, c in enumerate(reversed(active_chain))}
+        latest_sha = active_chain[-1]["sha"] if active_chain else None
+
         # Ref-mode snapshots live outside the commit graph and must be listed
         # alongside the unpushed commits, marked distinctly.
         ref_checkpoints: List[Dict[str, Any]] = []
         ref_res = subprocess.run(
-            ["git", "-C", str(project), "for-each-ref",
-             "--format=%(refname)%09%(objectname:short)%09%(creatordate:relative)%09%(subject)",
+            ["git", "-C", str(project), "for-each-ref", "--sort=-creatordate",
+             "--format=%(refname)%09%(objectname)%09%(objectname:short)%09%(creatordate:relative)%09%(subject)",
              self.CHECKPOINT_REF_PREFIX],
             capture_output=True, text=True, env=git_env, timeout=timeout,
         )
         if ref_res.returncode == 0:
             for line in ref_res.stdout.splitlines():
                 parts = line.split("\t")
-                if len(parts) >= 4 and not parts[0].endswith("/latest"):
+                if len(parts) >= 5 and not parts[0].endswith("/latest"):
+                    full_sha = parts[1].strip()
                     ref_checkpoints.append({
                         "ref": parts[0],
-                        "sha": parts[1],
-                        "time": parts[2],
-                        "summary": parts[3],
+                        "sha": parts[2],
+                        "full_sha": full_sha,
+                        "time": parts[3],
+                        "summary": parts[4],
                         "mode": "ref",
+                        "active": full_sha in active_order,
+                        "is_latest": full_sha == latest_sha,
                     })
+            ref_checkpoints.sort(
+                key=lambda item: (
+                    0 if item["full_sha"] in active_order else 1,
+                    active_order.get(item["full_sha"], 0),
+                )
+            )
 
         result = {
             "project": str(project),
@@ -3435,6 +4041,7 @@ class Store:
             "checkpoints": checkpoints + ref_checkpoints,
             "ref_checkpoints": ref_checkpoints,
             "commit_checkpoints": checkpoints,
+            "active_ref_count": len(active_chain),
         }
         if no_upstream_note:
             result["note"] = no_upstream_note
@@ -3729,6 +4336,8 @@ class Store:
             "memory": "长期记忆",
             "checkpoint": "本地快照",
             "rollback": "回滚",
+            "commit": "原子提交",
+            "amend": "修正提交",
             "handoff": "接力信封",
             "pickup": "接力认领",
             "lease_drift": "租约漂移",
@@ -4040,8 +4649,17 @@ class Store:
         for proj in self.registered_projects():
             try:
                 n = self.prune_project_heartbeats(proj, keep_days=keep_days)
-                if n:
-                    results.append({"project": str(proj), "archived": n})
+                cp_deleted = 0
+                try:
+                    cp_res = self.prune_checkpoints(proj)
+                    cp_deleted = int(cp_res.get("count", 0))
+                except Exception:
+                    cp_deleted = 0
+                if n or cp_deleted:
+                    item: Dict[str, Any] = {"project": str(proj), "archived": n}
+                    if cp_deleted:
+                        item["pruned_checkpoints"] = cp_deleted
+                    results.append(item)
             except Exception as exc:
                 results.append({"project": str(proj), "error": str(exc)})
         return results
@@ -4678,14 +5296,8 @@ class Store:
         fixed.extend(res["fixed"])
         return fixed
 
-    def hooks_drift(self, timeout: int = 15) -> Dict[str, Any]:
-        """Read-only push-gate drift report for every registered project.
-
-        Git reads hooks from ``core.hooksPath`` when set (including the global
-        config), otherwise from ``$(git rev-parse --git-path hooks)`` inside the
-        common git dir.  A stale ``.git/hooks/pre-push`` shadowed by hooksPath is
-        reported separately so it cannot be mistaken for the effective gate.
-        """
+    @staticmethod
+    def _canonical_git_hooks() -> Tuple[pathlib.Path, Tuple[str, ...], Dict[str, Optional[str]]]:
         source_root = pathlib.Path(__file__).resolve().parents[1]
         canonical_dir = source_root / "hooks"
         hook_names = ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit")
@@ -4693,15 +5305,18 @@ class Store:
         for name in hook_names:
             path = canonical_dir / name
             canonical[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+        return canonical_dir, hook_names, canonical
 
-        rows: List[Dict[str, Any]] = []
-        drift = False
-        warn = False
-
+    @staticmethod
+    def _inspect_project_hooks(
+        project: pathlib.Path,
+        hook_names: Tuple[str, ...],
+        canonical: Dict[str, Optional[str]],
+        timeout: int = 15,
+    ) -> Tuple[Dict[str, Any], bool, bool]:
         def _file_state(target: pathlib.Path, name: str) -> str:
             want = canonical.get(name)
             if want is None:
-                # No canonical file shipped for this hook: only report presence.
                 return "ok" if target.exists() else "missing"
             if not target.exists():
                 return "missing"
@@ -4711,86 +5326,141 @@ class Store:
                 return "missing"
             return "ok" if got == want else "drift"
 
-        def _run_git(project: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+        def _run_git(*args: str) -> subprocess.CompletedProcess:
             return subprocess.run(
                 ["git", "-C", str(project), *args],
                 capture_output=True, text=True, timeout=timeout,
             )
 
-        for project in self.registered_projects():
-            row: Dict[str, Any] = {
-                "project": str(project),
-                "hooks_dir": "",
-                "hooks_source": "",
-                "files": {},
-                "shadowed": [],
-                "stale_git_dir": False,
-                "state": "ok",
-            }
-            origin = _run_git(project, "config", "--show-origin", "--get", "core.hooksPath")
-            hooks_path = origin.stdout.strip()
-            common = _run_git(project, "rev-parse", "--git-common-dir")
-            if common.returncode != 0:
-                row["state"] = "stale-git-dir"
-                row["reason"] = (common.stderr or "cannot resolve git common dir").strip()
-                row["files"] = {name: "stale-git-dir" for name in hook_names if canonical.get(name) is not None}
-                drift = True
-                rows.append(row)
+        row: Dict[str, Any] = {
+            "project": str(project),
+            "hooks_dir": "",
+            "hooks_source": "",
+            "files": {},
+            "shadowed": [],
+            "stale_git_dir": False,
+            "state": "ok",
+        }
+        drift = False
+        warn = False
+
+        origin = _run_git("config", "--show-origin", "--get", "core.hooksPath")
+        hooks_path = origin.stdout.strip()
+        common = _run_git("rev-parse", "--git-common-dir")
+        if common.returncode != 0:
+            row["state"] = "stale-git-dir"
+            row["reason"] = (common.stderr or "cannot resolve git common dir").strip()
+            row["files"] = {name: "stale-git-dir" for name in hook_names if canonical.get(name) is not None}
+            return row, True, False
+
+        git_common_dir = pathlib.Path(common.stdout.strip())
+        if not git_common_dir.is_absolute():
+            git_common_dir = (project / git_common_dir).resolve()
+        else:
+            git_common_dir = git_common_dir.resolve()
+
+        if origin.returncode == 0 and hooks_path:
+            if "\t" in hooks_path:
+                _, hook_value = hooks_path.split("\t", 1)
+            else:
+                hook_value = hooks_path
+            hook_value = hook_value.strip()
+            row["hooks_source"] = hooks_path.split("\t", 1)[0]
+            effective = pathlib.Path(hook_value).expanduser()
+            if not effective.is_absolute():
+                effective = project / effective
+            effective = effective.resolve()
+        else:
+            row["hooks_source"] = "default"
+            effective = (git_common_dir / "hooks").resolve()
+        row["hooks_dir"] = str(effective)
+
+        for name in hook_names:
+            if canonical.get(name) is None:
                 continue
+            state = _file_state(effective / name, name)
+            row["files"][name] = state
+            if state != "ok":
+                drift = True
+                row["state"] = "drift"
 
-            git_common_dir = pathlib.Path(common.stdout.strip())
-            if not git_common_dir.is_absolute():
-                git_common_dir = (project / git_common_dir).resolve()
-            else:
-                git_common_dir = git_common_dir.resolve()
-
-            if origin.returncode == 0 and hooks_path:
-                # show-origin prints "file:/path/to/config\t<value>".  The value
-                # may itself be absolute; relative values resolve from the repo
-                # root (where git runs hooks).
-                if "\t" in hooks_path:
-                    _, hook_value = hooks_path.split("\t", 1)
-                else:
-                    hook_value = hooks_path
-                hook_value = hook_value.strip()
-                row["hooks_source"] = hooks_path.split("\t", 1)[0]
-                effective = pathlib.Path(hook_value).expanduser()
-                if not effective.is_absolute():
-                    effective = project / effective
-                effective = effective.resolve()
-            else:
-                row["hooks_source"] = "default"
-                effective = (git_common_dir / "hooks").resolve()
-            row["hooks_dir"] = str(effective)
-
+        legacy_dir = git_common_dir / "hooks"
+        if effective != legacy_dir.resolve():
             for name in hook_names:
-                if canonical.get(name) is None:
-                    continue
-                state = _file_state(effective / name, name)
-                row["files"][name] = state
-                if state != "ok":
-                    drift = True
-                    row["state"] = "drift"
+                stale = legacy_dir / name
+                if stale.exists():
+                    row["shadowed"].append(f"{name}:shadowed(stale)")
+                    row["stale_git_dir"] = True
+                    warn = True
+                    if row["state"] == "ok":
+                        row["state"] = "warn"
+                    if row["files"].get(name) == "ok":
+                        row["files"][name] = "shadowed(stale)"
+        return row, drift, warn
 
-            # A hooks dir left behind in .git/hooks while core.hooksPath points
-            # elsewhere is dead weight -- surface it as shadowed(stale).
-            # 它是「潜在风险」而不是「当前失效」：git 现在根本不读它。若把它算成
-            # drift，全机 30 多个仓库会永远变红，这条检查就进不了 cron。
-            # 真正该红的是：生效目录里的钩子与 canonical 不一致或缺失。
-            legacy_dir = git_common_dir / "hooks"
-            if effective != legacy_dir.resolve():
-                for name in hook_names:
-                    stale = legacy_dir / name
-                    if stale.exists():
-                        row["shadowed"].append(f"{name}:shadowed(stale)")
-                        row["stale_git_dir"] = True
-                        warn = True
-                        if row["state"] == "ok":
-                            row["state"] = "warn"
-                        # 仅当生效钩子本身是 ok 时才标注 shadowed(stale)；若生效钩子已经 drift/missing，
-                        # 绝不能用 shadowed(stale) 把真正的漂移掩盖掉！
-                        if row["files"].get(name) == "ok":
-                            row["files"][name] = "shadowed(stale)"
+    def _check_project_hooks_sync(
+        self,
+        project: pathlib.Path,
+        *,
+        strict: bool = False,
+        timeout: int = 5,
+    ) -> Optional[str]:
+        """Verify effective git hooks match canonical Baton hooks; optionally block on drift."""
+        _canonical_dir, hook_names, canonical = self._canonical_git_hooks()
+        row, _drift, _warn = self._inspect_project_hooks(project, hook_names, canonical, timeout=timeout)
+        state = row.get("state")
+        if state in ("ok", "warn"):
+            return None
+        files = row.get("files") or {}
+        drifted = [k for k, v in files.items() if v == "drift"]
+        missing = [k for k, v in files.items() if v == "missing"]
+        hooks_dir = row.get("hooks_dir") or ""
+        fix_cmd = (
+            f"baton install-hooks --git --hooks-dir {hooks_dir} --force"
+            if row.get("hooks_source") not in ("", "default") and hooks_dir
+            else f"baton install-hooks --git --project {project} --force"
+        )
+        if state == "stale-git-dir":
+            msg = f"git hooks check skipped ({row.get('reason', 'stale git dir')})"
+            if strict:
+                raise ValueError(msg)
+            return msg
+        if drifted:
+            msg = (
+                f"git hook drift detected in {hooks_dir} ({', '.join(drifted)}); "
+                f"run `{fix_cmd}` to sync"
+            )
+            if strict:
+                raise ValueError(msg)
+            return msg
+        if strict and missing:
+            raise ValueError(
+                f"git hooks missing in {hooks_dir} ({', '.join(missing)}); "
+                f"run `{fix_cmd}`"
+            )
+        return None
+
+    def hooks_drift(self, timeout: int = 15) -> Dict[str, Any]:
+        """Read-only push-gate drift report for every registered project.
+
+        Git reads hooks from ``core.hooksPath`` when set (including the global
+        config), otherwise from ``$(git rev-parse --git-path hooks)`` inside the
+        common git dir.  A stale ``.git/hooks/pre-push`` shadowed by hooksPath is
+        reported separately so it cannot be mistaken for the effective gate.
+        """
+        canonical_dir, hook_names, canonical = self._canonical_git_hooks()
+        rows: List[Dict[str, Any]] = []
+        drift = False
+        warn = False
+
+        for project in self.registered_projects():
+            row, row_drift, row_warn = self._inspect_project_hooks(
+                project, hook_names, canonical, timeout=timeout,
+            )
+            if row_drift:
+                drift = True
+            if row_warn:
+                warn = True
             rows.append(row)
 
         states = {r["state"] for r in rows}
@@ -4883,9 +5553,20 @@ class Store:
                 problems.append(f"git state unknown: {project}")
         return problems
 
-    def _extract_git_changes(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> Dict[str, Any]:
+    def _extract_git_changes(
+        self,
+        project: pathlib.Path,
+        env: Dict[str, str],
+        timeout: int = 15,
+        *,
+        base_tree: Optional[str] = None,
+        new_tree: Optional[str] = None,
+        pathspecs: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        diff_scope = [base_tree, new_tree] if (base_tree is not None and new_tree is not None) else ["--cached"]
+        path_tail = ["--", *pathspecs] if pathspecs else []
         out_status = subprocess.run(
-            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-status", "-z"],
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", *diff_scope, "--name-status", "-z", *path_tail],
             capture_output=True, env=env, timeout=timeout,
         )
         tokens = _scrub_surrogates(out_status.stdout.decode("utf-8", "surrogateescape")).split("\0")
@@ -4925,7 +5606,7 @@ class Store:
                 scope_counts[scope] = scope_counts.get(scope, 0) + 1
 
         out_stat = subprocess.run(
-            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--stat"],
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", *diff_scope, "--stat", *path_tail],
             capture_output=True, text=True, errors="replace", env=env, timeout=timeout,
         )
         stat_text = out_stat.stdout.strip()
@@ -4949,7 +5630,15 @@ class Store:
             "is_progress_only": is_progress_only,
         }
 
-    def _staged_path_records(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> List[Tuple[str, List[str]]]:
+    def _staged_path_records(
+        self,
+        project: pathlib.Path,
+        env: Dict[str, str],
+        timeout: int = 15,
+        *,
+        base_rev: Optional[str] = None,
+        pathspecs: Optional[List[str]] = None,
+    ) -> List[Tuple[str, List[str]]]:
         """Parse `git diff --cached --name-status -z` into `(status, [paths])`.
 
         A rename/copy record carries BOTH the original and the destination path,
@@ -4957,10 +5646,12 @@ class Store:
         an innocuous name (`git mv .env config.txt` reports only `config.txt` under
         `--name-only`, which is why that form was insufficient).
         """
-        out = subprocess.run(
-            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-status", "-z"],
-            capture_output=True, env=env, timeout=timeout,
-        )
+        cmd = ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-status", "-z"]
+        if base_rev:
+            cmd.append(base_rev)
+        if pathspecs:
+            cmd.extend(["--", *pathspecs])
+        out = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
         fields = [
             p for p in _scrub_surrogates(out.stdout.decode("utf-8", "surrogateescape")).split("\0")
             if p
@@ -4983,9 +5674,17 @@ class Store:
                 i += 1
         return records
 
-    def filter_staged_sensitive_files(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> List[str]:
+    def filter_staged_sensitive_files(
+        self,
+        project: pathlib.Path,
+        env: Dict[str, str],
+        timeout: int = 15,
+        *,
+        base_rev: Optional[str] = None,
+        pathspecs: Optional[List[str]] = None,
+    ) -> List[str]:
         unstaged: List[str] = []
-        for _status, paths in self._staged_path_records(project, env, timeout=timeout):
+        for _status, paths in self._staged_path_records(project, env, timeout=timeout, base_rev=base_rev, pathspecs=pathspecs):
             for path in paths:
                 if any(w.search(path) for w in SENSITIVE_WHITELIST_PATTERNS):
                     continue
@@ -5019,7 +5718,16 @@ class Store:
             return (name, redacted)
         return None
 
-    def _staged_blobs_missing_from_diff(self, project: pathlib.Path, env: Dict[str, str], diff_text: str, timeout: int = 15) -> List[str]:
+    def _staged_blobs_missing_from_diff(
+        self,
+        project: pathlib.Path,
+        env: Dict[str, str],
+        diff_text: str,
+        timeout: int = 15,
+        *,
+        base_rev: Optional[str] = None,
+        pathspecs: Optional[List[str]] = None,
+    ) -> List[str]:
         """Return staged paths whose content produced no `+` lines in ``diff_text``.
 
         A path marked `-diff` in `.gitattributes`, or detected as binary, is rendered
@@ -5027,7 +5735,7 @@ class Store:
         text scan cannot see it. Those blobs are scanned separately by content.
         """
         try:
-            records = self._staged_path_records(project, env, timeout=timeout)
+            records = self._staged_path_records(project, env, timeout=timeout, base_rev=base_rev, pathspecs=pathspecs)
         except (OSError, subprocess.SubprocessError):
             return []
         covered = {
@@ -5046,15 +5754,24 @@ class Store:
             binary_or_hidden.append(dest)
         return binary_or_hidden
 
-    def scan_staged_diff_for_secrets(self, project: pathlib.Path, env: Dict[str, str], timeout: int = 15) -> Optional[tuple[str, str, str]]:
-        out = subprocess.run(
-            # `--no-color`/`--no-textconv` are required: `color.ui=always` prefixes every
-            # line with ANSI escapes (breaking the `+++ `/`+` prefix tests), and a
-            # textconv filter could rewrite the content being scanned.
-            ["git", "-C", str(project), "-c", "core.quotePath=false", "-c", "color.ui=false",
-             "diff", "--cached", "--no-color", "--no-textconv"],
-            capture_output=True, text=True, errors="replace", env=env, timeout=timeout,
-        )
+    def scan_staged_diff_for_secrets(
+        self,
+        project: pathlib.Path,
+        env: Dict[str, str],
+        timeout: int = 15,
+        *,
+        base_rev: Optional[str] = None,
+        pathspecs: Optional[List[str]] = None,
+    ) -> Optional[tuple[str, str, str]]:
+        cmd = [
+            "git", "-C", str(project), "-c", "core.quotePath=false", "-c", "color.ui=false",
+            "diff", "--cached", "--no-color", "--no-textconv",
+        ]
+        if base_rev:
+            cmd.append(base_rev)
+        if pathspecs:
+            cmd.extend(["--", *pathspecs])
+        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env, timeout=timeout)
         if out.returncode != 0:
             raise RuntimeError(f"git diff --cached failed: {out.stderr.strip()}")
         current_file = "unknown"
@@ -5076,7 +5793,9 @@ class Store:
 
         # Fallback: paths whose diff emitted no added lines (binary / `-diff`), scanned
         # by reading the staged blob straight out of the index.
-        for path in self._staged_blobs_missing_from_diff(project, env, out.stdout, timeout=timeout):
+        for path in self._staged_blobs_missing_from_diff(
+            project, env, out.stdout, timeout=timeout, base_rev=base_rev, pathspecs=pathspecs
+        ):
             blob = subprocess.run(
                 ["git", "-C", str(project), "cat-file", "blob", f":{path}"],
                 capture_output=True, text=True, errors="replace", env=env, timeout=timeout,
@@ -5273,6 +5992,1119 @@ class Store:
 
         return lines
 
+    @staticmethod
+    def load_commit_manifest(path: pathlib.Path) -> Dict[str, Any]:
+        """Load structured commit metadata from a JSON manifest file."""
+        raw = json.loads(pathlib.Path(path).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"commit manifest must be a JSON object: {path}")
+        return raw
+
+    def _read_baton_note(self, project: pathlib.Path, rev: str = "HEAD", timeout: int = 10) -> Optional[Dict[str, Any]]:
+        git_env = self._git_env()
+        res = subprocess.run(
+            ["git", "-C", str(project), "notes", "--ref", self.BATON_NOTES_REF, "show", rev],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        raw = res.stdout.strip()
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+            return {"raw": raw}
+        except json.JSONDecodeError:
+            return {"raw": raw}
+
+    def _write_baton_note(
+        self,
+        project: pathlib.Path,
+        rev: str,
+        payload: Dict[str, Any],
+        timeout: int = 10,
+    ) -> bool:
+        git_env = self._git_env()
+        encoded = json.dumps(_scrub_surrogates(payload), ensure_ascii=False, indent=2) + "\n"
+        res = subprocess.run(
+            ["git", "-C", str(project), "notes", "--ref", self.BATON_NOTES_REF, "add", "-f", "-F", "-", rev],
+            input=encoded, capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        return res.returncode == 0
+
+    def _read_baton_notes_for_range(
+        self,
+        project: pathlib.Path,
+        revs: List[str],
+        git_env: Dict[str, str],
+        timeout: int = 10,
+    ) -> List[Dict[str, Any]]:
+        notes: List[Dict[str, Any]] = []
+        for rev in revs:
+            n = self._read_baton_note(project, rev, timeout=timeout)
+            if n:
+                notes.append(n)
+        return notes
+
+    @staticmethod
+    def _merge_note_dicts(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Merge multiple baton trace note payloads without losing context."""
+        merged: Dict[str, Any] = {"schema": 1}
+        list_keys = ("issues", "checkpoints", "lease_ids", "verifications", "release_notes", "risks", "superseded_commits")
+        for key in list_keys:
+            acc: List[Any] = []
+            seen: set[str] = set()
+            for item in items:
+                for val in (item.get(key) or []):
+                    sig = json.dumps(val, ensure_ascii=False, sort_keys=True) if isinstance(val, dict) else str(val)
+                    if sig and sig not in seen:
+                        seen.add(sig)
+                        acc.append(val)
+            if acc:
+                merged[key] = acc
+
+        file_notes_merged: Dict[str, str] = {}
+        for item in items:
+            for k, v in (item.get("file_notes") or {}).items():
+                if v:
+                    file_notes_merged[k] = v
+        if file_notes_merged:
+            merged["file_notes"] = file_notes_merged
+
+        for scalar_key in ("tier", "commit_type", "summary", "why", "compat", "rollback"):
+            for item in reversed(items):
+                val = item.get(scalar_key)
+                if val:
+                    merged[scalar_key] = val
+                    break
+
+        files_acc: List[str] = []
+        seen_files: set[str] = set()
+        for item in items:
+            for f in (item.get("files") or []):
+                if f and f not in seen_files:
+                    seen_files.add(f)
+                    files_acc.append(f)
+        if files_acc:
+            merged["files"] = files_acc
+        return merged
+
+    @staticmethod
+    def _build_root_causes_from_args(
+        clean_summary: str,
+        *,
+        root_causes: Optional[List[Dict[str, Any]]] = None,
+        problem: Optional[str] = None,
+        cause: Optional[str] = None,
+        solution: Optional[str] = None,
+        tradeoff: Optional[str] = None,
+        why: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        items: List[Dict[str, Any]] = [dict(x) for x in (root_causes or []) if isinstance(x, dict)]
+        has_structured = any(
+            x and str(x).strip()
+            for x in (problem, cause, solution, tradeoff)
+        )
+        if has_structured:
+            fix_text = (solution or "").strip() or (why or "").strip() or clean_summary
+            entry: Dict[str, Any] = {
+                "title": clean_summary,
+                "symptom": (problem or "").strip() or (why or "").strip() or clean_summary,
+                "cause": (cause or "").strip() or (why or "").strip() or (problem or "").strip() or clean_summary,
+                "fixes": [fix_text],
+            }
+            if tradeoff and tradeoff.strip():
+                entry["tradeoff"] = tradeoff.strip()
+            items.append(entry)
+        elif not items and why and why.strip():
+            items.append({
+                "title": clean_summary,
+                "symptom": why.strip(),
+                "cause": why.strip(),
+                "fixes": [clean_summary],
+                **({"tradeoff": tradeoff.strip()} if tradeoff and tradeoff.strip() else {}),
+            })
+        return items or None
+
+    @staticmethod
+    def _infer_commit_type(
+        clean_summary: str,
+        change_info: Dict[str, Any],
+        explicit_type: Optional[str] = None,
+        *,
+        default_code_type: str = "feat",
+    ) -> str:
+        if explicit_type:
+            ct = explicit_type.strip().lower()
+            if ct not in VALID_COMMIT_TYPES:
+                raise ValueError(f"unsupported commit type {explicit_type!r}; choose from {sorted(VALID_COMMIT_TYPES)}")
+            return ct
+        first_line = clean_summary.splitlines()[0].strip() if clean_summary else ""
+        m = re.match(r"^([a-zA-Z]+)(?:\([^\)]+\))?!?:", first_line)
+        if m:
+            ct = m.group(1).lower()
+            return ct
+        non_meta = [f[1] for f in change_info.get("non_meta_files", [])]
+        if non_meta:
+            if all(p.startswith("tests/") or pathlib.PurePosixPath(p).name.startswith("test_") for p in non_meta):
+                return "test"
+            if all(p.endswith(".md") or p.startswith("docs/") for p in non_meta):
+                return "docs"
+            if all(p.startswith(".github/") for p in non_meta):
+                return "ci"
+            if all(
+                p in (".gitignore", ".dockerignore", "pytest.ini", "Makefile")
+                or p.endswith((".toml", ".yaml", ".yml"))
+                for p in non_meta
+            ):
+                return "chore"
+        lowered = clean_summary.lower()
+        if any(k in lowered for k in ("fix", "bug", "repair", "修复", "修正", "补丁")):
+            return "fix"
+        if any(k in lowered for k in ("refactor", "cleanup", "重构", "简化", "整理")):
+            return "refactor"
+        if any(k in lowered for k in ("perf", "optimi", "性能", "加速", "优化")):
+            return "perf"
+        if any(k in lowered for k in ("revert", "回滚", "回退")):
+            return "revert"
+        return default_code_type
+
+    @staticmethod
+    def _resolve_commit_tier(
+        commit_type: str,
+        header_line: str,
+        requested_tier: Optional[str] = None,
+        *,
+        default_tier: str = "auto",
+        has_full_args: bool = False,
+    ) -> str:
+        req = (requested_tier or default_tier or "auto").strip().lower()
+        if req in ("1", "compact", "tier1"):
+            return "compact"
+        if req in ("2", "full", "tier2"):
+            return "full"
+        if req != "auto":
+            raise ValueError(f"unsupported commit tier {requested_tier!r}; use auto, compact, or full")
+        prefix_part = header_line.split(":", 1)[0]
+        if (
+            commit_type.lower() in FULL_COMMIT_TYPES
+            or "!" in prefix_part
+            or TIER2_SUBJECT_TAG_RE.search(header_line)
+            or has_full_args
+        ):
+            return "full"
+        return "compact"
+
+    @staticmethod
+    def _format_compact_commit_body(
+        clean_summary: str,
+        change_info: Dict[str, Any],
+        *,
+        why: Optional[str] = None,
+        file_notes: Optional[Dict[str, str]] = None,
+        verifications: Optional[List[str]] = None,
+        risks: Optional[List[str]] = None,
+        compat: Optional[str] = None,
+        rollback: Optional[str] = None,
+        open_issues: Optional[List[Dict[str, Any]]] = None,
+        resolved_issues: Optional[List[Dict[str, Any]]] = None,
+        trace_trailer: bool = True,
+    ) -> List[str]:
+        reason_text = (why or "").strip() or clean_summary
+        file_count = len(change_info.get("non_meta_files", [])) or len(change_info.get("all_files", []))
+        lines = [
+            "",
+            f"变更动机：{reason_text}",
+            "",
+            f"改动范围（{file_count} 个文件）：",
+        ]
+        details = Store._format_chinese_change_details(change_info.get("all_files", []), file_notes)
+        for item in details:
+            lines.append(item)
+        if change_info.get("stat_summary"):
+            lines.append(f"- 变动统计：{change_info['stat_summary']}")
+
+        clean_verifications = [v.strip() for v in (verifications or []) if v and v.strip()]
+        if clean_verifications:
+            lines.append("")
+            lines.append("验证记录：")
+            for v in clean_verifications:
+                lines.append(f"- {v}")
+
+        extras: List[str] = []
+        clean_risks = [r.strip() for r in (risks or []) if r and r.strip()]
+        if clean_risks:
+            extras.append("风险提示：" + "；".join(clean_risks))
+        if compat and compat.strip():
+            extras.append(f"兼容性：{compat.strip()}")
+        if rollback and rollback.strip():
+            extras.append(f"回滚方式：{rollback.strip()}")
+        if extras:
+            lines.append("")
+            lines.extend(extras)
+
+        issue_refs: List[str] = []
+        for iss in (resolved_issues or []):
+            issue_refs.append(f"已解决 `{iss.get('id')}`: {iss.get('text', '')}".strip())
+        for iss in (open_issues or []):
+            issue_refs.append(f"待办 `{iss.get('id')}`: {iss.get('text', '')}".strip())
+        if issue_refs:
+            lines.append("")
+            lines.append("关联事项：")
+            for ref in issue_refs:
+                lines.append(f"- {ref}")
+
+        if trace_trailer:
+            lines.append("")
+            lines.append(f"Baton-Trace: {Store.BATON_NOTES_REF}")
+        return lines
+
+    def _build_commit_subject_and_body(
+        self,
+        *,
+        summary: Optional[str],
+        change_info: Dict[str, Any],
+        status: Dict[str, Any],
+        commit_type: Optional[str] = None,
+        requested_tier: Optional[str] = None,
+        default_tier: str = "auto",
+        why: Optional[str] = None,
+        problem: Optional[str] = None,
+        cause: Optional[str] = None,
+        solution: Optional[str] = None,
+        tradeoff: Optional[str] = None,
+        root_causes: Optional[List[Dict[str, Any]]] = None,
+        release_notes: Optional[List[str]] = None,
+        file_notes: Optional[Dict[str, str]] = None,
+        verifications: Optional[List[str]] = None,
+        risks: Optional[List[str]] = None,
+        compat: Optional[str] = None,
+        rollback: Optional[str] = None,
+        issues: Optional[List[Dict[str, str]]] = None,
+        trace_trailer: bool = True,
+    ) -> Tuple[str, str, str, str]:
+        open_issues = status.get("open_issues", [])
+        resolved_in_args = [i for i in (issues or []) if i.get("status") == "resolved"]
+        tag = "[TODO]" if open_issues else "[DONE]"
+
+        top_scopes = change_info.get("top_scopes") or ["core"]
+        clean_summary = (summary or "").strip() or "Update project state"
+        subject_line = clean_summary.splitlines()[0].strip()
+
+        resolved_type = self._infer_commit_type(
+            clean_summary,
+            change_info,
+            commit_type,
+            default_code_type="feat" if default_tier == "full" else "fix",
+        )
+        if re.match(r"^[a-zA-Z]+(\([^\)]+\))?!?:", subject_line):
+            base_subject = clean_summary
+            if commit_type:
+                m_head = re.match(r"^[a-zA-Z]+(\([^\)]+\))?(!?:.*)$", subject_line, re.S)
+                if m_head:
+                    scope_part = m_head.group(1) or f"({top_scopes[0] if top_scopes else 'core'})"
+                    base_subject = f"{resolved_type}{scope_part}{clean_summary[m_head.start(2):]}"
+            if "[DONE]" not in subject_line and "[TODO]" not in subject_line:
+                subject = f"{base_subject} {tag}"
+            else:
+                subject = base_subject
+        else:
+            primary_scope = top_scopes[0] if top_scopes else "core"
+            if "[DONE]" not in subject_line and "[TODO]" not in subject_line:
+                subject = f"{resolved_type}({primary_scope}): {clean_summary} {tag}"
+            else:
+                subject = f"{resolved_type}({primary_scope}): {clean_summary}"
+
+        header_first = subject.splitlines()[0]
+        has_full_args = any([
+            root_causes, problem, cause, solution, tradeoff,
+            release_notes, compat, risks, rollback,
+        ])
+        tier = self._resolve_commit_tier(
+            resolved_type,
+            header_first,
+            requested_tier,
+            default_tier=default_tier,
+            has_full_args=has_full_args,
+        )
+
+        if tier == "compact":
+            lines = [subject]
+            lines.extend(
+                self._format_compact_commit_body(
+                    clean_summary,
+                    change_info,
+                    why=why,
+                    file_notes=file_notes,
+                    verifications=verifications,
+                    risks=risks,
+                    compat=compat,
+                    rollback=rollback,
+                    open_issues=open_issues,
+                    resolved_issues=resolved_in_args,
+                    trace_trailer=trace_trailer,
+                )
+            )
+            return tier, resolved_type, subject, "\n".join(lines).strip("\n") + "\n"
+
+        merged_root_causes = self._build_root_causes_from_args(
+            clean_summary,
+            root_causes=root_causes,
+            problem=problem,
+            cause=cause,
+            solution=solution,
+            tradeoff=tradeoff,
+            why=why,
+        )
+        body_lines = [subject]
+        body_lines.extend(self._format_change_summary(clean_summary, change_info))
+        body_lines.extend(self._format_root_causes(merged_root_causes))
+        body_lines.extend(self._format_release_notes(release_notes))
+        body_lines.extend(self._format_implementation_and_verification(change_info, file_notes, verifications))
+        todo_issues = list(open_issues)
+        for resolved in resolved_in_args:
+            todo_issues.append({
+                "id": resolved.get("id"),
+                "text": f"已完成：{resolved.get('text')} {tag}",
+            })
+        body_lines.extend(self._format_risk_rollback_todos(todo_issues, risks, rollback, compat=compat))
+        if trace_trailer:
+            body_lines.extend(["", f"Baton-Trace: {self.BATON_NOTES_REF}"])
+        return tier, resolved_type, subject, "\n".join(body_lines).strip("\n") + "\n"
+
+    def _session_event_for_id(self, project: pathlib.Path, session_id: str) -> Optional[Dict[str, Any]]:
+        """Look up the latest project event matching `session_id` (preferring one carrying files)."""
+        ev_path = project / ".agent-baton" / "events.jsonl"
+        rows = [
+            x for x in self.read_jsonl(ev_path)
+            if "_malformed" not in x and x.get("session_id") == session_id
+        ]
+        if not rows:
+            return None
+        with_files = [x for x in rows if x.get("files")]
+        return with_files[-1] if with_files else rows[-1]
+
+    def _collect_commit_context(
+        self,
+        project: pathlib.Path,
+        *,
+        lease_id: Optional[str] = None,
+        status: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Collect active leases, checkpoints, and open issues for `--from-context`."""
+        project = self.project_root(project)
+        st = status or self.project_status(project)
+        active_leases = [l for l in (st.get("active_leases") or []) if isinstance(l, dict)]
+        matched_leases = [l for l in active_leases if not lease_id or l.get("session_id") == lease_id]
+        if not matched_leases and lease_id:
+            ev = self._session_event_for_id(project, lease_id)
+            if ev:
+                matched_leases = [ev]
+
+        lease_summaries = [str(l.get("summary") or "").strip() for l in matched_leases if str(l.get("summary") or "").strip()]
+        lease_files: List[str] = []
+        lease_ids: List[str] = []
+        for l in matched_leases:
+            sid = str(l.get("session_id") or "").strip()
+            if sid and sid not in lease_ids:
+                lease_ids.append(sid)
+            for f in (l.get("files") or []):
+                sf = str(f).strip()
+                if sf and sf not in lease_files:
+                    lease_files.append(sf)
+
+        git_env = self._git_env()
+        _has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=10)
+        chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=10)
+        cp_refs = [c.get("ref") or c.get("sha") for c in chain if c.get("ref") or c.get("sha")]
+        cp_reasons = [str(c.get("summary") or "").strip() for c in chain if str(c.get("summary") or "").strip()]
+        recent_resolved = [
+            f"{i.get('id')}: {i.get('text')}"
+            for i in (st.get("recently_resolved") or [])[:5]
+            if isinstance(i, dict)
+        ]
+        return {
+            "summary_hint": lease_summaries[-1] if lease_summaries else (cp_reasons[-1] if cp_reasons else None),
+            "why_hint": "；".join(dict.fromkeys(lease_summaries + cp_reasons[-2:])) if (lease_summaries or cp_reasons) else None,
+            "lease_ids": lease_ids,
+            "lease_files": lease_files,
+            "checkpoints": cp_refs,
+            "open_issues": st.get("open_issues") or [],
+            "recently_resolved": recent_resolved,
+        }
+
+    def _consume_active_checkpoints_after_commit(
+        self,
+        project: pathlib.Path,
+        branch: str,
+        git_env: Dict[str, str],
+        timeout: int = 10,
+    ) -> None:
+        """Advance/clear branch latest checkpoint pointer cleanly once changes are committed."""
+        latest_ref = self._latest_ref_for_branch(branch)
+        subprocess.run(
+            ["git", "-C", str(project), "update-ref", "-d", latest_ref],
+            capture_output=True, env=git_env, timeout=timeout,
+        )
+
+    def _is_head_pushed(self, project: pathlib.Path, branch: str, git_env: Dict[str, str], timeout: int = 10) -> bool:
+        """Return True if HEAD is already present on any remote tracking branch."""
+        if subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, env=git_env, timeout=timeout,
+        ).returncode != 0:
+            return False
+        unpushed = subprocess.run(
+            ["git", "-C", str(project), "log", "HEAD", "--not", "--remotes", "--oneline", "-n", "1"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if unpushed.returncode == 0:
+            return not bool(unpushed.stdout.strip())
+        upstream = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", "@{u}"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if upstream.returncode == 0 and upstream.stdout.strip():
+            is_anc = subprocess.run(
+                ["git", "-C", str(project), "merge-base", "--is-ancestor", "HEAD", upstream.stdout.strip()],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+            return is_anc.returncode == 0
+        return False
+
+    def _resolve_stage_targets(
+        self,
+        project: pathlib.Path,
+        *,
+        files: Optional[List[str]] = None,
+        lease_id: Optional[str] = None,
+        status: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        targets: List[str] = []
+        seen: set[str] = set()
+        for f in (files or []):
+            norm = str(f).strip()
+            if norm and norm not in seen and norm not in BATON_META_PATHS:
+                seen.add(norm)
+                targets.append(norm)
+        if lease_id:
+            ev = self._session_event_for_id(project, lease_id)
+            if not ev:
+                raise ValueError(f"lease session not found for {project}: {lease_id}")
+            for f in (ev.get("files") or []):
+                norm = str(f).strip()
+                if norm and norm not in seen and norm not in BATON_META_PATHS:
+                    seen.add(norm)
+                    targets.append(norm)
+            if not targets and not files:
+                raise ValueError(f"lease {lease_id!r} has no recorded files; pass --file or --all")
+        return targets
+
+    def commit(
+        self,
+        project: pathlib.Path,
+        *,
+        tool: str = "agent",
+        summary: Optional[str] = None,
+        commit_type: Optional[str] = None,
+        tier: str = "auto",
+        why: Optional[str] = None,
+        problem: Optional[str] = None,
+        cause: Optional[str] = None,
+        solution: Optional[str] = None,
+        tradeoff: Optional[str] = None,
+        root_causes: Optional[List[Dict[str, Any]]] = None,
+        release_notes: Optional[List[str]] = None,
+        file_notes: Optional[Dict[str, str]] = None,
+        verifications: Optional[List[str]] = None,
+        risks: Optional[List[str]] = None,
+        compat: Optional[str] = None,
+        rollback: Optional[str] = None,
+        issues: Optional[List[Dict[str, str]]] = None,
+        files: Optional[List[str]] = None,
+        lease_id: Optional[str] = None,
+        stage_all: bool = False,
+        from_context: bool = False,
+        dry_run: bool = False,
+        strict_hooks: bool = False,
+        allow_placeholders: bool = False,
+        timeout: int = 30,
+    ) -> Dict[str, Any]:
+        """Create an atomic, tiered commit with provenance note and checkpoint rollover."""
+        project = self.project_root(project)
+        if release_notes:
+            for rn in release_notes:
+                if rn:
+                    validate_release_note(rn)
+
+        hook_warning = self._check_project_hooks_sync(project, strict=strict_hooks)
+        self.write_project_view(project)
+        status = self.project_status(project)
+        git_env = self._git_env()
+        _has_head, _head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+
+        ctx: Dict[str, Any] = {}
+        if from_context or lease_id:
+            ctx = self._collect_commit_context(project, lease_id=lease_id, status=status)
+            if from_context:
+                if not summary:
+                    summary = ctx.get("summary_hint")
+                if not why:
+                    why = ctx.get("why_hint")
+
+        if not (summary or "").strip():
+            raise ValueError("commit requires --summary (or --from-context with an active lease/checkpoint summary)")
+
+        pre_staged_res = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-only"],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
+        pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
+
+        target_files = self._resolve_stage_targets(project, files=files, lease_id=lease_id, status=status)
+        if target_files and stage_all:
+            raise ValueError("cannot combine --all with --file or --lease")
+
+        other_pre_staged = [p for p in pre_staged if target_files and p not in set(target_files)]
+        use_only_mode = bool(target_files and other_pre_staged)
+        pathspecs = target_files if use_only_mode else None
+
+        try:
+            if stage_all:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A"],
+                    capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+                )
+                if add_res.returncode != 0:
+                    raise RuntimeError(f"git add -A failed: {add_res.stderr.strip()}")
+            elif target_files:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A", "--", *target_files],
+                    capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+                )
+                if add_res.returncode != 0:
+                    raise RuntimeError(f"git add -- files failed: {add_res.stderr.strip()}")
+            elif not pre_staged:
+                raise ValueError("nothing staged to commit; stage files first or pass --file, --lease, or --all")
+
+            unstaged_sensitive = self.filter_staged_sensitive_files(project, git_env, timeout=timeout, pathspecs=pathspecs)
+            self._unstage_baton_meta(project, git_env, timeout=timeout)
+
+            secret_hit = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout, pathspecs=pathspecs)
+            if secret_hit:
+                rule_name, redacted, filepath = secret_hit
+                raise ValueError(
+                    f"SECURITY ALERT: Commit aborted. Detected potential secret ({rule_name}: `{redacted}`) in `{filepath}`."
+                )
+
+            diff_cmd = ["git", "-C", str(project), "diff", "--cached", "--quiet"]
+            if pathspecs:
+                diff_cmd.extend(["--", *pathspecs])
+            if subprocess.run(diff_cmd, capture_output=True, env=git_env, timeout=timeout).returncode == 0:
+                raise ValueError("no non-sensitive staged changes remain to commit")
+
+            change_info = self._extract_git_changes(project, git_env, timeout=timeout, pathspecs=pathspecs)
+            eff_type = self._infer_commit_type(
+                summary.strip(),
+                change_info,
+                commit_type,
+                default_code_type="fix",
+            )
+            eff_tier = self._resolve_commit_tier(
+                eff_type,
+                summary.splitlines()[0].strip(),
+                tier,
+                default_tier="auto",
+                has_full_args=any([root_causes, problem, cause, solution, tradeoff, release_notes, compat, risks, rollback]),
+            )
+
+            eff_release_notes = list(release_notes or [])
+            eff_verifications = list(verifications or [])
+            eff_risks = list(risks or [])
+            eff_compat = compat
+            if eff_tier == "full" and not allow_placeholders:
+                missing_fields: List[str] = []
+                if not any([root_causes, problem, cause, solution, why]):
+                    missing_fields.append("--why 或 --problem/--cause/--solution 或 --root-cause")
+                if not [n for n in eff_release_notes if n and n.strip()]:
+                    missing_fields.append("--release-note")
+                if not [v for v in eff_verifications if v and v.strip()]:
+                    missing_fields.append("--verification")
+                if missing_fields:
+                    raise ValueError(
+                        "Tier 2 formal commit requires complete fields (pass --tier compact for internal fix/refactor/docs/test commits, or supply): "
+                        + ", ".join(missing_fields)
+                    )
+                if not eff_risks:
+                    eff_risks = ["影响范围局限在本次已验证文件，异常可通过回滚指令恢复。"]
+                if not eff_compat:
+                    eff_compat = "兼容既有命令行、配置与数据格式。"
+
+            resolved_tier, resolved_type, subject, commit_msg = self._build_commit_subject_and_body(
+                summary=summary,
+                change_info=change_info,
+                status=status,
+                commit_type=eff_type,
+                requested_tier=eff_tier,
+                default_tier="auto",
+                why=why,
+                problem=problem,
+                cause=cause,
+                solution=solution,
+                tradeoff=tradeoff,
+                root_causes=root_causes,
+                release_notes=eff_release_notes,
+                file_notes=file_notes,
+                verifications=eff_verifications,
+                risks=eff_risks,
+                compat=eff_compat,
+                rollback=rollback,
+                issues=issues,
+                trace_trailer=True,
+            )
+
+            if dry_run:
+                self._reset_and_restore_staged(
+                    project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree,
+                )
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "project": str(project),
+                    "branch": branch,
+                    "tier": resolved_tier,
+                    "commit_type": resolved_type,
+                    "subject": subject.splitlines()[0],
+                    "message": commit_msg,
+                    "files": [f[1] for f in change_info.get("non_meta_files", [])],
+                    "unstaged_sensitive": unstaged_sensitive,
+                    **({"hook_warning": hook_warning} if hook_warning else {}),
+                }
+
+            commit_cmd = ["git", "-C", str(project), "commit"]
+            if use_only_mode:
+                commit_cmd.append("--only")
+            commit_cmd.extend(["-m", commit_msg])
+            if use_only_mode and pathspecs:
+                commit_cmd.extend(["--", *pathspecs])
+
+            commit_res = subprocess.run(
+                commit_cmd,
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+            if commit_res.returncode != 0:
+                err_txt = (commit_res.stderr or commit_res.stdout or "git commit failed").strip()
+                raise RuntimeError(f"git commit failed: {err_txt}")
+
+            head_res = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            full_head_res = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "HEAD"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            commit_short = head_res.stdout.strip()
+            commit_full = full_head_res.stdout.strip()
+
+            committed_files = [f[1] for f in change_info.get("non_meta_files", [])]
+            note_payload: Dict[str, Any] = {
+                "schema": 1,
+                "commit": commit_full,
+                "branch": branch,
+                "tier": resolved_tier,
+                "commit_type": resolved_type,
+                "summary": summary.strip(),
+                "files": committed_files,
+                "recorded_at": now_utc(),
+            }
+            if why and why.strip():
+                note_payload["why"] = why.strip()
+            if eff_verifications:
+                note_payload["verifications"] = [v for v in eff_verifications if v.strip()]
+            if eff_release_notes:
+                note_payload["release_notes"] = [n for n in eff_release_notes if n.strip()]
+            if file_notes:
+                note_payload["file_notes"] = dict(file_notes)
+            if eff_risks:
+                note_payload["risks"] = eff_risks
+            if rollback and rollback.strip():
+                note_payload["rollback"] = rollback.strip()
+            if issues:
+                note_payload["issues"] = issues
+            if ctx.get("checkpoints"):
+                note_payload["checkpoints"] = ctx["checkpoints"]
+            if ctx.get("lease_ids"):
+                note_payload["lease_ids"] = ctx["lease_ids"]
+            note_written = self._write_baton_note(project, commit_full, note_payload, timeout=timeout)
+
+            if not use_only_mode:
+                self._consume_active_checkpoints_after_commit(project, branch, git_env, timeout=timeout)
+
+            self.append_project_event(project, {
+                "schema": 2,
+                "kind": "commit",
+                "id": str(uuid.uuid4()),
+                "ts": now_utc(),
+                "tool": canon_tool_name(tool) or "agent",
+                "summary": f"{resolved_type}({resolved_tier}): {subject.splitlines()[0]}"[:MAX_FIELD],
+                "private": False,
+                "files": committed_files[:50],
+                "commit": commit_short,
+                "tier": resolved_tier,
+                "issues": [],
+            })
+            self.write_project_view(project)
+            return {
+                "ok": True,
+                "committed": True,
+                "project": str(project),
+                "branch": branch,
+                "commit": commit_short,
+                "commit_sha": commit_full,
+                "tier": resolved_tier,
+                "commit_type": resolved_type,
+                "subject": subject.splitlines()[0],
+                "files": committed_files,
+                "note_written": note_written,
+                "unstaged_sensitive": unstaged_sensitive,
+                **({"hook_warning": hook_warning} if hook_warning else {}),
+            }
+        except Exception:
+            self._reset_and_restore_staged(
+                project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree,
+            )
+            raise
+
+    def amend(
+        self,
+        project: pathlib.Path,
+        *,
+        tool: str = "agent",
+        summary: Optional[str] = None,
+        commit_type: Optional[str] = None,
+        tier: Optional[str] = None,
+        why: Optional[str] = None,
+        problem: Optional[str] = None,
+        cause: Optional[str] = None,
+        solution: Optional[str] = None,
+        tradeoff: Optional[str] = None,
+        root_causes: Optional[List[Dict[str, Any]]] = None,
+        release_notes: Optional[List[str]] = None,
+        file_notes: Optional[Dict[str, str]] = None,
+        verifications: Optional[List[str]] = None,
+        risks: Optional[List[str]] = None,
+        compat: Optional[str] = None,
+        rollback: Optional[str] = None,
+        issues: Optional[List[Dict[str, str]]] = None,
+        files: Optional[List[str]] = None,
+        lease_id: Optional[str] = None,
+        stage_all: bool = False,
+        dry_run: bool = False,
+        strict_hooks: bool = False,
+        timeout: int = 30,
+    ) -> Dict[str, Any]:
+        """Safely amend the latest unpushed HEAD commit while preserving and merging Baton metadata."""
+        project = self.project_root(project)
+        if release_notes:
+            for rn in release_notes:
+                if rn:
+                    validate_release_note(rn)
+
+        hook_warning = self._check_project_hooks_sync(project, strict=strict_hooks)
+        self.write_project_view(project)
+        status = self.project_status(project)
+        git_env = self._git_env()
+        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+        if not has_head or not head_sha:
+            raise ValueError("cannot amend: repository has no commits yet")
+        if self._is_head_pushed(project, branch, git_env, timeout=timeout):
+            raise ValueError("refusing to amend HEAD because it is already pushed to a remote; create a new commit instead")
+
+        parent_res = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", "HEAD~1"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        base_rev = parent_res.stdout.strip() if parent_res.returncode == 0 else self._empty_tree_sha(project, git_env, timeout=timeout)
+
+        existing_msg_res = subprocess.run(
+            ["git", "-C", str(project), "log", "-1", "--pretty=%B", "HEAD"],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        existing_msg = existing_msg_res.stdout.strip()
+        existing_note = self._read_baton_note(project, head_sha, timeout=timeout) or {}
+
+        pre_staged_res = subprocess.run(
+            ["git", "-C", str(project), "-c", "core.quotePath=false", "diff", "--cached", "--name-only"],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
+        pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
+        target_files = self._resolve_stage_targets(project, files=files, lease_id=lease_id, status=status)
+        if target_files and stage_all:
+            raise ValueError("cannot combine --all with --file or --lease")
+
+        try:
+            if stage_all:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A"],
+                    capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+                )
+                if add_res.returncode != 0:
+                    raise RuntimeError(f"git add -A failed: {add_res.stderr.strip()}")
+            elif target_files:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A", "--", *target_files],
+                    capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+                )
+                if add_res.returncode != 0:
+                    raise RuntimeError(f"git add -- files failed: {add_res.stderr.strip()}")
+
+            unstaged_sensitive = self.filter_staged_sensitive_files(project, git_env, timeout=timeout, base_rev=base_rev)
+            self._unstage_baton_meta(project, git_env, timeout=timeout)
+            secret_hit = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout, base_rev=base_rev)
+            if secret_hit:
+                rule_name, redacted, filepath = secret_hit
+                raise ValueError(
+                    f"SECURITY ALERT: Amend aborted. Detected potential secret ({rule_name}: `{redacted}`) in `{filepath}`."
+                )
+
+            idx_tree_res = subprocess.run(
+                ["git", "-C", str(project), "write-tree"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            new_tree = idx_tree_res.stdout.strip() if idx_tree_res.returncode == 0 else "HEAD"
+            change_info = self._extract_git_changes(
+                project, git_env, timeout=timeout, base_tree=base_rev, new_tree=new_tree,
+            )
+
+            eff_summary = (summary or "").strip() or str(existing_note.get("summary") or "").strip()
+            has_overrides = any([
+                summary, commit_type, tier, why, problem, cause, solution, tradeoff,
+                root_causes, release_notes, file_notes, verifications, risks, compat, rollback, issues,
+            ])
+
+            merged_file_notes = dict(existing_note.get("file_notes") or {})
+            if file_notes:
+                merged_file_notes.update(file_notes)
+            merged_verifications = verifications if verifications is not None else existing_note.get("verifications")
+            merged_release_notes = release_notes if release_notes is not None else existing_note.get("release_notes")
+            merged_risks = risks if risks is not None else existing_note.get("risks")
+            merged_compat = compat if compat is not None else existing_note.get("compat")
+            merged_rollback = rollback if rollback is not None else existing_note.get("rollback")
+            merged_why = why if why is not None else existing_note.get("why")
+            merged_issues = issues if issues is not None else existing_note.get("issues")
+
+            if has_overrides or existing_note:
+                if not eff_summary:
+                    first_existing = existing_msg.splitlines()[0] if existing_msg else "Update project state"
+                    m_subj = re.match(r"^[a-zA-Z]+(?:\([^\)]+\))?!?:\s*(.+)$", first_existing)
+                    eff_summary = (m_subj.group(1) if m_subj else first_existing).replace("[DONE]", "").replace("[TODO]", "").strip()
+                resolved_tier, resolved_type, subject, new_msg = self._build_commit_subject_and_body(
+                    summary=eff_summary,
+                    change_info=change_info,
+                    status=status,
+                    commit_type=commit_type or existing_note.get("commit_type"),
+                    requested_tier=tier or existing_note.get("tier") or "auto",
+                    default_tier="auto",
+                    why=merged_why,
+                    problem=problem,
+                    cause=cause,
+                    solution=solution,
+                    tradeoff=tradeoff,
+                    root_causes=root_causes,
+                    release_notes=merged_release_notes,
+                    file_notes=merged_file_notes or None,
+                    verifications=merged_verifications,
+                    risks=merged_risks,
+                    compat=merged_compat,
+                    rollback=merged_rollback,
+                    issues=merged_issues,
+                    trace_trailer=True,
+                )
+            else:
+                resolved_tier = "custom"
+                resolved_type = "amend"
+                subject = existing_msg.splitlines()[0] if existing_msg else "Update project state"
+                new_msg = existing_msg + "\n"
+
+            if dry_run:
+                self._reset_and_restore_staged(
+                    project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree,
+                )
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "project": str(project),
+                    "branch": branch,
+                    "previous_commit": head_sha[:7],
+                    "tier": resolved_tier,
+                    "commit_type": resolved_type,
+                    "subject": subject.splitlines()[0],
+                    "message": new_msg,
+                    "files": [f[1] for f in change_info.get("non_meta_files", [])],
+                    "unstaged_sensitive": unstaged_sensitive,
+                    **({"hook_warning": hook_warning} if hook_warning else {}),
+                }
+
+            cur_chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
+            undo_ref = self._save_undo_snapshot(
+                project,
+                f"amend:{head_sha[:7]}",
+                branch,
+                head_sha,
+                cur_chain[-1]["sha"] if cur_chain else None,
+                git_env,
+                timeout=timeout,
+            )
+
+            amend_res = subprocess.run(
+                ["git", "-C", str(project), "commit", "--amend", "-m", new_msg],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+            if amend_res.returncode != 0:
+                err_txt = (amend_res.stderr or amend_res.stdout or "git commit --amend failed").strip()
+                raise RuntimeError(f"git commit --amend failed: {err_txt}")
+
+            new_head_res = subprocess.run(
+                ["git", "-C", str(project), "rev-parse", "HEAD"],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
+            new_full = new_head_res.stdout.strip()
+            new_short = new_full[:7]
+
+            committed_files = [f[1] for f in change_info.get("non_meta_files", [])]
+            new_note = self._merge_note_dicts([
+                existing_note,
+                {
+                    "schema": 1,
+                    "commit": new_full,
+                    "branch": branch,
+                    "tier": resolved_tier,
+                    "commit_type": resolved_type,
+                    "summary": eff_summary,
+                    "why": merged_why,
+                    "files": committed_files,
+                    "file_notes": merged_file_notes or None,
+                    "verifications": merged_verifications,
+                    "release_notes": merged_release_notes,
+                    "risks": merged_risks,
+                    "compat": merged_compat,
+                    "rollback": merged_rollback,
+                    "issues": merged_issues,
+                    "superseded_commits": [head_sha],
+                    "recorded_at": now_utc(),
+                },
+            ])
+            note_written = self._write_baton_note(project, new_full, new_note, timeout=timeout)
+            self._consume_active_checkpoints_after_commit(project, branch, git_env, timeout=timeout)
+
+            self.append_project_event(project, {
+                "schema": 2,
+                "kind": "amend",
+                "id": str(uuid.uuid4()),
+                "ts": now_utc(),
+                "tool": canon_tool_name(tool) or "agent",
+                "summary": f"amend {head_sha[:7]} -> {new_short}: {subject.splitlines()[0]}"[:MAX_FIELD],
+                "private": False,
+                "files": committed_files[:50],
+                "commit": new_short,
+                "previous_commit": head_sha[:7],
+                "undo_ref": undo_ref,
+                "issues": [],
+            })
+            self.write_project_view(project)
+            return {
+                "ok": True,
+                "amended": True,
+                "project": str(project),
+                "branch": branch,
+                "previous_commit": head_sha[:7],
+                "commit": new_short,
+                "commit_sha": new_full,
+                "tier": resolved_tier,
+                "commit_type": resolved_type,
+                "subject": subject.splitlines()[0],
+                "files": committed_files,
+                "note_written": note_written,
+                "undo_ref": undo_ref,
+                "unstaged_sensitive": unstaged_sensitive,
+                **({"hook_warning": hook_warning} if hook_warning else {}),
+            }
+        except Exception:
+            self._reset_and_restore_staged(
+                project, git_env, pre_staged, timeout=timeout, pre_index_tree=pre_index_tree,
+            )
+            raise
+
+    def trace(
+        self,
+        project: pathlib.Path,
+        *,
+        ref: str = "HEAD",
+        limit: int = 10,
+        timeout: int = 15,
+    ) -> Dict[str, Any]:
+        """Inspect commit provenance from `refs/notes/baton` alongside active checkpoint and undo refs."""
+        project = self.project_root(project)
+        git_env = self._git_env()
+        _has_head, _head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+
+        log_res = subprocess.run(
+            ["git", "-C", str(project), "log", f"-n{max(1, int(limit))}", "--pretty=format:%H\t%h\t%cI\t%s", ref],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        commits: List[Dict[str, Any]] = []
+        if log_res.returncode == 0:
+            for line in log_res.stdout.splitlines():
+                parts = line.split("\t", 3)
+                if len(parts) != 4:
+                    continue
+                full_sha, short_sha, committed_at, subj = parts
+                note = self._read_baton_note(project, full_sha, timeout=timeout)
+                commits.append({
+                    "sha": full_sha,
+                    "short_sha": short_sha,
+                    "committed_at": committed_at,
+                    "subject": subj,
+                    "has_note": note is not None,
+                    "note": note,
+                })
+
+        cp_data = self.list_checkpoints(project)
+        undo_res = subprocess.run(
+            [
+                "git", "-C", str(project), "for-each-ref", "--sort=-committerdate",
+                "--format=%(refname)\t%(objectname:short)\t%(subject)",
+                self.UNDO_REF_PREFIX,
+            ],
+            capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+        )
+        undo_refs: List[Dict[str, Any]] = []
+        if undo_res.returncode == 0:
+            for line in undo_res.stdout.splitlines():
+                parts = line.split("\t", 2)
+                if len(parts) >= 2:
+                    if parts[0].endswith("/latest"):
+                        continue
+                    undo_refs.append({
+                        "ref": parts[0],
+                        "sha": parts[1],
+                        "subject": parts[2] if len(parts) > 2 else "",
+                    })
+                if len(undo_refs) >= limit:
+                    break
+
+        return {
+            "project": str(project),
+            "branch": branch,
+            "ref": ref,
+            "commits": commits,
+            "checkpoints": (cp_data.get("checkpoints") or [])[:limit],
+            "undo_refs": undo_refs,
+        }
+
     def git_sync(
         self,
         project: pathlib.Path,
@@ -5293,6 +7125,19 @@ class Store:
         verifications: Optional[List[str]] = None,
         risks: Optional[List[str]] = None,
         rollback: Optional[str] = None,
+        *,
+        commit_type: Optional[str] = None,
+        tier: str = "full",
+        why: Optional[str] = None,
+        problem: Optional[str] = None,
+        cause: Optional[str] = None,
+        solution: Optional[str] = None,
+        tradeoff: Optional[str] = None,
+        compat: Optional[str] = None,
+        files: Optional[List[str]] = None,
+        lease_id: Optional[str] = None,
+        from_context: bool = False,
+        strict_hooks: bool = False,
     ) -> Dict[str, Any]:
         if scope not in ("all", "projection"):
             raise ValueError(f"unknown git_sync scope: {scope!r}")
@@ -5302,11 +7147,21 @@ class Store:
                     validate_release_note(rn)
         effective_squash = bool(squash) and not bool(no_squash)
         project = self.project_root(project)
+        hook_warning = None if scope == "projection" else self._check_project_hooks_sync(project, strict=strict_hooks)
         self.write_project_view(project)
 
         status = self.project_status(project)
         git_info = status.get("git", {})
         branch = git_info.get("branch") or ""
+
+        ctx: Dict[str, Any] = {}
+        if scope == "all" and (from_context or lease_id):
+            ctx = self._collect_commit_context(project, lease_id=lease_id, status=status)
+            if from_context:
+                if not summary:
+                    summary = ctx.get("summary_hint")
+                if not why:
+                    why = ctx.get("why_hint")
 
         result: Dict[str, Any] = {
             "project": str(project),
@@ -5317,20 +7172,20 @@ class Store:
             "push_error": None,
             "unstaged_sensitive": [],
         }
+        if hook_warning:
+            result["hook_warning"] = hook_warning
 
         if git_info.get("state") == "unknown":
             result["push_error"] = git_info.get("error", "unknown git state")
             return result
 
-        git_env = dict(
-            os.environ,
-            GIT_TERMINAL_PROMPT="0",
-            GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
-        )
+        git_env = self._git_env()
 
         pre_staged: List[str] = []
         pre_index_tree: Optional[str] = None
         orig_head_before_squash: Optional[str] = None
+        squashed_notes: List[Dict[str, Any]] = []
+        squashed_shas: List[str] = []
         if scope == "projection":
             return {
                 "project": str(project),
@@ -5349,7 +7204,9 @@ class Store:
         )
         pre_staged = [l.strip() for l in pre_staged_res.stdout.splitlines() if l.strip()]
         pre_index_tree = self._snapshot_index_tree(project, git_env, timeout=timeout)
-        if auto_stage:
+        target_files = self._resolve_stage_targets(project, files=files, lease_id=lease_id, status=status)
+
+        if auto_stage or target_files:
             if effective_squash:
                 head_before = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
                                              capture_output=True, text=True, env=git_env, timeout=timeout)
@@ -5366,24 +7223,20 @@ class Store:
                         upstream_sha = origin_res.stdout.strip()
 
                 wip_subject = re.compile(r"^(?:wip|checkpoint)(?:\([^)]*\))?!?:|^chore\(baton\):", re.I)
+                log_range = [f"{upstream_sha}..HEAD"] if upstream_sha else ["HEAD", "--not", "--remotes"]
+                allow_walk = True
                 if upstream_sha:
-                    # Only squash onto upstream_sha when upstream_sha is a strict ancestor of HEAD (not diverged)
                     anc_res = subprocess.run(
                         ["git", "-C", str(project), "merge-base", "--is-ancestor", upstream_sha, "HEAD"],
                         capture_output=True, env=git_env, timeout=timeout,
                     )
-                    if anc_res.returncode == 0:
-                        unpushed_log = subprocess.run(["git", "-C", str(project), "log", f"{upstream_sha}..HEAD", "--pretty=format:%s"],
-                                                      capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
-                        subjects = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
-                        if subjects and all(wip_subject.search(s) for s in subjects):
-                            rst = subprocess.run(["git", "-C", str(project), "reset", "--soft", upstream_sha],
-                                                 capture_output=True, env=git_env, timeout=timeout)
-                            if rst.returncode == 0 and saved_head:
-                                orig_head_before_squash = saved_head
-                else:
-                    local_log = subprocess.run(["git", "-C", str(project), "log", "HEAD", "--not", "--remotes", "--pretty=format:%H\t%s"],
-                                               capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+                    allow_walk = (anc_res.returncode == 0)
+
+                if allow_walk and saved_head:
+                    local_log = subprocess.run(
+                        ["git", "-C", str(project), "log", *log_range, "--pretty=format:%H\t%s"],
+                        capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+                    )
                     pairs = [l.split("\t", 1) for l in local_log.stdout.splitlines() if "\t" in l]
                     wip_tail: List[str] = []
                     for sha_v, subj_v in pairs:
@@ -5392,20 +7245,42 @@ class Store:
                         else:
                             break
                     if wip_tail:
-                        base_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", f"{wip_tail[-1]}~1"],
-                                                  capture_output=True, text=True, env=git_env, timeout=timeout)
-                        if base_res.returncode == 0 and base_res.stdout.strip():
-                            rst = subprocess.run(["git", "-C", str(project), "reset", "--soft", base_res.stdout.strip()],
-                                                 capture_output=True, env=git_env, timeout=timeout)
-                            if rst.returncode == 0 and saved_head:
+                        squashed_shas = list(wip_tail)
+                        squashed_notes = self._read_baton_notes_for_range(project, wip_tail, git_env, timeout=timeout)
+                        squash_target: Optional[str] = None
+                        if upstream_sha and len(wip_tail) == len(pairs):
+                            squash_target = upstream_sha
+                        else:
+                            base_res = subprocess.run(
+                                ["git", "-C", str(project), "rev-parse", "--verify", f"{wip_tail[-1]}~1"],
+                                capture_output=True, text=True, env=git_env, timeout=timeout,
+                            )
+                            if base_res.returncode == 0 and base_res.stdout.strip():
+                                squash_target = base_res.stdout.strip()
+                        if squash_target:
+                            rst = subprocess.run(
+                                ["git", "-C", str(project), "reset", "--soft", squash_target],
+                                capture_output=True, env=git_env, timeout=timeout,
+                            )
+                            if rst.returncode == 0:
                                 orig_head_before_squash = saved_head
-            add_res = subprocess.run(["git", "-C", str(project), "add", "-A"], capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+
+            if target_files:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A", "--", *target_files],
+                    capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+                )
+            else:
+                add_res = subprocess.run(
+                    ["git", "-C", str(project), "add", "-A"],
+                    capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+                )
             if add_res.returncode != 0:
                 self._reset_and_restore_staged(
                     project, git_env, pre_staged, timeout=timeout,
                     pre_index_tree=pre_index_tree, orig_head=orig_head_before_squash,
                 )
-                result["push_error"] = f"git add -A failed: {add_res.stderr.strip()}"
+                result["push_error"] = f"git add failed: {add_res.stderr.strip()}"
                 return result
 
         return self._git_sync_staged(
@@ -5414,6 +7289,10 @@ class Store:
             root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
             pre_staged=pre_staged, pre_index_tree=pre_index_tree, orig_head=orig_head_before_squash,
             verifications=verifications, risks=risks, rollback=rollback,
+            commit_type=commit_type, tier=tier, why=why, problem=problem, cause=cause,
+            solution=solution, tradeoff=tradeoff, compat=compat,
+            squashed_notes=squashed_notes, squashed_shas=squashed_shas, ctx=ctx,
+            pathspecs=target_files or None,
         )
 
     def _git_sync_staged(
@@ -5438,15 +7317,31 @@ class Store:
         verifications: Optional[List[str]] = None,
         risks: Optional[List[str]] = None,
         rollback: Optional[str] = None,
+        commit_type: Optional[str] = None,
+        tier: str = "full",
+        why: Optional[str] = None,
+        problem: Optional[str] = None,
+        cause: Optional[str] = None,
+        solution: Optional[str] = None,
+        tradeoff: Optional[str] = None,
+        compat: Optional[str] = None,
+        squashed_notes: Optional[List[Dict[str, Any]]] = None,
+        squashed_shas: Optional[List[str]] = None,
+        ctx: Optional[Dict[str, Any]] = None,
+        pathspecs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        other_pre_staged = [p for p in (pre_staged or []) if pathspecs and p not in set(pathspecs)]
+        use_only_mode = bool(pathspecs and other_pre_staged)
+        active_pathspecs = pathspecs if use_only_mode else None
+
         # Layer 1: Automatically filter out and unstage blacklisted sensitive files (.env, .claude, etc.)
-        unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout)
+        unstaged = self.filter_staged_sensitive_files(project, git_env, timeout=timeout, pathspecs=active_pathspecs)
         self._unstage_baton_meta(project, git_env, timeout=timeout)
         if unstaged:
             result["unstaged_sensitive"] = unstaged
 
         # Layer 2: Deep secret scanning on staged diff
-        secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout)
+        secret_violation = self.scan_staged_diff_for_secrets(project, git_env, timeout=timeout, pathspecs=active_pathspecs)
         if secret_violation:
             self._reset_and_restore_staged(
                 project, git_env, pre_staged or [], timeout=timeout,
@@ -5457,67 +7352,137 @@ class Store:
                                     "Staging area was reset; your previously staged files have been re-staged. Un-stage the secret and retry.")
             return result
 
-        staged_check = subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"], capture_output=True, env=git_env, timeout=timeout)
+        diff_cmd = ["git", "-C", str(project), "diff", "--cached", "--quiet"]
+        if active_pathspecs:
+            diff_cmd.extend(["--", *active_pathspecs])
+        staged_check = subprocess.run(diff_cmd, capture_output=True, env=git_env, timeout=timeout)
         has_staged_changes = (staged_check.returncode != 0)
-        if not has_staged_changes and any([root_causes, release_notes, file_notes, verifications, risks, rollback]):
+        if not has_staged_changes and any([root_causes, problem, cause, solution, release_notes, file_notes, verifications, risks, rollback, compat]):
             result["note"] = "no staged changes to commit; 5-section release metadata was not written (pass --squash to consolidate unpushed WIP commits)"
 
         if has_staged_changes:
-            change_info = self._extract_git_changes(project, git_env, timeout=timeout)
+            change_info = self._extract_git_changes(project, git_env, timeout=timeout, pathspecs=active_pathspecs)
+            merged_root_causes = self._build_root_causes_from_args(
+                (summary or "").strip() or "Update project state",
+                root_causes=root_causes,
+                problem=problem,
+                cause=cause,
+                solution=solution,
+                tradeoff=tradeoff,
+                why=None,  # Keep git_sync backwards compat when neither root_causes nor structured args provided
+            )
+            if not merged_root_causes and why and tier in ("compact", "auto", "1"):
+                merged_root_causes = self._build_root_causes_from_args(
+                    (summary or "").strip() or "Update project state",
+                    why=why,
+                )
 
-            open_issues = status.get("open_issues", [])
-            resolved_in_args = [i for i in (issues or []) if i.get("status") == "resolved"]
-            has_todos = bool(open_issues)
-            tag = "[TODO]" if has_todos else "[DONE]"
+            resolved_tier, resolved_type, subject, commit_msg = self._build_commit_subject_and_body(
+                summary=summary,
+                change_info=change_info,
+                status=status,
+                commit_type=commit_type,
+                requested_tier=tier,
+                default_tier="full",
+                why=why,
+                problem=problem,
+                cause=cause,
+                solution=solution,
+                tradeoff=tradeoff,
+                root_causes=merged_root_causes,
+                release_notes=release_notes,
+                file_notes=file_notes,
+                verifications=verifications,
+                risks=risks,
+                compat=compat,
+                rollback=rollback,
+                issues=issues,
+                trace_trailer=bool(any([why, problem, cause, solution, ctx, squashed_notes, issues, verifications])),
+            )
 
-            top_scopes = change_info["top_scopes"]
-            clean_summary = (summary or "").strip() or "Update project state"
-            subject_line = clean_summary.splitlines()[0]
-            if re.match(r"^[a-zA-Z]+(\([^\)]+\))?!?:", subject_line):
-                if "[DONE]" not in subject_line and "[TODO]" not in subject_line:
-                    subject = f"{clean_summary} {tag}"
-                else:
-                    subject = clean_summary
-            else:
-                primary_scope = top_scopes[0] if top_scopes else "core"
-                if "[DONE]" not in subject_line and "[TODO]" not in subject_line:
-                    subject = f"feat({primary_scope}): {clean_summary} {tag}"
-                else:
-                    subject = f"feat({primary_scope}): {clean_summary}"
-
-            body_lines = [subject]
-            body_lines.extend(self._format_change_summary(clean_summary, change_info))
-            body_lines.extend(self._format_root_causes(root_causes))
-            body_lines.extend(self._format_release_notes(release_notes))
-            body_lines.extend(self._format_implementation_and_verification(change_info, file_notes, verifications))
-            todo_issues = list(open_issues)
-            for resolved in resolved_in_args:
-                todo_issues.append({
-                    "id": resolved.get("id"),
-                    "text": f"已完成：{resolved.get('text')} {tag}",
-                })
-            body_lines.extend(self._format_risk_rollback_todos(todo_issues, risks, rollback))
-
-            commit_msg = "\n".join(body_lines).strip("\n") + "\n"
+            commit_cmd = ["git", "-C", str(project), "commit"]
+            if use_only_mode:
+                commit_cmd.append("--only")
+            commit_cmd.extend(["-m", commit_msg])
+            if use_only_mode and active_pathspecs:
+                commit_cmd.extend(["--", *active_pathspecs])
 
             commit_res = subprocess.run(
-                ["git", "-C", str(project), "commit", "-m", commit_msg],
+                commit_cmd,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 env=git_env,
                 timeout=timeout,
             )
             if commit_res.returncode == 0:
                 result["committed"] = True
+                result["tier"] = resolved_tier
+                result["commit_type"] = resolved_type
                 head_res = subprocess.run(["git", "-C", str(project), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, env=git_env, timeout=timeout)
+                full_head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, env=git_env, timeout=timeout).stdout.strip()
                 result["commit"] = head_res.stdout.strip()
+
+                committed_files = [f[1] for f in change_info.get("non_meta_files", [])]
+                current_note: Dict[str, Any] = {
+                    "schema": 1,
+                    "commit": full_head,
+                    "branch": branch or "HEAD",
+                    "tier": resolved_tier,
+                    "commit_type": resolved_type,
+                    "summary": (summary or "").strip() or subject.splitlines()[0],
+                    "files": committed_files,
+                    "recorded_at": now_utc(),
+                }
+                if why and why.strip():
+                    current_note["why"] = why.strip()
+                if verifications:
+                    current_note["verifications"] = [v for v in verifications if v and v.strip()]
+                if release_notes:
+                    current_note["release_notes"] = [n for n in release_notes if n and n.strip()]
+                if file_notes:
+                    current_note["file_notes"] = dict(file_notes)
+                if risks:
+                    current_note["risks"] = [r for r in risks if r and r.strip()]
+                if rollback and rollback.strip():
+                    current_note["rollback"] = rollback.strip()
+                if issues:
+                    current_note["issues"] = issues
+                if ctx and ctx.get("checkpoints"):
+                    current_note["checkpoints"] = ctx["checkpoints"]
+                if ctx and ctx.get("lease_ids"):
+                    current_note["lease_ids"] = ctx["lease_ids"]
+                if squashed_shas:
+                    current_note["superseded_commits"] = squashed_shas
+
+                merged_note = self._merge_note_dicts([*(squashed_notes or []), current_note])
+                self._write_baton_note(project, full_head, merged_note, timeout=timeout)
+                if not use_only_mode:
+                    self._consume_active_checkpoints_after_commit(project, branch or "main", git_env, timeout=timeout)
             else:
                 self._reset_and_restore_staged(
                     project, git_env, pre_staged or [], timeout=timeout,
                     pre_index_tree=pre_index_tree, orig_head=orig_head,
                 )
-                result["push_error"] = f"commit failed: {commit_res.stderr.strip()}"
+                result["push_error"] = f"commit failed: {(commit_res.stderr or commit_res.stdout).strip()}"
                 return result
+
+        # Check for unpushed WIP/checkpoint commits on the branch
+        wip_subject_re = re.compile(r"^(?:wip|checkpoint)(?:\([^)]*\))?!?:|^chore\(baton\):", re.I)
+        unpushed_range_cmd = ["git", "-C", str(project), "log", "@{u}..HEAD", "--pretty=format:%s"]
+        unpushed_log = subprocess.run(unpushed_range_cmd, capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout)
+        if unpushed_log.returncode != 0:
+            unpushed_log = subprocess.run(
+                ["git", "-C", str(project), "log", "HEAD", "--not", "--remotes", "--pretty=format:%s"],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+        if unpushed_log.returncode == 0:
+            unpushed_subjects = [l.strip() for l in unpushed_log.stdout.splitlines() if l.strip()]
+            wip_count = sum(1 for s in unpushed_subjects if wip_subject_re.search(s))
+            if wip_count > 0:
+                result["wip_commits_unconsolidated"] = wip_count
+                if not result.get("note"):
+                    result["note"] = f"{wip_count} unpushed WIP commit(s) remain unconsolidated; pass --squash to fold them"
 
         if push:
             if not branch or branch in ("HEAD", "unknown"):
@@ -5571,6 +7536,10 @@ class Store:
             )
             if push_res.returncode == 0:
                 result["pushed"] = True
+                try:
+                    self.prune_checkpoints(project, keep_days=3, keep_count=5, consumed_only=True)
+                except Exception:
+                    pass
             else:
                 err_msg = (push_res.stderr or "").strip()
                 result["push_error"] = f"git push failed: {err_msg}"

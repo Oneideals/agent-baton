@@ -120,7 +120,8 @@ def test_wrapper_cli_accept_reject_and_baton_test_bypass(tmp_path):
     _write_msg(msg, "feat: 缺五段式\n")
     bad = subprocess.run(["sh", str(WRAPPER), str(msg)], env=env, capture_output=True, text=True)
     assert bad.returncode == 1
-    assert "❌ [COMMIT REJECTED] 本项目强制执行【5段式发版级提交规范】！" in bad.stdout
+    assert "❌ [COMMIT REJECTED] Commit Message 未通过 Baton 分级规范校验！" in bad.stdout
+    assert "5段式" in bad.stdout
     assert "AGENTS.md" in bad.stdout
 
     env["BATON_TEST"] = "1"
@@ -167,3 +168,52 @@ def test_lint_rejects_merge_prefix_lookalike_wip_mojibake_and_misplaced_markers(
     )
     assert res.returncode == 1
     assert "Traceback" not in res.stderr
+
+
+@pytest.mark.parametrize("ctype", ["docs", "test", "chore", "style", "ci", "build", "refactor", "fix"])
+def test_tier1_compact_commit_accepts_substantive_body_and_rejects_oneliners(ctype):
+    good = f"{ctype}(cli): tighten arg parsing [DONE]\n\n变更动机：统一校验输入路径并防止空参数。\n\nBaton-Trace: refs/notes/baton\n"
+    assert lint_message(good) == (True, [])
+
+    bad_oneliner = f"{ctype}(cli): quick tweak\n"
+    accepted, violations = lint_message(bad_oneliner)
+    assert accepted is False
+    assert any("单行无说明" in v for v in violations)
+
+    bad_trailer_only = f"{ctype}(cli): quick tweak\n\nBaton-Trace: refs/notes/baton\n"
+    assert lint_message(bad_trailer_only)[0] is False
+
+
+@pytest.mark.parametrize("bad_line", [
+    "- 未提供根因信息。",
+    "- 🔴 问题现象：未提供。",
+    "- 未提供用户向发布日志。",
+    "  - 未提供验证证据。",
+    "- 未提供风险说明。",
+    "- 兼容：未提供兼容性说明。",
+])
+def test_placeholder_lines_rejected_in_tier1_and_tier2(bad_line):
+    msg_t2 = VALID.replace("- 提交更容易阅读。", bad_line)
+    ok2, v2 = lint_message(msg_t2)
+    assert ok2 is False
+    assert any("占位符" in v for v in v2)
+
+    msg_t1 = f"fix(core): real fix\n\n变更动机：真实说明。\n{bad_line}\n"
+    ok1, v1 = lint_message(msg_t1)
+    assert ok1 is False
+    assert any("占位符" in v for v in v1)
+
+
+def test_real_word_containing_unprovided_is_not_false_positive():
+    msg = (
+        "fix(cli): 修复未提供 --file 参数时未提示的问题 [DONE]\n\n"
+        "变更动机：未提供目标路径时应提示用户显式传入文件或 --all。\n"
+    )
+    assert lint_message(msg) == (True, [])
+
+
+def test_fix_with_five_section_headings_still_checked_under_tier2():
+    incomplete = "fix(auth): edge fix\n\n## 1. 变更摘要\n只写了第 1 段。\n"
+    ok, v = lint_message(incomplete)
+    assert ok is False
+    assert any("缺少第 2 段" in x for x in v)
