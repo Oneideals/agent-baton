@@ -49,7 +49,13 @@ except ImportError:  # pragma: no cover - Windows fallback
     tty = None  # type: ignore[assignment]
     HAS_POSIX_PTY = False
 
-from baton_core import Store, atomic_write, now_utc
+from baton_core import (
+    SENSITIVE_FILE_PATTERNS,
+    SENSITIVE_WHITELIST_PATTERNS,
+    Store,
+    atomic_write,
+    now_utc,
+)
 
 SUPPORTED_AGENTS: Dict[str, Dict[str, str]] = {
     "claude": {
@@ -926,6 +932,13 @@ def parse_osc7501_bytes(raw: bytes) -> Dict[str, Any]:
 
 def _strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text or "")
+
+
+def _is_sensitive_path(rel: str) -> bool:
+    """True if ``rel`` (a repo-relative path) is a sensitive file that must never reach a diff/patch."""
+    if any(w.search(rel) for w in SENSITIVE_WHITELIST_PATTERNS):
+        return False
+    return any(p.search(rel) for p in SENSITIVE_FILE_PATTERNS)
 
 
 def _read_osc_file(log_s: Optional[str]) -> Dict[str, Any]:
@@ -3201,7 +3214,8 @@ class FleetManager:
             timeout=timeout,
         )
 
-    def _porcelain_snapshot(self, project: pathlib.Path) -> List[str]:
+    def _porcelain_lines(self, project: pathlib.Path) -> List[str]:
+        """Filtered ``git status --porcelain=v1`` lines (noise paths removed)."""
         res = self._git(project, "status", "--porcelain=v1", "-uall")
         if res.returncode != 0:
             return []
@@ -3216,6 +3230,28 @@ class FleetManager:
                 continue
             lines.append(raw)
         return lines
+
+    def _porcelain_snapshot(self, project: pathlib.Path) -> List[str]:
+        return self._porcelain_lines(project)
+
+    def _porcelain_dirty_stats(self, project: pathlib.Path) -> Dict[str, Tuple[int, int]]:
+        """Map each dirty-file path to ``(size, mtime_ns)`` for change detection.
+
+        A plain set-difference of porcelain lines cannot see an already-dirty file
+        being *further* modified; comparing size/mtime per path closes that gap.
+        """
+        stats: Dict[str, Tuple[int, int]] = {}
+        for raw in self._porcelain_lines(project):
+            path_part = raw[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.rsplit(" -> ", 1)[1]
+            fp = project / path_part
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            stats[path_part] = (st.st_size, st.st_mtime_ns)
+        return stats
 
     def _create_rw_sandbox(
         self,
@@ -3577,6 +3613,7 @@ class FleetManager:
             brief_md = self._build_brief_markdown(project, run_id, goal, context_files, notes, parsed_workers, is_git=is_git)
             brief_path = atomic_write(rdir / "brief.md", brief_md, mode=0o644)
             pre_porcelain = self._porcelain_snapshot(project) if is_git else []
+            pre_dirty_stats = self._porcelain_dirty_stats(project) if is_git else {}
 
             pending_deliveries: List[Tuple[Dict[str, Any], str]] = []
             for w_idx, w in enumerate(parsed_workers):
@@ -3685,6 +3722,7 @@ class FleetManager:
             "machine": machine,
             "brief_path": str(brief_path),
             "pre_porcelain": pre_porcelain,
+            "pre_dirty_stats": pre_dirty_stats,
             "context_files": list(context_files),
             "notes": list(notes),
             "workers": launched,
@@ -3738,8 +3776,6 @@ class FleetManager:
             any_blocked = [w for w in workers_state if w["live_status"] in ("blocked", "error") or w.get("delivery_failed")]
             all_settled = all(w["settled"] for w in workers_state)
             if (any_worker and any(w["settled"] or w["live_status"] in ("blocked", "error") for w in workers_state)) or all_settled or any_blocked or time.monotonic() >= deadline:
-                break
-            if not any(w["working"] or not w["settled"] for w in workers_state):
                 break
 
         if all_settled and manifest.get("status") == "running":
@@ -3819,7 +3855,12 @@ class FleetManager:
         *,
         timeout: int = 30,
     ) -> Optional[subprocess.CompletedProcess]:
-        """Run git diff against a throwaway index copy so staging untracked files never mutates live sandbox index."""
+        """Run git diff against a throwaway index copy so staging untracked files never mutates live sandbox index.
+
+        Untracked files are surfaced with ``git add -N`` (intent-to-add), then any
+        sensitive path (``.env``, credentials, keys, …) is excluded from the returned
+        diff so secrets never leak into ``collect --diff`` or ``apply`` patches.
+        """
         if not sandbox.is_dir():
             return None
         real_idx = sandbox / ".git" / "index"
@@ -3844,11 +3885,26 @@ class FleetManager:
                 ":(exclude).agent-baton", ":(exclude)PROGRESS.md",
             ]
             self._git(sandbox, "add", "-N", "--", ".", *exclude_specs, env=env)
-            self.store.filter_staged_sensitive_files(sandbox, env, timeout=15)
+            # `git add -N` stages nothing, so a `git diff --cached` based sensitive
+            # filter is a no-op here. Discover the actual changed-path set and add a
+            # literal pathspec exclude for every sensitive path instead.
+            names = self._git(
+                sandbox,
+                "-c", "core.quotepath=false",
+                "diff", "--name-only", "-z", baseline_sha, "--", ".", *exclude_specs,
+                env=env,
+                timeout=timeout,
+            )
+            sensitive_excludes: List[str] = []
+            if names.returncode == 0:
+                for item in names.stdout.split("\0"):
+                    rel = item.strip()
+                    if rel and _is_sensitive_path(rel):
+                        sensitive_excludes.append(f":(exclude,literal){rel}")
             return self._git(
                 sandbox,
                 "-c", "core.quotepath=false",
-                "diff", *diff_flags, baseline_sha, "--", ".", *exclude_specs,
+                "diff", *diff_flags, baseline_sha, "--", ".", *exclude_specs, *sensitive_excludes,
                 env=env,
                 timeout=timeout,
             )
@@ -3886,10 +3942,22 @@ class FleetManager:
 
         if is_git:
             post_porcelain = self._porcelain_snapshot(project)
-            ro_unexpected_edits = sorted(set(post_porcelain) - set(manifest.get("pre_porcelain") or []))
-            ro_clean: Optional[bool] = len(ro_unexpected_edits) == 0
+            pre_porcelain = manifest.get("pre_porcelain") or []
+            pre_dirty_stats = manifest.get("pre_dirty_stats") or {}
+            post_dirty_stats = self._porcelain_dirty_stats(project)
+            # New dirty files (absent at dispatch)…
+            ro_unexpected_edits = sorted(set(post_porcelain) - set(pre_porcelain))
+            # …plus already-dirty files whose size/mtime changed during the run.
+            # `pre_dirty_stats` round-trips through JSON, so its values may be lists;
+            # normalize with tuple() before comparing against the fresh post tuple.
+            ro_further_modified = sorted(
+                p for p, (sz, mt) in post_dirty_stats.items()
+                if p in pre_dirty_stats and (sz, mt) != tuple(pre_dirty_stats.get(p))
+            )
+            ro_clean: Optional[bool] = (len(ro_unexpected_edits) == 0 and len(ro_further_modified) == 0)
         else:
             ro_unexpected_edits = []
+            ro_further_modified = []
             ro_clean = None
 
         collected_workers: List[Dict[str, Any]] = []
@@ -3947,6 +4015,7 @@ class FleetManager:
             "brief_path": manifest["brief_path"],
             "ro_workspace_clean": ro_clean,
             "ro_unexpected_edits": ro_unexpected_edits,
+            "ro_further_modified": ro_further_modified,
             "workers": collected_workers,
         }
 
@@ -4030,18 +4099,18 @@ class FleetManager:
         patch_file = atomic_write(rdir / f"apply-{worker_name}.patch", patch_text, mode=0o600)
 
         touched_paths = self._sandbox_touched_paths(sandbox, target["baseline_sha"])
-        # Pre-flight `--check` before creating backups or mutating the working tree
-        use_3way = True
-        chk3 = self._git(project, "apply", "--check", "--3way", "--whitespace=nowarn", str(patch_file), timeout=30)
-        if chk3.returncode != 0:
-            chk_plain = self._git(project, "apply", "--check", "--whitespace=nowarn", str(patch_file), timeout=30)
-            if chk_plain.returncode == 0:
-                use_3way = False
-            else:
-                raise RuntimeError(
-                    f"git apply check failed for worker {worker_name!r}: {(chk3.stderr or chk_plain.stderr).strip()} "
-                    f"(main worktree untouched; patch saved at {patch_file})"
-                )
+        # Apply is always 2-way (context match against the live worktree). A
+        # `--3way` merge is deliberately not used here: it implies `--index`, which
+        # requires the main repo's index to match the patch preimage (the sandbox
+        # baseline) — precisely the state a diverged worktree breaks — and the
+        # baseline blobs live in the sandbox object store, not the main repo's.
+        # The pre-flight `--check` plus per-file backups below make failure safe.
+        chk = self._git(project, "apply", "--check", "--whitespace=nowarn", str(patch_file), timeout=30)
+        if chk.returncode != 0:
+            raise RuntimeError(
+                f"git apply check failed for worker {worker_name!r}: {chk.stderr.strip()} "
+                f"(main worktree untouched; patch saved at {patch_file})"
+            )
 
         backup_dir = rdir / f"pre-apply-backup-{worker_name}"
         backed_up: List[str] = []
@@ -4064,14 +4133,18 @@ class FleetManager:
                 shutil.copy2(src_f, dst_f, follow_symlinks=False)
                 backed_up.append(rel)
 
-        apply_args = ["apply", "--whitespace=nowarn"] + (["--3way"] if use_3way else []) + [str(patch_file)]
+        apply_args = ["apply", "--whitespace=nowarn", str(patch_file)]
         apply_res = self._git(project, *apply_args, timeout=30)
         if apply_res.returncode != 0:
             raise RuntimeError(
                 f"git apply failed for worker {worker_name!r}: {apply_res.stderr.strip()} "
                 f"(patch saved at {patch_file}; backups at {backup_dir})"
             )
-        manifest["applied_worker"] = worker_name
+        applied_workers = list(manifest.get("applied_workers") or [])
+        if worker_name not in applied_workers:
+            applied_workers.append(worker_name)
+        manifest["applied_workers"] = applied_workers
+        manifest["applied_worker"] = worker_name  # latest; kept for backward compatibility
         manifest["applied_at"] = now_utc()
         self.save_manifest(project, manifest)
 
@@ -4170,6 +4243,9 @@ class FleetManager:
                     "goal": m.get("goal"),
                     "workers": [f"{w['name']}({w['agent']}:{w['mode']})" for w in m.get("workers", [])],
                     "applied_worker": m.get("applied_worker"),
+                    "applied_workers": m.get("applied_workers") or (
+                        [m["applied_worker"]] if m.get("applied_worker") else []
+                    ),
                 })
             except Exception:
                 continue
