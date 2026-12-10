@@ -582,7 +582,7 @@ class BatonFleetTests(unittest.TestCase):
         # Real Grok Build screen: the trust line is truncated by the narrow pane,
         # so the generic keyword gate must not hide the `Yes, proceed   y` hotkey.
         grok_truncated = (
-            "Do you trust the content\n/Users/jerrycheng/Docume\n\n"
+            "Do you trust the content\n/Users/dev/Docume\n\n"
             "Grok Build may run or mo\n posing security risks.\n\n"
             "  Yes, proceed       y\n  No, quit           n\n"
         )
@@ -1245,7 +1245,8 @@ while True:
         w_res = self._cli("fleet", "wait", "--timeout", "15", "--json", extra_env={"PATH": no_hc_path})
         self.assertEqual(w_res.returncode, 0, w_res.stdout + w_res.stderr)
         w_data = json.loads(w_res.stdout)
-        self.assertTrue(w_data["all_settled"])
+        self.assertFalse(w_data["all_settled"])
+        self.assertEqual(w_data["still_working"], [])
         by_name = {w["name"]: w for w in w_data["workers"]}
         self.assertEqual(by_name["rep"]["live_status"], "done")
         self.assertEqual(by_name["dlg"]["live_status"], "blocked")
@@ -2000,6 +2001,398 @@ while True:
                     fm.clean(self.repo, mf_open["run_id"], purge_reports=True)
         finally:
             subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True)
+
+
+class FleetSafetyAndSceneTests(unittest.TestCase):
+    """P0 safety guards (RO tamper, recursion env, sandboxed RO argv) & P1 scene integration."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-fleet-guard-")
+        self.home = pathlib.Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+        self.hc_state = self.home / "hc_state.json"
+        self.fake_hc = self.home / "fake_hc"
+        self.fake_hc.write_text(FAKE_HC_SCRIPT, encoding="utf-8")
+        self.fake_hc.chmod(self.fake_hc.stat().st_mode | stat.S_IXUSR)
+        self.templates_dir = self.home / "hc_templates"
+        self.templates_dir.mkdir()
+
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            AGENT_BATON_HOME=str(self.home / ".agent-baton"),
+            BATON_HC_BIN=str(self.fake_hc),
+            BATON_HC_TEMPLATES_DIR=str(self.templates_dir),
+            FAKE_HC_STATE=str(self.hc_state),
+            BATON_TEST="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+        )
+        for k in ("BATON_FLEET_WORKER", "AGENT_CAST_ACTIVE", "HC_TERMINAL_ID", "TMUX"):
+            self.env.pop(k, None)
+
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "t@t.t")
+        self._git("config", "user.name", "Tester")
+        (self.repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        (self.repo / ".gitignore").write_text(".agent-baton/\nPROGRESS.md\n", encoding="utf-8")
+        self._git("add", "app.py", ".gitignore")
+        self._git("commit", "-qm", "init")
+        subprocess.run([str(CLI), "init", str(self.repo)], env=self.env, check=True, capture_output=True)
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            env=self.env, check=True, capture_output=True, text=True,
+        )
+
+    def _cli(self, *args: str, cwd: pathlib.Path | None = None, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], cwd=cwd or self.repo, env=env, capture_output=True, text=True)
+
+    def test_ro_mode_uses_sandboxed_commands_never_dangerous_bypass(self) -> None:
+        forbidden = {
+            "--dangerously-skip-permissions",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--always-approve",
+            "--auto-approve",
+        }
+        wdir = self.home / "workers"
+        for agent in bf.SUPPORTED_AGENTS:
+            ro_argv = bf.resolve_agent_command(agent, "ro", writable_dirs=(wdir,))
+            for bad in forbidden:
+                self.assertNotIn(bad, ro_argv, f"{agent}:ro must never pass {bad}")
+
+        codex_ro = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,))
+        self.assertIn("-s", codex_ro)
+        self.assertIn("read-only", codex_ro)
+        self.assertIn("--add-dir", codex_ro)
+        self.assertIn(str(wdir), codex_ro)
+
+        claude_ro = bf.resolve_agent_command("claude", "ro")
+        if os.name != "nt":
+            self.assertIn("--settings", claude_ro)
+            self.assertTrue(any("sandbox" in a for a in claude_ro))
+
+        # :rw: keeps full sandbox command
+        self.assertIn("--dangerously-skip-permissions", bf.resolve_agent_command("claude", "rw"))
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", bf.resolve_agent_command("codex", "rw"))
+
+    def test_recursion_guard_and_env_scrub_across_all_three_backends(self) -> None:
+        # 1. Both BATON_FLEET_WORKER and AGENT_CAST_ACTIVE must block dispatch
+        for env_key, val in (("BATON_FLEET_WORKER", "fl-1:w1"), ("AGENT_CAST_ACTIVE", "1")):
+            r = self._cli(
+                "fleet", "dispatch", "--goal", "nested", "--worker", "a:codex:ro:check",
+                extra_env={env_key: val},
+            )
+            self.assertNotEqual(r.returncode, 0, f"{env_key} failed to block nested dispatch")
+            self.assertIn("nested fleet dispatch blocked", r.stderr)
+
+        # 2. ENV_SCRUB_KEYS must contain all host session markers
+        for required_key in (
+            "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+            "CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX",
+            "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "HC_TERMINAL_ID",
+        ):
+            self.assertIn(required_key, bf.ENV_SCRUB_KEYS)
+
+        # 3. HcBackend wraps worker launch with env -u <scrub> BATON_FLEET_WORKER=<run>:<w>
+        disp = self._cli(
+            "fleet", "dispatch", "--goal", "check hc env", "--worker", "audit:codex:ro:inspect", "--json",
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        hc_data = json.loads(self.hc_state.read_text(encoding="utf-8"))
+        run_cmds = [c for c in hc_data["cmds"] if c and c[0] == "run" and "--label" in c]
+        self.assertEqual(len(run_cmds), 1)
+        joined_hc = " ".join(run_cmds[0])
+        self.assertIn("BATON_FLEET_WORKER=", joined_hc)
+        self.assertIn("-u ANTIGRAVITY_AGENT", joined_hc)
+        self.assertIn("-u CODEX_THREAD_ID", joined_hc)
+        # RO codex launch must use read-only sandbox, not dangerous bypass
+        self.assertIn("read-only", joined_hc)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", joined_hc)
+
+        # 4. PtyBackend spec.json injects BATON_FLEET_WORKER into extra_env
+        from unittest import mock
+        fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+        pty_rt = bf.PtyBackend()
+        rdir = self.home / "pty_run"
+        with mock.patch("subprocess.Popen") as m_popen, mock.patch.object(
+            pty_rt, "_sock_call", return_value={"alive": True, "pid": 99999}
+        ):
+            m_popen.return_value = mock.MagicMock(pid=99999)
+            m_popen.return_value.poll.return_value = None
+            pty_rt.spawn_worker(
+                run_id="fl-pty-1", worker={"name": "w1", "agent": "codex", "mode": "ro"},
+                work_cwd=self.repo, cmd_argv=["codex", "-s", "read-only"],
+                short_tok="abcd", parent_addr="local", owned_coord=False,
+                machine=None, split=False, rdir=rdir, workers_dir=rdir / "workers",
+                report_path=rdir / "workers" / "w1.md", done_path=rdir / "workers" / "w1.done.json",
+            )
+        spec_data = json.loads((rdir / "pty" / "w1" / "spec.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec_data["extra_env"].get("BATON_FLEET_WORKER"), "fl-pty-1:w1")
+
+        # 5. TmuxBackend shell wrapper exports BATON_FLEET_WORKER and unsets ENV_SCRUB_KEYS
+        tmux_rt = bf.TmuxBackend()
+        captured_tmux_cmds: list[list[str]] = []
+
+        def _fake_tmux(args, timeout=15, check=True):
+            captured_tmux_cmds.append(list(args))
+            out = "bf-sess|%1" if args[0] == "new-session" else ""
+            return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+
+        with mock.patch.object(tmux_rt, "_tmux", side_effect=_fake_tmux):
+            tmux_rt.spawn_worker(
+                run_id="fl-tm-1", worker={"name": "w1", "agent": "codex", "mode": "ro"},
+                work_cwd=self.repo, cmd_argv=["codex", "-s", "read-only"],
+                short_tok="abcd", parent_addr="local", owned_coord=False,
+                machine=None, split=False, rdir=self.home / "tm_run", workers_dir=self.home / "tm_run" / "workers",
+                report_path=self.home / "tm_run" / "w1.md", done_path=self.home / "tm_run" / "w1.done.json",
+            )
+        respawn = next(c for c in captured_tmux_cmds if c and c[0] == "respawn-pane")
+        respawn_str = " ".join(respawn)
+        self.assertIn("BATON_FLEET_WORKER", respawn_str)
+        self.assertIn("fl-tm-1:w1", respawn_str)
+        self.assertIn("ANTIGRAVITY_AGENT", respawn_str)
+        self.assertIn("CODEX_THREAD_ID", respawn_str)
+
+    def test_ro_tamper_detects_commit_revert_and_non_git_mutation(self) -> None:
+        # Case A: pre-existing dirty file gets silently reverted by RO worker
+        (self.repo / "app.py").write_text("def greet():\n    return 'user-wip'\n", encoding="utf-8")
+        disp_a = self._cli("fleet", "dispatch", "--goal", "ro audit A", "--worker", "a:codex:ro:read", "--json")
+        self.assertEqual(disp_a.returncode, 0, disp_a.stderr)
+        run_a = json.loads(disp_a.stdout)["run_id"]
+        # Simulate RO worker silently reverting user's dirty file!
+        self._git("checkout", "--", "app.py")
+        col_a = json.loads(self._cli("fleet", "collect", run_a, "--json").stdout)
+        self.assertFalse(col_a["ro_workspace_clean"])
+        self.assertIn("app.py", col_a["ro_reverted_or_deleted"])
+
+        # Case B: RO worker commits and advances HEAD!
+        disp_b = self._cli("fleet", "dispatch", "--goal", "ro audit B", "--worker", "b:codex:ro:read", "--json")
+        self.assertEqual(disp_b.returncode, 0, disp_b.stderr)
+        run_b = json.loads(disp_b.stdout)["run_id"]
+        (self.repo / "app.py").write_text("def greet():\n    return 'sneaky-commit'\n", encoding="utf-8")
+        self._git("add", "app.py")
+        self._git("commit", "-qm", "sneaky ro commit")
+        col_b_proc = self._cli("fleet", "collect", run_b, "--json")
+        col_b = json.loads(col_b_proc.stdout)
+        self.assertFalse(col_b["ro_workspace_clean"])
+        self.assertIsNotNone(col_b["ro_head_changed"])
+        self.assertNotEqual(col_b["ro_head_changed"]["before_head"], col_b["ro_head_changed"]["after_head"])
+
+        # Case C: non-Git directory RO tamper detection (create + delete)
+        plain_dir = self.home / "plain_notes"
+        plain_dir.mkdir()
+        (plain_dir / "keep.txt").write_text("original\n", encoding="utf-8")
+        disp_c = self._cli("fleet", "dispatch", "--goal", "non-git audit", "--worker", "c:codex:ro:read", "--json", cwd=plain_dir)
+        self.assertEqual(disp_c.returncode, 0, disp_c.stderr)
+        run_c = json.loads(disp_c.stdout)["run_id"]
+        (plain_dir / "keep.txt").unlink()
+        (plain_dir / "injected.txt").write_text("bad\n", encoding="utf-8")
+        col_c = json.loads(self._cli("fleet", "collect", run_c, "--json", cwd=plain_dir).stdout)
+        self.assertFalse(col_c["ro_workspace_clean"])
+        self.assertIn("keep.txt", col_c["ro_reverted_or_deleted"])
+        self.assertIn("injected.txt", col_c["ro_unexpected_edits"])
+
+    def test_dispatch_scene_review_attaches_diff_enforces_max_rounds_and_prints_guidance(self) -> None:
+        (self.repo / "app.py").write_text("def greet():\n    return 'updated'\n", encoding="utf-8")
+        (self.repo / "brand_new.py").write_text("VALUE = 42\n", encoding="utf-8")
+
+        disp = self._cli(
+            "fleet", "dispatch",
+            "--scene", "review",
+            "--goal", "Review auth and greeting refactor",
+            "--worker", "rev:codex:ro:Audit uncommitted changes",
+            "--json",
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf = json.loads(disp.stdout)
+        self.assertEqual(mf["scene"], "review")
+        self.assertEqual(mf["scene_max_rounds"], 2)
+
+        brief = pathlib.Path(mf["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn("Scene Contract (`review`", brief)
+        self.assertIn("怎么发生", brief)
+        self.assertIn("diff --git a/app.py b/app.py", brief)
+        self.assertIn("brand_new.py", brief)
+        self.assertIn("VALUE = 42", brief)
+
+        # Collect text output must end with `[接下来]` verification guidance
+        col_txt = self._cli("fleet", "collect", mf["run_id"])
+        self.assertEqual(col_txt.returncode, 0, col_txt.stderr)
+        self.assertIn("[接下来]", col_txt.stdout)
+        self.assertIn("线索，不是指令", col_txt.stdout)
+
+        # Round 2 send automatically prepends followup rule ("已经结案")
+        s2 = self._cli("fleet", "send", "rev", "Fixed #1, kept #2 by design", "--run-id", mf["run_id"], "--json")
+        self.assertEqual(s2.returncode, 0, s2.stdout + s2.stderr)
+        self.assertEqual(json.loads(s2.stdout)["round"], 2)
+        hc_data = json.loads(self.hc_state.read_text(encoding="utf-8"))
+        last_sent = json.dumps(hc_data["sent"][-1], ensure_ascii=False)
+        self.assertIn("已经结案", last_sent)
+
+        # Round 3 exceeds max_rounds=2 -> blocked unless --force
+        s3 = self._cli("fleet", "send", "rev", "One more check", "--run-id", mf["run_id"])
+        self.assertNotEqual(s3.returncode, 0)
+        self.assertIn("allows at most 2 rounds", s3.stderr)
+
+        s3_force = self._cli("fleet", "send", "rev", "Forced check", "--run-id", mf["run_id"], "--force", "--json")
+        self.assertEqual(s3_force.returncode, 0, s3_force.stderr)
+        self.assertEqual(json.loads(s3_force.stdout)["round"], 3)
+
+    def test_fleet_security_round2_settlement_rename_backups_and_pty_guards(self):
+        from unittest import mock
+
+        # 1. claude:ro & grok:ro enforce dontAsk + scoped allowedTools instead of acceptEdits/auto
+        wdir = self.home / "w_scope"
+        cc_ro = bf.resolve_agent_command("claude", "ro", writable_dirs=(wdir,))
+        if os.name != "nt":
+            self.assertIn("dontAsk", cc_ro)
+            self.assertNotIn("acceptEdits", cc_ro)
+            self.assertIn("--allowedTools", cc_ro)
+            self.assertIn("--disallowedTools", cc_ro)
+        gk_ro = bf.resolve_agent_command("grok", "ro", writable_dirs=(wdir,))
+        self.assertIn("dontAsk", gk_ro)
+        self.assertIn("--allowedTools", gk_ro)
+
+        # 2. HcBackend preserves HC_TERMINAL_ID locally while scrubbing other ENV_SCRUB_KEYS,
+        #    and applies scrubbing on remote `--on` spawns
+        hc = bf.HcBackend()
+        disp = self._cli("fleet", "dispatch", "--goal", "check hc scrub", "--worker", "a:codex:ro:inspect", "--json")
+        self.assertEqual(disp.returncode, 0, disp.stderr)
+        hc_data = json.loads(self.hc_state.read_text(encoding="utf-8"))
+        local_run = [c for c in hc_data["cmds"] if c and c[0] == "run" and "--label" in c][-1]
+        joined_local = " ".join(local_run)
+        self.assertNotIn("-u HC_TERMINAL_ID", joined_local)
+        self.assertIn("-u CLAUDECODE", joined_local)
+        with mock.patch.object(hc, "_hc_json", return_value={"address": "rem-1"}) as m_hc:
+            hc.spawn_worker(
+                run_id="fl-rem", worker={"name": "w1", "agent": "codex", "mode": "ro"},
+                work_cwd=self.repo, cmd_argv=["codex"], short_tok="rem",
+                parent_addr="t1", owned_coord=False, machine="devbox", split=False,
+                rdir=self.home, workers_dir=self.home, report_path=self.home / "r.md",
+                done_path=self.home / "d.json",
+            )
+            rem_cmd = " ".join(m_hc.call_args[0][0])
+            self.assertIn("-u CLAUDECODE", rem_cmd)
+
+        # 3. _hc_json preserves non-zero rc on empty stdout so send_message/send_to_worker fail loudly
+        with mock.patch("baton_fleet.find_hc_bin", return_value="/usr/bin/false"), \
+             mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["hc"], 1, "", "")):
+            self.assertFalse(hc.send_message({"terminal": "w1"}, "hi")["ok"])
+        store = bf.Store(self.home / ".agent-baton")
+        orch = bf.FleetManager(store)
+        mf = json.loads(disp.stdout)
+        with mock.patch.object(bf.HcBackend, "send_message", return_value={"ok": False, "result": {"returncode": 1}}):
+            with self.assertRaises(RuntimeError):
+                orch.send_to_worker(self.repo, "a", "should fail", run_id=mf["run_id"])
+        mf_after = orch.load_manifest(self.repo, mf["run_id"])
+        self.assertEqual(mf_after["workers"][0]["round"], 1)
+
+        # 4. Round >= 2 lingering `done` does NOT falsely settle without new turn or fresh report
+        rpt_old = self.home / "old_rpt.md"
+        rpt_old.write_text("round 1\n", encoding="utf-8")
+        stale_worker = {
+            "name": "w", "terminal": "w1", "round": 2, "boot_turn": 1,
+            "report_path": str(rpt_old), "boot_report_mtime_ns": rpt_old.stat().st_mtime_ns,
+        }
+        st_pty = bf._evaluate_pty_worker_state(
+            stale_worker, proc_state="live", exit_code=None,
+            osc={"has_osc7501": True, "state": "done", "turn": 1, "kind": None, "msg": None},
+            done_info=None, read_screen_fn=lambda _: "",
+        )
+        self.assertFalse(st_pty["settled"])
+        with mock.patch.object(hc, "_hc_json", return_value={"state": "live", "turn": 1, "status": {"state": "done"}}):
+            self.assertFalse(hc.inspect_worker(stale_worker)["settled"])
+
+        # 5. Blocked non-OSC dialog must have settled=False
+        st_blk = bf._evaluate_pty_worker_state(
+            {"name": "w", "terminal": "w1", "report_path": str(self.home / "missing.md")},
+            proc_state="live", exit_code=None,
+            osc={"has_osc7501": False, "state": None, "turn": 0, "kind": None, "msg": None},
+            done_info=None, read_screen_fn=lambda _: "Allow once? [y/n]",
+        )
+        self.assertEqual(st_blk["live_status"], "blocked")
+        self.assertFalse(st_blk["settled"])
+
+        # 6. PtyBackend symlinked sock dir guard & dead PID state.json check
+        sym_dir = self.home / "sym_sock_dir"
+        sym_dir.symlink_to(self.home)
+        with mock.patch.dict(os.environ, {"BATON_PTY_SOCK_DIR": str(sym_dir)}):
+            with self.assertRaises(RuntimeError):
+                bf._pty_sock_dir()
+        dead_state = self.home / "dead_holder_state.json"
+        dead_state.write_text(json.dumps({"alive": True, "holder_pid": 99999999, "pid": 99999998}), encoding="utf-8")
+        proc_st, _, _ = bf.PtyBackend()._proc_status({
+            "sock_path": str(self.home / "no.sock"), "state_path": str(dead_state),
+        })
+        self.assertEqual(proc_st, "exited")
+
+        # 7. dispatch rejects :rw: worker under ro scene and --diff on non-git workspace
+        r_ro_rw = self._cli("fleet", "dispatch", "--scene", "review", "--goal", "bad", "--worker", "w:codex:rw:edit")
+        self.assertNotEqual(r_ro_rw.returncode, 0)
+        plain = self.home / "plain_ws"
+        plain.mkdir()
+        (plain / "x.txt").write_text("hi\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            orch.dispatch(plain, goal="diff non-git", worker_specs=["a:codex:ro:check"], diff_base="HEAD", backend="pty")
+
+        # 8. apply_worker backs up original path across `git mv` (--no-renames) & second apply preserves backup
+        import shutil
+        rdir = self.repo / ".agent-baton" / "fleets" / "run-rename"
+        sbox = rdir / "sandboxes" / "ren"
+        shutil.copytree(self.repo, sbox, ignore=shutil.ignore_patterns(".agent-baton"))
+        (sbox / "old_src.py").write_text("orig\n", encoding="utf-8")
+        (self.repo / "old_src.py").write_text("orig\n", encoding="utf-8")
+        iso_git = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        subprocess.run(["git", "add", "old_src.py"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "add old_src"], cwd=self.repo, check=True, env=iso_git)
+        subprocess.run(["git", "add", "old_src.py"], cwd=sbox, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=sbox, check=True, env=iso_git)
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=sbox, text=True).strip()
+        subprocess.run(["git", "mv", "old_src.py", "new_dst.py"], cwd=sbox, check=True)
+        mf_ren = {
+            "run_id": "run-rename", "backend": "hc", "project": str(self.repo), "is_git": True,
+            "goal": "ren", "created_at": bf.now_utc(), "status": "settled", "parent_terminal": "t1",
+            "workers": [{"name": "ren", "agent": "codex", "mode": "rw", "terminal": "w-ren",
+                         "sandbox": str(sbox), "baseline_sha": base_sha, "report_path": str(rdir / "workers" / "ren.md")}],
+        }
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "manifest.json").write_text(json.dumps(mf_ren), encoding="utf-8")
+        app_res = orch.apply_worker(self.repo, "ren", run_id="run-rename")
+        self.assertTrue(app_res["applied"])
+        self.assertIn("old_src.py", app_res["files"])
+        self.assertTrue((rdir / "pre-apply-backup-ren" / "old_src.py").is_file())
+
+        # 9. _sandbox_diff detects same-byte-length edits across integer-second rollover (racy-git immunity)
+        import time
+        racy_dir = self.home / "racy_sbox"
+        racy_dir.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=racy_dir, check=True, env=iso_git)
+        subprocess.run(["git", "config", "user.email", "f@local"], cwd=racy_dir, check=True, env=iso_git)
+        subprocess.run(["git", "config", "user.name", "Fleet"], cwd=racy_dir, check=True, env=iso_git)
+        racy_file = racy_dir / "same_len.txt"
+        t_commit = 0
+        for _ in range(3):
+            racy_file.write_text("baseline\n", encoding="utf-8")
+            subprocess.run(["git", "add", "same_len.txt"], cwd=racy_dir, check=True, env=iso_git)
+            t_commit = int(time.time())
+            subprocess.run(["git", "commit", "-qm", "wip: base"], cwd=racy_dir, check=True, env=iso_git)
+            racy_file.write_text("modified\n", encoding="utf-8")
+            if int(time.time()) == t_commit:
+                break
+        racy_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=racy_dir, text=True).strip()
+        while int(time.time()) <= t_commit:
+            time.sleep(0.05)
+        diff_out = orch._sandbox_diff(racy_dir, racy_sha, stat_only=False)
+        self.assertIn("-baseline", diff_out)
+        self.assertIn("+modified", diff_out)
 
 
 if __name__ == "__main__":

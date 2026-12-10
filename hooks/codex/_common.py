@@ -25,7 +25,10 @@ ALIASES = {
 
 WRITE_TOOLS = {
     "write_file",
+    "write_to_file",
     "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
     "apply_patch",
     "replace",
     "delete_file",
@@ -164,7 +167,7 @@ def git_repo_state(cwd: str) -> Tuple[str, str, str, int]:
             return ("", "", "", 0)
         root = rv.stdout.strip()
         head = subprocess.run(
-            ["git", "-C", root, "rev-parse", "--short", "HEAD"],
+            ["git", "-C", root, "rev-parse", "HEAD"],
             capture_output=True, text=True, timeout=2,
         ).stdout.strip()
         branch = subprocess.run(
@@ -191,6 +194,7 @@ def write_last_anchor(
     branch: str,
     head: str,
     dirty_count: int,
+    auto_cp: Optional[Dict[str, Any]] = None,
 ) -> None:
     anchor_dir = pathlib.Path(root) / ".agent-baton"
     anchor_dir.mkdir(parents=True, exist_ok=True)
@@ -198,7 +202,7 @@ def write_last_anchor(
         os.chmod(anchor_dir, 0o700)
     except OSError:
         pass
-    anchor = {
+    anchor: Dict[str, Any] = {
         "tool": os.environ.get("BATON_TOOL") or payload.get("tool") or "codex",
         "event": event_name,
         "ts": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
@@ -208,10 +212,14 @@ def write_last_anchor(
         "head": head,
         "dirty_count": dirty_count,
     }
+    if auto_cp:
+        anchor["auto_checkpoint"] = auto_cp.get("ref") or auto_cp.get("commit")
+        anchor["auto_checkpoint_sha"] = auto_cp.get("commit")
     target = anchor_dir / "last-anchor.json"
     fd, tmp = tempfile.mkstemp(prefix=".last-anchor-", suffix=".tmp", dir=str(anchor_dir))
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(anchor, ensure_ascii=False, indent=2) + "\n")
             fh.flush()
@@ -375,6 +383,9 @@ def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
 
 def run_post_tool_use(hook_dir: pathlib.Path) -> int:
     payload = read_payload()
+    tool = str(payload.get("tool") or payload.get("tool_name") or payload.get("toolName") or "").strip().lower()
+    if tool and tool not in WRITE_TOOLS:
+        return 0
     touched = extract_touched_paths(payload)
     if not touched:
         return 0
@@ -386,7 +397,7 @@ def run_post_tool_use(hook_dir: pathlib.Path) -> int:
     proj = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or "."
 
     for file_p in touched:
-        wb_cmd = [cli, "workbench", "--tool", cur_tool, f"--file={file_p}", "--summary", f"Codex touched file: {file_p}"]
+        wb_cmd = [cli, "workbench", "--tool", cur_tool, f"--file={file_p}", "--summary", f"{cur_tool} touched file: {file_p}"]
         if cur_session:
             wb_cmd.extend(["--session", cur_session])
         try:
@@ -448,7 +459,7 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
     auto_cp = _maybe_auto_checkpoint(cli, root, ev_name, payload, dirty_count)
     if root:
         try:
-            write_last_anchor(root, payload, ev_name, branch, head, dirty_count)
+            write_last_anchor(root, payload, ev_name, branch, head, dirty_count, auto_cp=auto_cp)
         except Exception:
             pass
     if default_event == "pre_compact":

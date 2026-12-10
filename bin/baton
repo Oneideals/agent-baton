@@ -29,6 +29,7 @@ from baton_core import (
     validate_release_note,
 )
 from baton_fleet import FleetManager
+import baton_cast as bc
 
 
 def store() -> Store:
@@ -349,7 +350,7 @@ def migrate_markdown(root: pathlib.Path, st: Store) -> int:
     return count
 
 
-def main(argv: List[str] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="baton")
     p.add_argument("--version", action="version", version="baton 2.4")
     sub = p.add_subparsers(dest="command", required=True)
@@ -559,6 +560,7 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("handoff_id", nargs="?", help="specific pending handoff ID to dismiss")
     add_project_arg(x)
     x.add_argument("--stale-rescue", action="store_true", help="dismiss all unclaimed rescue-mode pending handoffs")
+    x.add_argument("--all-pending", action="store_true", help="dismiss all pending handoffs")
     x.add_argument("--tool", default="agent")
     x.add_argument("--session", default="")
     x.add_argument("--json", action="store_true")
@@ -680,6 +682,9 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--split", action="store_true", help="split panes in the current Herdr/tmux tab (default in Herdr; the main session counts as a pane)")
     x.add_argument("--bg", action="store_true", help="keep workers in hidden background PTYs without opening visible panes or tabs")
     x.add_argument("--open", dest="open_window", action="store_true", help="open attach tabs in Terminal.app / iTerm2 on macOS when running outside Herdr/tmux")
+    x.add_argument("--scene", default=None, help="structured scene template (plan, critique, implement, review, ask, or user custom)")
+    x.add_argument("--diff", dest="diff_base", default=None, help="attach git diff (HEAD or base ref; review scene attaches uncommitted diff automatically)")
+    x.add_argument("--allow-nested", action="store_true", help="bypass BATON_FLEET_WORKER recursion guard (expert use only)")
     x.add_argument("--tool", default="fleet", type=canon_tool_name)
     x.add_argument("--json", action="store_true")
 
@@ -703,6 +708,8 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("message", type=summary_arg, help="follow-up prompt or mid-turn steering instruction")
     x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
     x.add_argument("--wait", action="store_true", help="wait for the turn started by this message to settle")
+    x.add_argument("--followup", action="store_true", help="prepend the bound scene's followup review contract")
+    x.add_argument("--force", action="store_true", help="override scene max_rounds limit")
     x.add_argument("--timeout", type=int, default=180)
     x.add_argument("--json", action="store_true")
 
@@ -729,6 +736,58 @@ def main(argv: List[str] = None) -> int:
     x.add_argument("--limit", type=int, default=15)
     x.add_argument("--json", action="store_true")
 
+    x = fl_sub.add_parser("ask", help="headless synchronous single-shot / resumable call to another CLI or ACP agent")
+    add_project_arg(x)
+    x.add_argument("task", help="task prompt text (or @path to read from a UTF-8 prompt file)")
+    x.add_argument("--scene", default="ask", help="scene template (ask, plan, critique, review, implement, or custom)")
+    x.add_argument("--to", default=None, help="target member name from `baton fleet setup` / `member`")
+    x.add_argument("--me", default=None, help="caller member name to avoid dispatching to yourself")
+    x.add_argument("--resume", default=None, help="resume previous headless session (`<member>:<session_id>` or `<session_id>`)")
+    x.add_argument("--diff", dest="diff_base", default=None, help="attach git diff (`HEAD` or `<base>` ref)")
+    x.add_argument("--model", default="", help="one-shot model override (requires --to or --resume)")
+    x.add_argument("--effort", default="", help="one-shot reasoning effort override (none|low|medium|high|xhigh|max)")
+    x.add_argument("--allow-dirty", action="store_true", help="allow write-scene execution in a dirty working tree")
+    x.add_argument("--force", action="store_true", help="bypass cooldown or max_rounds guards")
+    x.add_argument("--allow-nested", action="store_true", help="bypass recursion guard")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("show", help="show available scenes, discovered members, default routing, and usage guide")
+    x.add_argument("--me", default=None, help="caller member name")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("setup", help="auto-scan installed coding CLIs & ACP agents and save member registry")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("scenes", help="list built-in and user custom scene templates")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("member", help="register or update a custom CLI/ACP member (supports --env-file without storing secrets in config)")
+    x.add_argument("name", help="member name (e.g. claude-glm, my-acp)")
+    x.add_argument("kind", choices=list(bc.VALID_KINDS), help="adapter kind")
+    x.add_argument("--model", default="", help="default model name")
+    x.add_argument("--effort", default="", help="default reasoning effort")
+    x.add_argument("--env-file", default="", help="path to KEY=VALUE env file (secrets stay out of cast.json)")
+    x.add_argument("--short", default="", help="short display name")
+    x.add_argument("--label", default="", help="full display label")
+    x.add_argument("cmd", nargs="+", help="launch command argv (prefix with `--` if command has flags)")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("models", help="list selectable models/effort for a registered member")
+    x.add_argument("member_name", help="registered member name")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("set", help="configure default member order or per-scene model/effort")
+    x.add_argument("scene_id", help="scene name (e.g. review, plan, critique)")
+    x.add_argument("--order", default="", help="comma-separated preferred member order")
+    x.add_argument("--member", default="", help="member name for --model / --effort")
+    x.add_argument("--model", default=None, help="default model for this scene+member")
+    x.add_argument("--effort", default=None, help="default effort for this scene+member")
+    x.add_argument("--json", action="store_true")
+    return p
+
+
+def main(argv: List[str] = None) -> int:
+    p = build_parser()
     args = p.parse_args(argv)
     st = store()
     try:
@@ -1246,6 +1305,7 @@ def main(argv: List[str] = None) -> int:
                 pathlib.Path(args.project),
                 handoff_id=args.handoff_id,
                 stale_rescue_only=args.stale_rescue,
+                all_pending=args.all_pending,
                 tool=args.tool,
                 session_id=args.session,
             )
@@ -1377,11 +1437,22 @@ def main(argv: List[str] = None) -> int:
                 print("lease drift detected")
         elif args.command == "lease-drift":
             root = st.project_root(pathlib.Path(args.project))
-            files_joined = ", ".join(args.file)
+            cwd_now = pathlib.Path.cwd().resolve()
+            resolved_inputs: List[str] = []
+            for raw_f in args.file:
+                fp_raw = pathlib.Path(raw_f).expanduser()
+                if not fp_raw.is_absolute():
+                    cand_cwd = (cwd_now / fp_raw).resolve()
+                    if cand_cwd.exists() and cand_cwd.is_relative_to(root):
+                        resolved_inputs.append(str(cand_cwd))
+                        continue
+                resolved_inputs.append(raw_f)
+            norm_files = st.normalize_files(root, resolved_inputs)
+            files_joined = ", ".join(norm_files)
             ld_summary = args.summary if (args.summary and files_joined in args.summary) else f"{args.summary}: {files_joined}"
             ld_payload: Dict[str, Any] = {
                 "kind": "workbench", "tool": args.tool, "summary": ld_summary,
-                "files": args.file, "project": str(root),
+                "files": norm_files, "project": str(root),
             }
             if args.session:
                 ld_payload["session_id"] = args.session
@@ -1399,7 +1470,7 @@ def main(argv: List[str] = None) -> int:
                     continue
                 if canon_tool_name(ev.get("tool")) != req_tool:
                     continue
-                if not any(st.paths_overlap([touched], ev.get("files", [])) for touched in args.file):
+                if not any(st.paths_overlap([touched], ev.get("files", [])) for touched in norm_files):
                     continue
                 ev_dt = parse_ts(ev.get("ts", ""))
                 if ref_dt is not None and ev_dt is not None and abs((ref_dt - ev_dt).total_seconds()) <= 10:
@@ -1560,7 +1631,7 @@ def main(argv: List[str] = None) -> int:
             print(migrate_markdown(root, st))
         elif args.command == "fleet":
             fm = FleetManager(st)
-            proj = pathlib.Path(args.project)
+            proj = pathlib.Path(getattr(args, "project", ".") or ".")
             if args.fleet_cmd == "dispatch":
                 res = fm.dispatch(
                     proj,
@@ -1575,6 +1646,9 @@ def main(argv: List[str] = None) -> int:
                     bg=args.bg,
                     open_window=args.open_window,
                     tool=args.tool,
+                    scene=args.scene,
+                    diff_base=args.diff_base,
+                    allow_nested=args.allow_nested,
                 )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -1605,9 +1679,18 @@ def main(argv: List[str] = None) -> int:
                 else:
                     print(f"# Fleet Summary: {res['run_id']} — {res['goal']}")
                     if res.get("ro_workspace_clean") is False:
-                        print(f"WARNING: unexpected main-workspace changes detected: {res['ro_unexpected_edits']}")
+                        if res.get("ro_head_changed"):
+                            hc = res["ro_head_changed"]
+                            print(
+                                f"WARNING: main workspace HEAD/branch changed during RO run: "
+                                f"{hc['before_head'][:8]}@{hc['before_branch']} -> {hc['after_head'][:8]}@{hc['after_branch']}"
+                            )
+                        if res.get("ro_unexpected_edits"):
+                            print(f"WARNING: unexpected main-workspace changes detected: {res['ro_unexpected_edits']}")
                         if res.get("ro_further_modified"):
                             print(f"WARNING: already-dirty files modified during the run: {res['ro_further_modified']}")
+                        if res.get("ro_reverted_or_deleted"):
+                            print(f"WARNING: pre-existing files reverted or deleted during the run: {res['ro_reverted_or_deleted']}")
                     for w in res["workers"]:
                         print(f"\n## {w['name']} [{w['agent']}:{w['mode']}] (terminal={w['terminal']}, status={w['status']}, source={w['source']})")
                         if w["diff_stat"]:
@@ -1615,9 +1698,15 @@ def main(argv: List[str] = None) -> int:
                         print(w["summary"] or "(empty)")
                         if w.get("patch"):
                             print(f"\n```diff\n{w['patch']}```")
+                    if res.get("verification_guidance"):
+                        print(f"\n[接下来] {res['verification_guidance']}")
             elif args.fleet_cmd == "send":
-                res = fm.send_to_worker(proj, args.worker, args.message, run_id=args.run_id, wait_turn=args.wait, timeout=args.timeout)
-                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"sent to {res['worker']} ({res['terminal']})")
+                res = fm.send_to_worker(
+                    proj, args.worker, args.message,
+                    run_id=args.run_id, wait_turn=args.wait, timeout=args.timeout,
+                    followup=args.followup, force=args.force,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"sent to {res['worker']} (round={res['round']}, terminal={res['terminal']})")
             elif args.fleet_cmd == "attach":
                 return fm.attach_worker(proj, args.worker, run_id=args.run_id)
             elif args.fleet_cmd == "apply":
@@ -1640,7 +1729,121 @@ def main(argv: List[str] = None) -> int:
                 else:
                     for r in rows:
                         print(f"{r['run_id']}  [{r.get('backend', 'hc')}:{r['status']}]  {r['created_at']}  workers={','.join(r['workers'])}  goal={r['goal']}")
+            elif args.fleet_cmd == "ask":
+                res = bc.run_ask(
+                    proj,
+                    args.task,
+                    scene_id=args.scene,
+                    to=args.to,
+                    me=args.me,
+                    resume=args.resume,
+                    diff_base=args.diff_base,
+                    model=args.model,
+                    effort=args.effort,
+                    allow_dirty=args.allow_dirty,
+                    force=args.force,
+                    allow_nested=args.allow_nested,
+                )
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    for w in res["warnings"]:
+                        print(f"[提示] {w}", file=sys.stderr)
+                    print(res["answer"])
+                    print(f"\n[接下来] {res['after_guidance']}")
+                    if res["session"]:
+                        print(f"[会话 ID：{res['session']}]（复核/追问请加 --resume {res['session']}）")
+                    if res["guard_problems"]:
+                        for gp in res["guard_problems"]:
+                            print(f"[护栏告警] {gp}", file=sys.stderr)
+                if res["guard_triggered"]:
+                    return 3
+            elif args.fleet_cmd == "show":
+                guide = bc.show_guide(me=args.me)
+                if args.json:
+                    print(json.dumps(guide, ensure_ascii=False, indent=2))
+                else:
+                    print(f"配置文件: {guide['config_path']}")
+                    print(f"自定义场景目录: {guide['user_scenes_dir']}")
+                    print("\n可用成员:")
+                    for mname, m in guide["members"].items():
+                        me_tag = "（你自己）" if mname == guide["me"] else ""
+                        print(f"  - {mname}{me_tag} [{m['kind']}]: {m.get('label') or mname}")
+                    print("\n可用场景（baton fleet ask --scene <id> 或 baton fleet dispatch --scene <id>）:")
+                    for sc in guide["scenes"]:
+                        extra = []
+                        if sc["diff"]:
+                            extra.append("自动附diff")
+                        if not sc["exec"]:
+                            extra.append("禁执行代码")
+                        if sc["max_rounds"]:
+                            extra.append(f"最多{sc['max_rounds']}轮")
+                        tag = f" ({', '.join(extra)})" if extra else ""
+                        print(f"  - {sc['id']:<10} {sc['name']} [{sc['access']}]{tag} -> 默认:{sc['default_member'] or '无'} | {sc['gist']}")
+                        if sc["say"]:
+                            print(f"      示例话术: 「{sc['say']}」")
+            elif args.fleet_cmd == "setup":
+                res = bc.setup_members()
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"已扫描并写入配置：{res['config_path']}")
+                    for mname, m in res["members"].items():
+                        me_tag = "（你自己）" if mname == res["me"] else ""
+                        print(f"  - {mname}{me_tag} [{m['kind']}]: {m.get('label') or mname}")
+                    if res["acp_hints"]:
+                        print(f"发现疑似 ACP 程序（可用 `baton fleet member` 手动接入）：{', '.join(res['acp_hints'])}")
+            elif args.fleet_cmd == "scenes":
+                rows = bc.list_scenes()
+                if args.json:
+                    print(json.dumps(rows, ensure_ascii=False, indent=2))
+                else:
+                    for sc in rows:
+                        print(f"{sc['id']:<12} [{sc['access']}] {sc['name']} — {sc['gist']} ({sc['source']})")
+            elif args.fleet_cmd == "member":
+                raw_cmd = list(args.cmd)
+                if raw_cmd and raw_cmd[0] == "--":
+                    raw_cmd = raw_cmd[1:]
+                res = bc.add_member(
+                    args.name, args.kind, raw_cmd,
+                    model=args.model, effort=args.effort,
+                    env_file=args.env_file, short=args.short, label=args.label,
+                )
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"已登记成员 {res['name']} [{res['member']['kind']}] -> {' '.join(res['member']['cmd'])}")
+                    for w in res["warnings"]:
+                        print(f"[提醒] {w}", file=sys.stderr)
+            elif args.fleet_cmd == "models":
+                res = bc.list_models(args.member_name)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    for w in res.get("warnings") or []:
+                        print(f"[提醒] {w}", file=sys.stderr)
+                    if res.get("raw"):
+                        print(res["raw"])
+                    elif res.get("info"):
+                        for k, label in (("model", "模型"), ("effort", "深度"), ("mode", "模式")):
+                            vals = res["info"].get(k) or []
+                            print(f"{label}：{'、'.join(map(str, vals)) or '默认'}")
+                    elif res.get("note"):
+                        print(res["note"])
+            elif args.fleet_cmd == "set":
+                order_list = [s.strip() for s in args.order.split(",") if s.strip()] if args.order else None
+                res = bc.set_scene_preference(
+                    args.scene_id,
+                    order=order_list,
+                    member=args.member or None,
+                    model=args.model,
+                    effort=args.effort,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"已更新场景 {res['scene']} 偏好设置")
         return 0
+    except bc.CastError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return exc.code
     except (ValueError, ActiveLeaseError, FileNotFoundError, RuntimeError, OSError, TimeoutError, subprocess.SubprocessError, sqlite3.Error) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

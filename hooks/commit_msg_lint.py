@@ -34,7 +34,7 @@ ANY_FIVE_SECTION_HEADING = re.compile(r"^\s*## [1-5]\.\s")
 SCISSORS_LINE_RE = re.compile(r"^#\s*-+\s*>8\s*-+\s*$")
 GIT_COMMENT_LINE_RE = re.compile(r"^#(?:\s|$)")
 
-META_LINE = re.compile(r"^(Agent Tool|Session ID):", re.IGNORECASE)
+META_LINE = re.compile(r"^\s*(Agent Tool|Session ID):", re.IGNORECASE)
 # `\s*` before the anchor: `.match()` with a bare `^` was defeated by a single
 # leading space, which git does NOT strip from trailers. The vendor list is
 # widened to a generic "any AI/agent co-author" shape so a custom agent name

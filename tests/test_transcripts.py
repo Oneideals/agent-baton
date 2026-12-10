@@ -1133,6 +1133,114 @@ class NineToolsAdaptersTests(unittest.TestCase):
         nested_wt.mkdir(parents=True)
         self.assertEqual(bt.match_project_path(str(nested_wt), self.project, [nested_wt]), "sibling_worktree")
 
+    def test_security_redaction_schema_confinement_and_edge_regressions(self):
+        import time
+
+        # 1. Plural keys, Authorization Token/ApiKey, gh[pousr]_, single-token URL, yet LLM token counts survive
+        p_sec = "sk-proj-" + "plural1234567890"
+        p_pass = "db-pass-" + "plural-9999"
+        p_sec2 = "sec-plural-" + "9999"
+        p_tok = "tok_abc_" + "123456789"
+        p_key = "key_xyz_" + "123456789"
+        p_pat = "glpat-" + "token998877"
+        raw = json.dumps({
+            "api_keys": p_sec,
+            "passwords": p_pass,
+            "secrets": p_sec2,
+            "input_tokens": 1200,
+            "output_tokens": 350,
+            "auth": "Authorization: Token " + p_tok,
+            "api": "Authorization: ApiKey " + p_key,
+            "gh": "ghu_" + "A" * 24 + " " + "ghr_" + "B" * 24,
+            "url": f"https://{p_pat}@gitlab.com/org/repo.git",
+        })
+        red = bt.redact_unbounded(raw)
+        for leaked in (p_sec, p_pass, p_sec2, p_tok, p_key, p_pat, "A" * 24, "B" * 24):
+            self.assertNotIn(leaked, red)
+        self.assertIn("1200", red)
+        self.assertIn("350", red)
+
+        # Linear-time ReDoS immunity on long escaped-quote payloads
+        t0 = time.monotonic()
+        _ = bt.redact_unbounded('{"text": "token=\\"' + ('a\\"b' * 2500) + '"}')
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # 2. _detect_shell_error handles camelCase tool names & trailing exit code after earlier 0
+        self.assertEqual(bt._detect_shell_error("Command exited with code 0\n...\nCommand exited with code 2", "runCommand"), (True, 2))
+
+        # 3. Cross-tool schema rejection & outside-root path confinement
+        cx_foreign = self.root / "foreign_codex.jsonl"
+        cx_foreign.write_text(json.dumps({
+            "type": "session_meta", "timestamp": "2026-12-01T10:00:00Z",
+            "payload": {"id": "cx-f1", "cwd": str(self.project)},
+        }) + "\n", encoding="utf-8")
+        self.assertIsNone(bt.load_transcript("claude", str(cx_foreign), self.project))
+        self.assertIsNone(bt.load_transcript("claude", str(cx_foreign), self.project, allow_outside_root=True))
+
+        outside_cc = self.root / "outside_cc.jsonl"
+        outside_cc.write_text(json.dumps({
+            "type": "user", "sessionId": "out-1", "cwd": str(self.project),
+            "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "user", "content": "secret file"},
+        }) + "\n", encoding="utf-8")
+        self.assertIsNone(bt.load_transcript("claude", str(outside_cc), self.project))
+        self.assertIsNotNone(bt.load_transcript("claude", str(outside_cc), self.project, allow_outside_root=True))
+
+        # 4. Pi tree header_ids: parentId pointing to session header does NOT trigger linear fallback
+        pi_dir = self.root / "hdr_pi"
+        (pi_dir / "sessions").mkdir(parents=True)
+        (pi_dir / "sessions" / "hdr-1.jsonl").write_text("\n".join([
+            json.dumps({"type": "session", "id": "hdr-1", "cwd": str(self.project)}),
+            json.dumps({"type": "message", "id": "abandoned", "parentId": "hdr-1", "message": {"role": "user", "content": "ABANDONED_BRANCH"}}),
+            json.dumps({"type": "message", "id": "keep1", "parentId": "hdr-1", "message": {"role": "user", "content": "ACTIVE_BRANCH"}}),
+        ]) + "\n", encoding="utf-8")
+        old_pi = os.environ.get("PI_HOME")
+        os.environ["PI_HOME"] = str(pi_dir)
+        try:
+            pi_tr = bt.load_transcript("pi", "hdr-1", self.project)
+            self.assertEqual([t.text for t in pi_tr.turns], ["ACTIVE_BRANCH"])
+            self.assertFalse(pi_tr.loss.warnings)
+        finally:
+            if old_pi is None:
+                os.environ.pop("PI_HOME", None)
+            else:
+                os.environ["PI_HOME"] = old_pi
+
+        # 5. Grok preserves assistant text alongside encrypted_content; Antigravity chunks sort naturally (10 after 9)
+        grok_dir = self.root / "enc_grok"
+        enc = urllib.parse.quote(str(self.project.resolve()), safe="")
+        gsdir = grok_dir / "sessions" / enc / "gk-enc"
+        gsdir.mkdir(parents=True)
+        (gsdir / "chat_history.jsonl").write_text(json.dumps({
+            "role": "assistant", "encrypted_content": "cipher123", "content": "KEEP_ASSISTANT_TEXT",
+        }) + "\n", encoding="utf-8")
+        old_grok = os.environ.get("GROK_HOME")
+        os.environ["GROK_HOME"] = str(grok_dir)
+        try:
+            gk_tr = bt.load_transcript("grok", "gk-enc", self.project)
+            self.assertEqual(gk_tr.loss.encrypted_reasoning_blocks, 1)
+            self.assertIn("KEEP_ASSISTANT_TEXT", gk_tr.turns[0].text)
+        finally:
+            if old_grok is None:
+                os.environ.pop("GROK_HOME", None)
+            else:
+                os.environ["GROK_HOME"] = old_grok
+
+        ag_root = self.root / "nat_ag"
+        chunks = ag_root / "brain" / "ag-chunk-1" / ".system_generated" / "logs" / "chunks" / "transcript"
+        chunks.mkdir(parents=True)
+        (chunks / "9.jsonl").write_text(json.dumps({"source": "USER_EXPLICIT", "content": "TURN_9"}) + "\n", encoding="utf-8")
+        (chunks / "10.jsonl").write_text(json.dumps({"source": "USER_EXPLICIT", "content": "TURN_10"}) + "\n", encoding="utf-8")
+        old_ag = os.environ.get("ANTIGRAVITY_HOME")
+        os.environ["ANTIGRAVITY_HOME"] = str(ag_root)
+        try:
+            ag_tr = bt.load_transcript("antigravity", "ag-chunk-1", self.project)
+            self.assertEqual([t.text for t in ag_tr.turns], ["TURN_9", "TURN_10"])
+        finally:
+            if old_ag is None:
+                os.environ.pop("ANTIGRAVITY_HOME", None)
+            else:
+                os.environ["ANTIGRAVITY_HOME"] = old_ag
+
 
 if __name__ == "__main__":
     unittest.main()

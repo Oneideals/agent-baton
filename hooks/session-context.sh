@@ -58,6 +58,7 @@ def canon_tool(val: str) -> str:
     return ALIASES.get(s, s)
 
 cwd = proj_env or pwd_arg or os.getcwd()
+session_id = ""
 try:
     if stdin_fd >= 0:
         with os.fdopen(stdin_fd, "rb", closefd=False) as fh:
@@ -69,6 +70,11 @@ try:
                     v = payload.get(k)
                     if isinstance(v, str) and v.strip():
                         cwd = os.path.expanduser(v.strip())
+                        break
+                for sk in ("session_id", "sessionId", "conversation_id", "conversationId"):
+                    sv = payload.get(sk)
+                    if isinstance(sv, str) and sv.strip():
+                        session_id = sv.strip()
                         break
 except Exception:
     pass
@@ -147,7 +153,8 @@ if root:
                         plines.append(f"- [{mode}] {hid} ({src}{acct} -> {to_t}, ws={ws}): {h.get('summary', '')}")
                         if h.get("handoff_md_path"):
                             plines.append(f"  Brief: {h['handoff_md_path']}")
-                        plines.append(f"  接力命令: baton resume {shlex.quote(str(proj))} --tool {shlex.quote(str(tool_arg))}{same_flag} --handoff-id {shlex.quote(str(hid))}")
+                        sess_flag = f" --session {shlex.quote(session_id)}" if session_id else ""
+                        plines.append(f"  接力命令: baton resume {shlex.quote(str(proj))} --tool {shlex.quote(str(tool_arg))}{same_flag}{sess_flag} --handoff-id {shlex.quote(str(hid))}")
                     pending_block = "\n".join(plines)
                     priority_parts.append("[待接力任务 (Pending Handoffs)]\n" + pending_block + "\n")
     except Exception:
@@ -157,8 +164,11 @@ if root:
         dirty = (st_json.get("git") or {}).get("state") == "dirty"
         if dirty or (st_json.get("active_leases") or []) or (st_json.get("expired_leases") or []):
             try:
+                sess_cmd = [baton_bin, "sessions", root, "--limit", "5", "--json"]
+                if session_id:
+                    sess_cmd.extend(["--exclude-session", session_id])
                 sr = subprocess.run(
-                    [baton_bin, "sessions", root, "--limit", "5", "--json"],
+                    sess_cmd,
                     capture_output=True, text=True, errors="replace", timeout=6,
                 )
                 sess = json.loads(sr.stdout or "[]") if sr.returncode == 0 else []
@@ -182,10 +192,11 @@ if root:
                         if not str(item.get("title") or "").strip().lower().startswith(("/baton-resume", "baton resume"))
                     ]
                     top = (non_boot or recent)[0]
+                    sess_flag = f" --session {shlex.quote(session_id)}" if session_id else ""
                     priority_parts.append(
                         "[离线救援提示 (Offline Rescue)]\n"
                         f"检测到未提交改动或未闭/刚过期租约且存在近 24 小时本地会话 [{top.get('tool', '')}] {top.get('session_id', '')} ({top.get('updated_at', '')})。\n"
-                        f"如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool {shlex.quote(str(tool_arg))} --auto\n"
+                        f"如上个账号因额度耗尽突然中断，请运行: baton resume {shlex.quote(str(root))} --tool {shlex.quote(str(tool_arg))}{sess_flag} --auto\n"
                     )
             except Exception:
                 pass

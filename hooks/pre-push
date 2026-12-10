@@ -57,14 +57,27 @@ EOF
 # Only treat `chore(baton):` commits as projection-only when ALL touched files
 # stay strictly within Baton projection artifacts; code commits using that prefix
 # must still require explicit USER_APPROVED=1.
+non_wip_remote_not_args() {
+  # Exclude commits already reachable from non-wip/draft remote branches, while
+  # still scanning commits pushed previously only to `origin/wip/*` or `origin/draft/*`.
+  git for-each-ref --format='%(refname)' refs/remotes/ 2>/dev/null \
+    | grep -vE '^refs/remotes/[^/]+/(wip|draft)/' \
+    | grep -vE '^refs/remotes/[^/]+/HEAD$' || true
+}
+
 baton_commits_touch_source() {
   _range_type="$1"
   _rsha="$2"
   _lsha="$3"
   if [ "$_range_type" = "range" ]; then
-    _files=$(git log "${_rsha}..${_lsha}" --grep="^chore(baton):" --name-only --pretty=format:"" 2>/dev/null) || return 0
+    _files=$(git log -m "${_rsha}..${_lsha}" --grep="^chore(baton):" --name-only --pretty=format:"" 2>/dev/null) || return 0
   else
-    _files=$(git log "${_lsha}" --grep="^chore(baton):" --name-only --pretty=format:"" --not --remotes 2>/dev/null) || return 0
+    _not_refs=$(non_wip_remote_not_args)
+    if [ -n "$_not_refs" ]; then
+      _files=$(printf '%s\n' "$_not_refs" | xargs git log -m "${_lsha}" --grep="^chore(baton):" --name-only --pretty=format:"" --not 2>/dev/null) || return 0
+    else
+      _files=$(git log -m "${_lsha}" --grep="^chore(baton):" --name-only --pretty=format:"" 2>/dev/null) || return 0
+    fi
   fi
   _old_ifs="$IFS"
   IFS='
@@ -102,8 +115,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       [ -z "$NEEDS_APPROVAL" ] && baton_commits_touch_source "range" "$remote_sha" "$local_sha" && NEEDS_APPROVAL="commits"
     fi
   else
-    # New branch (remote_sha is all zeros): compare against ALL remotes.
-    NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not --remotes 2>/dev/null) || NEEDS_APPROVAL="git-log-failed"
+    # New branch (remote_sha is all zeros): compare against non-wip/draft remote branches.
+    _not_refs=$(non_wip_remote_not_args)
+    if [ -n "$_not_refs" ]; then
+      NON_PROJECTION_COMMITS=$(printf '%s\n' "$_not_refs" | xargs git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" --not 2>/dev/null) || NEEDS_APPROVAL="git-log-failed"
+    else
+      NON_PROJECTION_COMMITS=$(git log "${local_sha}" --oneline --invert-grep --grep="^chore(baton):" 2>/dev/null) || NEEDS_APPROVAL="git-log-failed"
+    fi
     [ -n "$NON_PROJECTION_COMMITS" ] && NEEDS_APPROVAL="commits"
     [ -z "$NEEDS_APPROVAL" ] && baton_commits_touch_source "new" "" "$local_sha" && NEEDS_APPROVAL="commits"
   fi
@@ -121,7 +139,12 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         if [ -n "$remote_sha" ] && [ "$remote_sha" != "0000000000000000000000000000000000000000" ] && git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
           WIP_COMMITS=$(git log "${remote_sha}..${local_sha}" --format="%h %s" 2>/dev/null | grep -iE '^[0-9a-f]+ (wip|checkpoint)(\([^)]+\))?!?: ' || true)
         else
-          WIP_COMMITS=$(git log "${local_sha}" --format="%h %s" --not --remotes 2>/dev/null | grep -iE '^[0-9a-f]+ (wip|checkpoint)(\([^)]+\))?!?: ' || true)
+          _not_refs=$(non_wip_remote_not_args)
+          if [ -n "$_not_refs" ]; then
+            WIP_COMMITS=$(printf '%s\n' "$_not_refs" | xargs git log "${local_sha}" --format="%h %s" --not 2>/dev/null | grep -iE '^[0-9a-f]+ (wip|checkpoint)(\([^)]+\))?!?: ' || true)
+          else
+            WIP_COMMITS=$(git log "${local_sha}" --format="%h %s" 2>/dev/null | grep -iE '^[0-9a-f]+ (wip|checkpoint)(\([^)]+\))?!?: ' || true)
+          fi
         fi
         if [ -n "$WIP_COMMITS" ]; then
           reject_wip_push

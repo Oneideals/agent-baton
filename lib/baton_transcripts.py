@@ -21,7 +21,9 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import urllib.parse
+from collections import deque
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 SUPPORTED_TOOLS: Tuple[str, ...] = (
@@ -86,11 +88,16 @@ _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
 )
 _BASIC_AUTH_RE = re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}")
+_AUTH_HEADER_RE = re.compile(r"(?i)(\bAuthorization\s*[:=]\s*(?:Bearer|Token|ApiKey)\s+)[^\s,\"';\\]{4,}")
 _URL_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]{0,15}://)([^/\s:@]{1,128}):([^/\s@]{1,256})@")
+_URL_SINGLE_CRED_RE = re.compile(r"(\b(?:git\+)?https?://)([^/\s:@]{8,256})@")
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:(?:^|_|-)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|private[_-]?key|cookie|authorization|credential)(?:$|_|-|[0-9])|(?:^|_|-)(?:id|auth|access|refresh|session|csrf|bearer|api|private|client|oauth|pat|github|slack|bot)?[_-]?token$)"
+    r"(?i)(?:(?:^|_|-)(?:api[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|auth[_-]?tokens?|session[_-]?tokens?|bearer[_-]?tokens?|csrf[_-]?tokens?|oauth[_-]?tokens?|pat[_-]?tokens?|github[_-]?tokens?|slack[_-]?tokens?|bot[_-]?tokens?|private[_-]?tokens?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|secrets?|passwords?|passwd|cookies?|authorization|credentials?)(?:$|_|-|[0-9])|(?:^|_|-)(?:[a-z0-9]+[_-])?token$)"
 )
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_KV_ASSIGN_PREFIX_RE = re.compile(
+    r"""(?:\\?["'])?\b([A-Za-z_][A-Za-z0-9_-]{1,64})\b(?:\\?["'])?[ \t]*[:=][ \t]*"""
+)
 _PROSE_AFTER_COLON = frozenset({
     "the", "a", "an", "this", "that", "is", "are", "was", "were", "represents",
     "contains", "stores", "holds", "means", "returns", "accepts", "requires",
@@ -102,10 +109,7 @@ _UNBOUNDED_SECRET_PATTERNS: Tuple[re.Pattern[str], ...] = (
     _PEM_RE,
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{16,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,})\b"),
-    re.compile(
-        r"""(?i)((?:\\?["'])?\b(?:[A-Z0-9_]*(?:API_?KEY|ACCESS_?TOKEN|REFRESH_?TOKEN|AUTH_?TOKEN|SESSION_?TOKEN|BEARER_?TOKEN|SECRET_?KEY|CLIENT_?SECRET|PRIVATE_?KEY|PRIVATE_?TOKEN|TOKEN|SECRET|PASSWORD|PASSWD|COOKIE)[A-Z0-9_]*|api[_-]?key|private[_-]?key|token|password|secret|cookie)(?:\\?["'])?\s*[:=]\s*)(?:\\"[^"\n]{4,}?(?:\\"|$)|"(?:\\.|[^"\\\n]){4,}(?:"|$)|'(?:\\.|[^'\\\n]){4,}(?:'|$)|[^\s,;"'\\}]{4,})"""
-    ),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,})\b"),
 )
 
 _MATCH_RANK = {"exact": 0, "subdir": 1, "sibling_worktree": 2, "all": 3}
@@ -133,28 +137,103 @@ def canonical_tool_name(tool: str) -> str:
     return TOOL_ALIASES.get(t, t)
 
 
-def _redact_assignment(m: re.Match[str]) -> str:
-    prefix = m.group(1)
-    val = m.group(0)[len(prefix):]
-    if len(val) >= 2 and val.startswith('\\"'):
-        return prefix + ('\\"[REDACTED]\\"' if len(val) >= 4 and val.endswith('\\"') else '\\"[REDACTED]')
-    if val.startswith('"'):
-        return prefix + ('"[REDACTED]"' if len(val) >= 2 and val.endswith('"') else '"[REDACTED]')
-    if val.startswith("'"):
-        return prefix + ("'[REDACTED]'" if len(val) >= 2 and val.endswith("'") else "'[REDACTED]")
-    # Avoid false positives on normal prose like "The token: represents ..."
-    key_part = prefix.rstrip()
-    if key_part.endswith(":"):
-        key_token = key_part[:-1].strip()
-        if (
-            key_token
-            and key_token[0] not in ('"', "'", "\\")
-            and "_" not in key_token
-            and "-" not in key_token
-            and val.lower() in _PROSE_AFTER_COLON
-        ):
-            return m.group(0)
-    return prefix + "[REDACTED]"
+def _redact_kv_assignments(text: str) -> str:
+    """Linear-time O(N) redaction of sensitive key=value / key: value assignments."""
+    parts: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _KV_ASSIGN_PREFIX_RE.search(text, pos)
+        if m is None:
+            parts.append(text[pos:])
+            break
+        key = m.group(1)
+        if not _is_sensitive_key(key):
+            parts.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+
+        val_start = m.end()
+        if val_start >= n:
+            parts.append(text[pos:])
+            break
+
+        prefix = m.group(0)
+        parts.append(text[pos:val_start])
+
+        # 1. JSON-escaped quote: \"...\"
+        if text.startswith('\\"', val_start):
+            i = val_start + 2
+            closed = False
+            while i < n and text[i] != "\n":
+                if text.startswith('\\"', i):
+                    closed = True
+                    break
+                i += 1
+            if i - (val_start + 2) >= 4:
+                parts.append('\\"[REDACTED]\\"' if closed else '\\"[REDACTED]')
+                pos = (i + 2) if closed else i
+                continue
+            pos = val_start + 2
+            parts.append('\\"')
+            continue
+
+        # 2. Double-quoted or single-quoted string
+        if text[val_start] in ('"', "'"):
+            q = text[val_start]
+            i = val_start + 1
+            closed = False
+            while i < n and text[i] != "\n":
+                ch = text[i]
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == q:
+                    closed = True
+                    break
+                i += 1
+            if i - (val_start + 1) >= 4:
+                parts.append(f"{q}[REDACTED]{q}" if closed else f"{q}[REDACTED]")
+                pos = (i + 1) if closed else i
+                continue
+            parts.append(q)
+            pos = val_start + 1
+            continue
+
+        # 3. Unquoted scalar token
+        i = val_start
+        while i < n and text[i] not in ' \t\r\n,;"\'\\}':
+            i += 1
+        val = text[val_start:i]
+        if len(val) < 4:
+            parts.append(val)
+            pos = i
+            continue
+
+        key_low = key.lower()
+        key_part = prefix.rstrip()
+        # Preserve Authorization: Bearer/Basic/Token/ApiKey prefixes handled by dedicated regexes,
+        # and avoid false positives on normal English prose like "The token: represents ...".
+        if key_low == "authorization" and val.lower() in ("bearer", "basic", "token", "apikey"):
+            parts.append(val)
+            pos = i
+            continue
+        if key_part.endswith(":"):
+            key_token = key_part[:-1].strip()
+            if (
+                key_token
+                and key_token[0] not in ('"', "'", "\\")
+                and "_" not in key_token
+                and "-" not in key_token
+                and val.lower() in _PROSE_AFTER_COLON
+            ):
+                parts.append(val)
+                pos = i
+                continue
+
+        parts.append("[REDACTED]")
+        pos = i
+    return "".join(parts)
 
 
 def redact_unbounded(text: str) -> str:
@@ -162,12 +241,14 @@ def redact_unbounded(text: str) -> str:
     if not isinstance(text, str) or not text:
         return "" if text is None else str(text)
     out = _PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    out = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", out)
     out = _UNBOUNDED_SECRET_PATTERNS[1].sub("Bearer [REDACTED]", out)
     out = _BASIC_AUTH_RE.sub("Basic [REDACTED]", out)
     out = _URL_CRED_RE.sub(r"\1[REDACTED]:[REDACTED]@", out)
+    out = _URL_SINGLE_CRED_RE.sub(r"\1[REDACTED]@", out)
     out = _UNBOUNDED_SECRET_PATTERNS[2].sub("[REDACTED_JWT]", out)
     out = _UNBOUNDED_SECRET_PATTERNS[3].sub("[REDACTED]", out)
-    out = _UNBOUNDED_SECRET_PATTERNS[4].sub(_redact_assignment, out)
+    out = _redact_kv_assignments(out)
     return out
 
 
@@ -305,6 +386,17 @@ def normalize_timestamp(value: Any) -> str:
         return ""
 
 
+def _is_path_within(candidate: pathlib.Path, root: pathlib.Path) -> bool:
+    try:
+        return candidate.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
+def _looks_like_path_ref(ref: str) -> bool:
+    return "/" in ref or "\\" in ref or ref.startswith(".") or ref.startswith("~") or ref.endswith(".jsonl")
+
+
 def _file_mtime_iso(path: pathlib.Path) -> str:
     try:
         return normalize_timestamp(path.stat().st_mtime)
@@ -431,6 +523,26 @@ class CanonicalTranscript:
     metadata: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
+def _copy_db_snapshot(db_path: pathlib.Path, snap_db: pathlib.Path) -> None:
+    shutil.copy2(db_path, snap_db)
+    if hasattr(os, "chmod"):
+        try:
+            os.chmod(snap_db, 0o600)
+        except OSError:
+            pass
+    for suffix in ("-wal", "-journal"):
+        dst = pathlib.Path(str(snap_db) + suffix)
+        dst.unlink(missing_ok=True)
+        sidecar = pathlib.Path(str(db_path) + suffix)
+        if sidecar.exists() and sidecar.is_file():
+            try:
+                shutil.copy2(sidecar, dst)
+                if hasattr(os, "chmod"):
+                    os.chmod(dst, 0o600)
+            except OSError:
+                pass
+
+
 @contextlib.contextmanager
 def sqlite_readonly(db_path: pathlib.Path) -> Iterator[sqlite3.Connection]:
     """Open SQLite strictly read-only without ever mutating or creating sidecars in the source directory."""
@@ -465,29 +577,37 @@ def sqlite_readonly(db_path: pathlib.Path) -> Iterator[sqlite3.Connection]:
             tmp_dir = tempfile.TemporaryDirectory(prefix="baton-ro-db-")
             os.chmod(tmp_dir.name, 0o700)
             snap_db = pathlib.Path(tmp_dir.name) / db_path.name
-            shutil.copy2(db_path, snap_db)
-            for suffix in ("-wal", "-journal"):
-                sidecar = pathlib.Path(str(db_path) + suffix)
-                if sidecar.exists() and sidecar.is_file():
+            for attempt in range(2):
+                _copy_db_snapshot(db_path, snap_db)
+                snap_uri = f"file:{urllib.parse.quote(str(snap_db))}?mode=ro"
+                try:
+                    conn = sqlite3.connect(snap_uri, uri=True, timeout=1.0)
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                    break
+                except sqlite3.Error:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
                     try:
-                        shutil.copy2(sidecar, pathlib.Path(str(snap_db) + suffix))
-                    except OSError:
-                        pass
-            snap_uri = f"file:{urllib.parse.quote(str(snap_db))}?mode=ro"
-            try:
-                conn = sqlite3.connect(snap_uri, uri=True, timeout=1.0)
-                conn.execute("PRAGMA query_only = ON")
-                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            except sqlite3.Error:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    conn = None
-                conn = sqlite3.connect(str(snap_db), timeout=1.0)
-                conn.execute("PRAGMA query_only = ON")
-                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                        conn = sqlite3.connect(str(snap_db), timeout=1.0)
+                        conn.execute("PRAGMA query_only = ON")
+                        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                        break
+                    except sqlite3.Error:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                        if attempt == 0:
+                            time.sleep(0.05)
+                            continue
+                        raise
         yield conn
     finally:
         if conn is not None:
@@ -686,7 +806,8 @@ def _is_shell_like_tool(tool_name: str) -> bool:
     name = (tool_name or "").strip()
     if not name:
         return True
-    return bool(_SHELL_EXEC_TOOL_RE.search(name))
+    norm = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", name)
+    return bool(_SHELL_EXEC_TOOL_RE.search(name) or _SHELL_EXEC_TOOL_RE.search(norm))
 
 
 def _detect_shell_error(output_text: str, tool_name: str = "") -> Tuple[bool, Optional[int]]:
@@ -709,13 +830,15 @@ def _detect_shell_error(output_text: str, tool_name: str = "") -> Tuple[bool, Op
                         return (cand != 0, cand if cand != 0 else None)
         except json.JSONDecodeError:
             pass
-    m = re.search(
-        r'(?i)(?:"?(?:exit(?:ed)?(?:\s+with)?\s+code|exit_code|exitCode|returncode)"?)\s*[:=]?\s*(-?\d+)',
-        output_text,
+    matches = list(
+        re.finditer(
+            r'(?i)(?:"?(?:exit(?:ed)?(?:\s+with)?\s+code|exit_code|exitCode|returncode)"?)\s*[:=]?\s*(-?\d+)',
+            output_text,
+        )
     )
-    if not m:
-        m = re.search(r"(?m)^exit:\s*(-?\d+)\b", output_text)
-    if m:
+    if not matches:
+        matches = list(re.finditer(r"(?m)^exit:\s*(-?\d+)\b", output_text))
+    for m in reversed(matches):
         try:
             code = int(m.group(1))
             if code != 0:
@@ -825,7 +948,7 @@ def _discover_claude(project: pathlib.Path, worktrees: Sequence[pathlib.Path], a
                     title = extracted
             if cwd and has_custom_title:
                 break
-            if cwd and title and lines_scanned >= 100:
+            if (cwd and title and lines_scanned >= 100) or lines_scanned >= 200:
                 break
         if not saw_valid:
             continue
@@ -859,12 +982,22 @@ def _discover_claude(project: pathlib.Path, worktrees: Sequence[pathlib.Path], a
     return out
 
 
-def _load_claude(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
+def _load_claude(
+    session_ref: str,
+    project: Optional[pathlib.Path],
+    *,
+    allow_outside_root: bool = False,
+) -> Optional[CanonicalTranscript]:
     session_ref = (session_ref or "").strip()
     if not session_ref:
         return None
     fp = pathlib.Path(session_ref).expanduser()
-    if not fp.is_file():
+    if fp.is_file():
+        if not allow_outside_root and not _is_path_within(fp, _claude_root()):
+            return None
+    else:
+        if not allow_outside_root and _looks_like_path_ref(session_ref):
+            return None
         projects_dir = _claude_root() / "projects"
         all_jsonl = sorted(
             (p for p in projects_dir.rglob("*.jsonl") if not _is_claude_subagent_file(p, projects_dir)),
@@ -895,9 +1028,17 @@ def _load_claude(session_ref: str, project: Optional[pathlib.Path]) -> Optional[
     session_id = fp.stem
     title = ""
     last_ts = _file_mtime_iso(fp)
+    saw_claude = False
 
     for obj in iter_jsonl_safe(fp, loss):
         otype = obj.get("type", "")
+        if (
+            "sessionId" in obj
+            or (otype == "custom-title" and "customTitle" in obj)
+            or (otype in ("user", "assistant") and isinstance(obj.get("message"), dict))
+            or (otype in ("system", "summary") and ("subtype" in obj or "summary" in obj or "parentUuid" in obj))
+        ):
+            saw_claude = True
         if obj.get("cwd") and not cwd:
             cwd = str(obj["cwd"])
         if obj.get("sessionId"):
@@ -992,6 +1133,9 @@ def _load_claude(session_ref: str, project: Optional[pathlib.Path]) -> Optional[
             txt = _flatten_text_blocks(content, loss)
             turns.append(CanonicalTurn(turn=0, role="assistant", ts=ts, tool_source="claude", text=txt, tool_calls=tcalls))
 
+    if not saw_claude:
+        return None
+
     return CanonicalTranscript(
         tool="claude", session_id=session_id, cwd=cwd, source_path=str(fp),
         title=title or session_id, updated_at=last_ts,
@@ -1037,8 +1181,10 @@ def _discover_codex(project: pathlib.Path, worktrees: Sequence[pathlib.Path], al
         title = ""
         updated = _file_mtime_iso(fp)
         saw_valid = False
+        lines_scanned = 0
         for obj in iter_jsonl_safe(fp):
             saw_valid = True
+            lines_scanned += 1
             t = obj.get("type")
             pl = obj.get("payload") or {}
             if t == "session_meta" and isinstance(pl, dict):
@@ -1050,7 +1196,7 @@ def _discover_codex(project: pathlib.Path, worktrees: Sequence[pathlib.Path], al
                     cand_title = _extract_codex_title(txt)
                     if cand_title:
                         title = cand_title
-            if cwd and title:
+            if (cwd and title) or lines_scanned >= 200:
                 break
         if not saw_valid:
             continue
@@ -1064,12 +1210,22 @@ def _discover_codex(project: pathlib.Path, worktrees: Sequence[pathlib.Path], al
     return out
 
 
-def _load_codex(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
+def _load_codex(
+    session_ref: str,
+    project: Optional[pathlib.Path],
+    *,
+    allow_outside_root: bool = False,
+) -> Optional[CanonicalTranscript]:
     session_ref = (session_ref or "").strip()
     if not session_ref:
         return None
     fp = pathlib.Path(session_ref).expanduser()
-    if not fp.is_file():
+    if fp.is_file():
+        if not allow_outside_root and not _is_path_within(fp, _codex_root()):
+            return None
+    else:
+        if not allow_outside_root and _looks_like_path_ref(session_ref):
+            return None
         sess_dir = _codex_root() / "sessions"
         all_jsonl = sorted(sess_dir.rglob("*.jsonl"), key=_safe_mtime, reverse=True) if sess_dir.exists() else []
         matches = [
@@ -1100,9 +1256,12 @@ def _load_codex(session_ref: str, project: Optional[pathlib.Path]) -> Optional[C
     session_id = fp.stem
     title = ""
     last_ts = _file_mtime_iso(fp)
+    saw_codex = False
 
     for obj in iter_jsonl_safe(fp, loss):
         t = obj.get("type")
+        if t in ("session_meta", "turn_context", "response_item", "event_msg", "compacted"):
+            saw_codex = True
         pl = _as_dict(obj.get("payload"))
         ts = normalize_timestamp(obj.get("timestamp"))
         if ts:
@@ -1161,6 +1320,9 @@ def _load_codex(session_ref: str, project: Optional[pathlib.Path]) -> Optional[C
                         tc.error_excerpt = _redact_excerpt(out_txt)
                     else:
                         tc.status = "ok"
+
+    if not saw_codex:
+        return None
 
     return CanonicalTranscript(
         tool="codex", session_id=session_id, cwd=cwd, source_path=str(fp),
@@ -1264,7 +1426,12 @@ def _discover_grok(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all
     return out
 
 
-def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
+def _load_grok(
+    session_ref: str,
+    project: Optional[pathlib.Path],
+    *,
+    allow_outside_root: bool = False,
+) -> Optional[CanonicalTranscript]:
     session_ref = (session_ref or "").strip()
     if not session_ref:
         return None
@@ -1273,7 +1440,12 @@ def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
     if sdir.is_file():
         sdir = sdir.parent
     has_grok_files = sdir.is_dir() and any((sdir / fn).is_file() for fn in ("chat_history.jsonl", "updates.jsonl", "summary.json"))
-    if not has_grok_files:
+    if has_grok_files:
+        if not allow_outside_root and not _is_path_within(sdir, _grok_root()):
+            return None
+    else:
+        if not allow_outside_root and _looks_like_path_ref(session_ref):
+            return None
         matches: List[pathlib.Path] = []
         if sess_root.exists():
             for pat in ("chat_history.jsonl", "updates.jsonl", "summary.json"):
@@ -1312,14 +1484,17 @@ def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
 
     title = ""
     pending_calls: Dict[str, CanonicalToolCall] = {}
+    saw_grok = False
     for obj in (iter_jsonl_safe(ch, loss) if ch.exists() else ()):
         role = str(obj.get("role") or obj.get("type") or "")
+        if role in ("user", "assistant", "tool", "tool_result", "reasoning", "system") or "encrypted_content" in obj:
+            saw_grok = True
         ts = normalize_timestamp(obj.get("timestamp"))
-        if role == "reasoning" or obj.get("encrypted_content"):
-            if obj.get("encrypted_content"):
-                loss.encrypted_reasoning_blocks += 1
-            else:
-                loss.omitted_reasoning_blocks += 1
+        if obj.get("encrypted_content"):
+            loss.encrypted_reasoning_blocks += 1
+        elif role == "reasoning":
+            loss.omitted_reasoning_blocks += 1
+        if role == "reasoning" or (obj.get("encrypted_content") and role != "assistant" and not obj.get("content") and not obj.get("tool_calls")):
             continue
         if role == "system":
             continue
@@ -1385,19 +1560,40 @@ def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
             return "".join(_chunk_text_raw(x) for x in content_val)
         return ""
 
+    def _flush_grok_pending(ts_flush: str, mark_aborted: bool) -> bool:
+        nonlocal title
+        u_txt = "".join(pending_user_chunks).strip()
+        a_txt = "".join(pending_agent_chunks).strip()
+        recovered = False
+        if u_txt and not any(t.role == "user" and t.text == u_txt for t in turns):
+            if not title:
+                title = u_txt.splitlines()[0][:140]
+            turns.append(CanonicalTurn(turn=0, role="user", ts=ts_flush, tool_source="grok", text=u_txt))
+            recovered = True
+        if a_txt and not any(t.role == "assistant" and t.text == a_txt for t in turns):
+            turns.append(CanonicalTurn(turn=0, role="assistant", ts=ts_flush, tool_source="grok", text=a_txt))
+            recovered = True
+        pending_user_chunks.clear()
+        pending_agent_chunks.clear()
+        if recovered and mark_aborted:
+            loss.source_aborted = True
+        return recovered
+
     # Inspect updates.jsonl for abrupt stop signals or unpersisted trailing turn chunks
     up = sdir / "updates.jsonl"
     if up.exists():
         pending_user_chunks: List[str] = []
         pending_agent_chunks: List[str] = []
         last_up_ts = updated
-        for uobj in iter_jsonl_safe(up):
+        for uobj in iter_jsonl_safe(up, loss):
             uts = normalize_timestamp(uobj.get("timestamp"))
             if uts:
                 last_up_ts = uts
             params_obj = _as_dict(uobj.get("params"))
             upd = _as_dict(params_obj.get("update"))
             su = upd.get("sessionUpdate")
+            if su:
+                saw_grok = True
             if su == "user_message_chunk":
                 t = _chunk_text_raw(upd.get("content"))
                 if t:
@@ -1408,25 +1604,21 @@ def _load_grok(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
                     pending_agent_chunks.append(t)
             elif su == "turn_completed":
                 sr = str(upd.get("stop_reason") or "").lower()
-                if sr in ("cancelled", "aborted", "error", "interrupted"):
+                aborted = sr in ("cancelled", "aborted", "error", "interrupted")
+                if aborted:
                     loss.source_aborted = True
-                pending_user_chunks.clear()
-                pending_agent_chunks.clear()
+                if aborted and (pending_user_chunks or pending_agent_chunks):
+                    if _flush_grok_pending(last_up_ts, True):
+                        updated = last_up_ts or updated
+                else:
+                    pending_user_chunks.clear()
+                    pending_agent_chunks.clear()
         if pending_user_chunks or pending_agent_chunks:
-            u_txt = "".join(pending_user_chunks).strip()
-            a_txt = "".join(pending_agent_chunks).strip()
-            recovered_any = False
-            if u_txt and not any(t.role == "user" and t.text == u_txt for t in turns):
-                if not title:
-                    title = u_txt.splitlines()[0][:140]
-                turns.append(CanonicalTurn(turn=0, role="user", ts=last_up_ts, tool_source="grok", text=u_txt))
-                recovered_any = True
-            if a_txt and not any(t.role == "assistant" and t.text == a_txt for t in turns):
-                turns.append(CanonicalTurn(turn=0, role="assistant", ts=last_up_ts, tool_source="grok", text=a_txt))
-                recovered_any = True
-            if recovered_any:
-                loss.source_aborted = True
+            if _flush_grok_pending(last_up_ts, True):
                 updated = last_up_ts or updated
+
+    if not saw_grok and not recap and not title:
+        return None
 
     return CanonicalTranscript(
         tool="grok", session_id=sid, cwd=cwd, source_path=str(sdir),
@@ -1493,7 +1685,7 @@ def _discover_tree_jsonl(
                         title = txt.splitlines()[0][:140]
             if has_session_header and cwd and has_explicit_title:
                 break
-            if has_session_header and cwd and title and lines_scanned >= 50:
+            if (has_session_header and cwd and title and lines_scanned >= 50) or lines_scanned >= 200:
                 break
         if not has_session_header:
             continue
@@ -1528,12 +1720,23 @@ def _discover_tree_jsonl(
     return out
 
 
-def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) -> Optional[CanonicalTranscript]:
+def _load_tree_jsonl(
+    tool: str,
+    sessions_dir: pathlib.Path,
+    session_ref: str,
+    *,
+    allow_outside_root: bool = False,
+) -> Optional[CanonicalTranscript]:
     session_ref = (session_ref or "").strip()
     if not session_ref:
         return None
     fp = pathlib.Path(session_ref).expanduser()
-    if not fp.is_file():
+    if fp.is_file():
+        if not allow_outside_root and not _is_path_within(fp, sessions_dir.parent):
+            return None
+    else:
+        if not allow_outside_root and _looks_like_path_ref(session_ref):
+            return None
         all_jsonl = sorted(
             (
                 p for p in sessions_dir.rglob("*.jsonl")
@@ -1548,9 +1751,11 @@ def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) ->
         ]
         if not matches and all_jsonl:
             for cand in all_jsonl[:200]:
-                for obj in iter_jsonl_safe(cand):
+                for idx, obj in enumerate(iter_jsonl_safe(cand)):
                     if obj.get("type") == "session" and obj.get("id") == session_ref:
                         matches.append(cand)
+                        break
+                    if idx >= 5:
                         break
                 if matches:
                     break
@@ -1565,30 +1770,45 @@ def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) ->
     has_explicit_title = False
     recap = ""
     last_ts = _file_mtime_iso(fp)
+    saw_tree = False
 
+    header_ids: set[str] = set()
     nodes_by_id: Dict[str, Dict[str, Any]] = {}
     ordered_nodes: List[Dict[str, Any]] = []
     leaf_id: Optional[str] = None
 
     for obj in iter_jsonl_safe(fp, loss):
         t = obj.get("type")
+        if (
+            t == "session"
+            or (t == "message" and isinstance(obj.get("message"), dict))
+            or ("id" in obj and t in ("compaction", "branch_summary", "custom_message", "session_info", "model_change", "thinking_level_change"))
+        ):
+            saw_tree = True
         ts = normalize_timestamp(obj.get("timestamp") or obj.get("updatedAt"))
         if ts:
             last_ts = ts
+        nid = obj.get("id")
         if t == "session":
             cwd = str(obj.get("cwd") or cwd)
             sid = str(obj.get("id") or sid)
+            if isinstance(nid, str) and nid:
+                header_ids.add(nid)
             continue
         if t == "title" and obj.get("title"):
             title = str(obj["title"])
             has_explicit_title = True
+            if isinstance(nid, str) and nid:
+                header_ids.add(nid)
             continue
-        nid = obj.get("id")
         if isinstance(nid, str) and nid:
             nodes_by_id[nid] = obj
             if t in ("message", "compaction", "custom_message", "branch_summary"):
                 leaf_id = nid
         ordered_nodes.append(obj)
+
+    if not saw_tree:
+        return None
 
     # Walk active branch back from leaf via parentId to prune abandoned branches
     if leaf_id and leaf_id in nodes_by_id:
@@ -1598,6 +1818,8 @@ def _load_tree_jsonl(tool: str, sessions_dir: pathlib.Path, session_ref: str) ->
         broken_parent = False
         cycle_detected = False
         while cur:
+            if cur in header_ids:
+                break
             if cur in seen:
                 cycle_detected = True
                 break
@@ -1709,8 +1931,8 @@ def _discover_pi(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all_p
     return _discover_tree_jsonl("pi", _pi_agent_root() / "sessions", project, worktrees, all_projects)
 
 
-def _load_pi(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
-    return _load_tree_jsonl("pi", _pi_agent_root() / "sessions", session_ref)
+def _load_pi(session_ref: str, project: Optional[pathlib.Path], *, allow_outside_root: bool = False) -> Optional[CanonicalTranscript]:
+    return _load_tree_jsonl("pi", _pi_agent_root() / "sessions", session_ref, allow_outside_root=allow_outside_root)
 
 
 def _discover_omp(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all_projects: bool) -> List[SessionDescriptor]:
@@ -1735,8 +1957,8 @@ def _discover_omp(project: pathlib.Path, worktrees: Sequence[pathlib.Path], all_
     return found
 
 
-def _load_omp(session_ref: str, project: Optional[pathlib.Path]) -> Optional[CanonicalTranscript]:
-    tr = _load_tree_jsonl("omp", _omp_agent_root() / "sessions", session_ref)
+def _load_omp(session_ref: str, project: Optional[pathlib.Path], *, allow_outside_root: bool = False) -> Optional[CanonicalTranscript]:
+    tr = _load_tree_jsonl("omp", _omp_agent_root() / "sessions", session_ref, allow_outside_root=allow_outside_root)
     if tr is None:
         return None
     hdb = _omp_agent_root() / "history.db"
@@ -1867,7 +2089,10 @@ def _parse_antigravity_brain_logs(
     else:
         chunks_dir = logs_dir / "chunks" / "transcript"
         if chunks_dir.is_dir():
-            log_files = sorted(p for p in chunks_dir.glob("*.jsonl") if p.is_file())
+            def _chunk_sort_key(p: pathlib.Path) -> Tuple[int, int, str]:
+                m = re.search(r"(\d+)$", p.stem)
+                return (0, int(m.group(1)), p.name) if m else (1, 0, p.name)
+            log_files = sorted((p for p in chunks_dir.glob("*.jsonl") if p.is_file()), key=_chunk_sort_key)
     if not log_files:
         return [], ""
 
@@ -1942,7 +2167,16 @@ def _parse_antigravity_brain_logs(
                 continue
 
             if otype == "GENERIC" and pending_calls:
-                tc = pending_calls.pop(0)
+                if status == "PENDING" and not content.strip():
+                    continue
+                target_idx = 0
+                raw_hint = str(obj.get("call_id") or obj.get("tool_name") or obj.get("tool") or "").strip()
+                if raw_hint:
+                    for idx_p, cand_p in enumerate(pending_calls):
+                        if cand_p.id == raw_hint or cand_p.name == raw_hint:
+                            target_idx = idx_p
+                            break
+                tc = pending_calls.pop(target_idx)
                 if status == "RUNNING":
                     m_bg = _AG_TASK_RUN_RE.search(content)
                     if m_bg:
@@ -1952,7 +2186,7 @@ def _parse_antigravity_brain_logs(
                         loss.source_aborted = True
                     continue
                 is_err, code = _detect_shell_error(content, tc.name)
-                if status == "ERROR":
+                if status in ("ERROR", "FAILED", "CANCELLED"):
                     is_err = True
                 if is_err:
                     tc.status = "error"
@@ -2004,7 +2238,7 @@ def _collect_antigravity_brain_artifacts(brain_dir: pathlib.Path) -> Tuple[List[
         return [], []
     brain_files: List[str] = []
     for p in sorted(brain_dir.rglob("*")):
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             continue
         try:
             rp = p.resolve()
@@ -2232,8 +2466,8 @@ def _load_opencode(session_ref: str, project: Optional[pathlib.Path]) -> Optiona
                     ).fetchall():
                         if t_content:
                             todos.append({"content": str(t_content), "status": str(t_status or ""), "priority": str(t_prio or "")})
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    loss.warnings.append(f"opencode todo query error: {exc}")
 
             if is_v2 and _table_exists(con, "session_message"):
                 parts_by_msg: Dict[str, List[Tuple[str, str]]] = {}
@@ -2266,6 +2500,7 @@ def _load_opencode(session_ref: str, project: Optional[pathlib.Path]) -> Optiona
                                 try:
                                     pobj = _as_dict(json.loads(pdata) if pdata else {})
                                 except json.JSONDecodeError:
+                                    loss.skipped_lines += 1
                                     continue
                                 if ptype == "text" and pobj.get("text"):
                                     user_parts.append(str(pobj["text"]))
@@ -2354,6 +2589,7 @@ def _load_opencode(session_ref: str, project: Optional[pathlib.Path]) -> Optiona
                             try:
                                 pobj = _as_dict(json.loads(pdata) if pdata else {})
                             except json.JSONDecodeError:
+                                loss.skipped_lines += 1
                                 continue
                             pt = pobj.get("type")
                             if pt in ("text", "input_text", "output_text"):
@@ -2485,8 +2721,8 @@ def _load_alma(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
                     br = con.execute("SELECT brief FROM thread_briefs WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1", (session_ref,)).fetchone()
                     if br and br[0]:
                         recap = str(br[0])
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    loss.warnings.append(f"alma brief query error: {exc}")
 
             agent_handoffs: List[Dict[str, Any]] = []
             if _table_exists(con, "agent_handoffs") and _table_exists(con, "agent_missions"):
@@ -2502,10 +2738,10 @@ def _load_alma(session_ref: str, project: Optional[pathlib.Path]) -> Optional[Ca
                             try:
                                 pkt_obj = json.loads(hpkt)
                             except json.JSONDecodeError:
-                                pass
+                                loss.skipped_lines += 1
                         agent_handoffs.append({"id": str(hid_a), "status": str(hst or ""), "packet": pkt_obj})
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    loss.warnings.append(f"alma handoffs query error: {exc}")
 
             if _table_exists(con, "chat_messages"):
                 for mstr, ts_raw in con.execute(
@@ -2829,11 +3065,15 @@ def load_transcript(
     tool: str,
     session_ref: str,
     project_root: Optional[pathlib.Path] = None,
+    *,
+    allow_outside_root: bool = False,
 ) -> Optional[CanonicalTranscript]:
     canon = canonical_tool_name(tool)
     if canon not in ADAPTERS:
         raise ValueError(f"unsupported tool adapter: {tool}")
     _, load_fn = ADAPTERS[canon]
+    if canon in ("claude", "codex", "grok", "pi", "omp"):
+        return load_fn(session_ref, project_root, allow_outside_root=allow_outside_root)  # type: ignore[call-arg]
     return load_fn(session_ref, project_root)
 
 
@@ -2907,7 +3147,7 @@ def distill_transcript(
                     u_text,
                 ).strip()
                 if len(collapsed) > u_cap:
-                    collapsed = collapsed[:u_cap] + f"\n…[truncated in brief; use `baton transcript --user-only --turn {t.turn}` for full turn]"
+                    collapsed = collapsed[:u_cap] + f"\n…[truncated in brief; use `baton transcript <handoff_id> --user-only --turn {t.turn}` for full turn]"
                 u_text = collapsed
             user_spine.append({
                 "turn": t.turn,
@@ -2982,7 +3222,8 @@ def write_canonical_transcript_jsonl(transcript: CanonicalTranscript, dest: path
     fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}-", suffix=".tmp", dir=str(dest.parent))
     fd_owned = True
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fd_owned = False
             for t in transcript.turns:
@@ -3014,11 +3255,13 @@ def query_transcript(
 ) -> List[Dict[str, Any]]:
     if not transcript_jsonl.exists():
         return []
+    if tail is not None and tail <= 0:
+        return []
     # Baton's own transcript.jsonl may legitimately contain very large single-turn outputs
-    rows = list(iter_jsonl_safe(transcript_jsonl, max_line_bytes=None))
+    ring: Optional[deque[Dict[str, Any]]] = deque(maxlen=tail) if tail is not None else None
     result: List[Dict[str, Any]] = []
     needle = search.casefold() if search else None
-    for row in rows:
+    for row in iter_jsonl_safe(transcript_jsonl, max_line_bytes=None):
         try:
             tnum = int(row.get("turn", 0) or 0)
         except (TypeError, ValueError):
@@ -3037,9 +3280,8 @@ def query_transcript(
             hay = json.dumps(row, ensure_ascii=False).casefold()
             if needle not in hay:
                 continue
-        result.append(row)
-    if tail is not None:
-        if tail <= 0:
-            return []
-        result = result[-tail:]
-    return result
+        if ring is not None:
+            ring.append(row)
+        else:
+            result.append(row)
+    return list(ring) if ring is not None else result

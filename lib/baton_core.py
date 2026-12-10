@@ -5,7 +5,10 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import datetime as dt
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import os
@@ -285,11 +288,13 @@ def redact(value: Any) -> Any:
 def locked(path: pathlib.Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             yield fh
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def atomic_write(path: pathlib.Path, text: str, mode: int = 0o600) -> pathlib.Path:
@@ -298,7 +303,8 @@ def atomic_write(path: pathlib.Path, text: str, mode: int = 0o600) -> pathlib.Pa
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
     fd_owned = True
     try:
-        os.fchmod(fd, mode)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fd_owned = False
             fh.write(safe_text)
@@ -1167,16 +1173,32 @@ class Store:
         recent = [h for h in reversed(items) if h.get("status") != "pending"][: max(0, limit - len(pending))]
         return pending + recent
 
+    @staticmethod
+    def _fence_for_text(text: str) -> str:
+        runs = re.findall(r"`+", text or "")
+        max_run = max((len(r) for r in runs), default=0)
+        return "`" * max(3, max_run + 1)
+
+    @staticmethod
+    def _validate_git_ref_arg(ref: str, label: str = "ref") -> str:
+        val = str(ref or "").strip()
+        if not val or val.startswith("-") or "\x00" in val or "\n" in val or "\r" in val:
+            raise ValueError(f"invalid git {label}: {ref!r}")
+        return val
+
     def dismiss_handoff(
         self,
         project: pathlib.Path,
         handoff_id: Optional[str] = None,
         *,
         stale_rescue_only: bool = False,
+        all_pending: bool = False,
         tool: str = "agent",
         session_id: str = "",
         reason: str = "",
     ) -> Dict[str, Any]:
+        if not handoff_id and not stale_rescue_only and not all_pending:
+            raise ValueError("dismiss_handoff requires handoff_id, stale_rescue_only=True, or all_pending=True")
         project = self.project_root(project)
         path = project / ".agent-baton" / "events.jsonl"
         canon_tool = _canon_tool_name(tool) or tool or "agent"
@@ -1346,14 +1368,17 @@ class Store:
                 lines.append(f"  - `{ch.get('status')}` `{ch.get('path')}`")
         diff_stat = (l1.get("diff_stat") or "").strip()
         if diff_stat:
-            lines.extend(["", "```text", diff_stat, "```"])
+            fence = self._fence_for_text(diff_stat)
+            lines.extend(["", f"{fence}text", diff_stat, fence])
 
         ckpts = l1.get("checkpoints") or []
         if ckpts:
             lines.append("")
             lines.append("- **待发版 WIP Checkpoints**：")
             for c in ckpts[:10]:
-                lines.append(f"  - `{c.get('sha', '?')}` ({c.get('when', '')}) — {c.get('subject', '')}")
+                c_when = c.get("time") or c.get("when") or ""
+                c_subj = c.get("summary") or c.get("subject") or ""
+                lines.append(f"  - `{c.get('sha', '?')}` ({c_when}) — {c_subj}")
 
         leases = l1.get("active_leases") or []
         if leases:
@@ -1435,7 +1460,9 @@ class Store:
                     code_s = f" (exit={fl['exit_code']})" if fl.get("exit_code") is not None else ""
                     lines.append(f"- **[Turn {fl['turn']} | {fl.get('tool')} | {fl.get('status')}{code_s}]** `{fl.get('input', '')}`")
                     if fl.get("error"):
-                        lines.extend(["  ```text", fl["error"].strip(), "  ```"])
+                        err_body = fl["error"].strip()
+                        efence = self._fence_for_text(err_body)
+                        lines.extend([f"  {efence}text", err_body, f"  {efence}"])
             else:
                 lines.append("_无失败工具调用记录。_")
 
@@ -1601,9 +1628,14 @@ class Store:
                 if canon_tool in _bt.ADAPTERS:
                     transcript_obj = _bt.load_transcript(canon_tool, from_session, project)
             elif canon_tool in _bt.ADAPTERS:
-                cands = _bt.discover_sessions(project, tools=[canon_tool], limit=1)
-                if cands:
-                    transcript_obj = _bt.load_transcript(canon_tool, cands[0].session_id, project)
+                if session_id:
+                    transcript_obj = _bt.load_transcript(canon_tool, session_id, project)
+                if transcript_obj is None:
+                    cands = _bt.discover_sessions(project, tools=[canon_tool], limit=1)
+                    if cands:
+                        transcript_obj = _bt.load_transcript(canon_tool, cands[0].session_id, project)
+                        if transcript_obj is None and cands[0].source_path:
+                            transcript_obj = _bt.load_transcript(canon_tool, cands[0].source_path, project)
             if transcript_obj is not None:
                 distilled = _bt.distill_transcript(
                     transcript_obj,
@@ -1772,8 +1804,20 @@ class Store:
         handoffs_root = project / ".agent-baton" / "handoffs"
         handoffs_root.mkdir(parents=True, exist_ok=True)
         os.chmod(handoffs_root, 0o700)
-        bundle_dir = handoffs_root / hid
-        bundle_dir.mkdir(parents=True, exist_ok=True)
+        bundle_dir: Optional[pathlib.Path] = None
+        for _ in range(32):
+            cand_dir = handoffs_root / hid
+            try:
+                cand_dir.mkdir(parents=False, exist_ok=False)
+                bundle_dir = cand_dir
+                break
+            except FileExistsError:
+                old_hid = hid
+                hid = str(uuid.uuid4())[:8]
+                rel_bundle_path = f".agent-baton/handoffs/{hid}"
+                brief_md = brief_md.replace(old_hid, hid)
+        if bundle_dir is None:
+            raise RuntimeError("failed to allocate unique handoff bundle directory")
         os.chmod(bundle_dir, 0o700)
 
         try:
@@ -1783,9 +1827,11 @@ class Store:
                 transcript_turns_written = _bt.write_canonical_transcript_jsonl(transcript_obj, transcript_path)
             else:
                 atomic_write(transcript_path, "", mode=0o600)
+            transcript_sha = hashlib.sha256(transcript_path.read_bytes()).hexdigest() if transcript_turns_written > 0 else ""
 
             handoff_md_path = bundle_dir / "HANDOFF.md"
             atomic_write(handoff_md_path, brief_md, mode=0o600)
+            handoff_md_sha = hashlib.sha256(handoff_md_path.read_bytes()).hexdigest()
 
             bundle_payload = {
                 "schema": 1,
@@ -1804,6 +1850,8 @@ class Store:
                 "l1": l1,
                 "distilled": distilled,
                 "transcript_turns": transcript_turns_written,
+                "handoff_md_sha256": handoff_md_sha,
+                **({"transcript_sha256": transcript_sha} if transcript_sha else {}),
                 "missing_slots": missing_slots,
                 "created_at": now_utc(),
             }
@@ -1826,6 +1874,8 @@ class Store:
                 "session_id": session_id or "",
                 "bundle_path": rel_bundle_path,
                 "bundle_sha256": bundle_sha,
+                "handoff_md_sha256": handoff_md_sha,
+                **({"transcript_sha256": transcript_sha} if transcript_sha else {}),
                 "source_transcript": transcript_obj.source_path if transcript_obj is not None else "",
                 "source_transcript_session": transcript_obj.session_id if transcript_obj is not None else "",
                 "transcript_turns": transcript_turns_written,
@@ -1936,7 +1986,29 @@ class Store:
             actual = hashlib.sha256(bjson.read_bytes()).hexdigest()
         except OSError:
             return False
-        return actual == expected
+        if actual != expected:
+            return False
+        exp_md = str(envelope.get("handoff_md_sha256") or "").strip()
+        if exp_md:
+            bmd = cls._resolve_bundle_file(project, bpath, "HANDOFF.md")
+            if bmd is None or not bmd.is_file():
+                return False
+            try:
+                if hashlib.sha256(bmd.read_bytes()).hexdigest() != exp_md:
+                    return False
+            except OSError:
+                return False
+        exp_tr = str(envelope.get("transcript_sha256") or "").strip()
+        if exp_tr:
+            btr = cls._resolve_bundle_file(project, bpath, "transcript.jsonl")
+            if btr is None or not btr.is_file():
+                return False
+            try:
+                if hashlib.sha256(btr.read_bytes()).hexdigest() != exp_tr:
+                    return False
+            except OSError:
+                return False
+        return True
 
     @staticmethod
     def _render_delta_lines(delta: Dict[str, Any]) -> List[str]:
@@ -1990,8 +2062,8 @@ class Store:
                     seen_f.add(f)
                     changed_files.append(f)
         commits: List[str] = []
-        since_head = chain[idx].get("git_head") or ""
-        if since_head:
+        since_head = str(chain[idx].get("git_head") or "").strip()
+        if since_head and not since_head.startswith("-") and "\x00" not in since_head and "\n" not in since_head and "\r" not in since_head:
             try:
                 log_r = subprocess.run(
                     ["git", "-C", str(project), "log", f"{since_head}..HEAD", "--oneline", "-n", "20"],
@@ -2206,6 +2278,9 @@ class Store:
         if not brief_md or not delta.get("entries") or "## 1.5 离开期间增量变化" in brief_md:
             return brief_md
         delta_block = "\n".join(self._render_delta_lines(delta))
+        marker_line = "\n## 2. 客观开发现场\n"
+        if marker_line in brief_md:
+            return brief_md.replace(marker_line, delta_block + "\n" + marker_line, 1)
         marker = "\n## 2. 客观开发现场"
         if marker in brief_md:
             return brief_md.replace(marker, delta_block + "\n" + marker, 1)
@@ -2237,8 +2312,11 @@ class Store:
         if src_sid and not src_tool:
             if anchor.get("session_id") == src_sid and anchor.get("tool"):
                 cand_t = _bt.canonical_tool_name(str(anchor["tool"]))
-                if cand_t in _bt.ADAPTERS and _bt.load_transcript(cand_t, src_sid, project) is not None:
-                    src_tool = cand_t
+                if cand_t in _bt.ADAPTERS:
+                    loaded = _bt.load_transcript(cand_t, src_sid, project)
+                    if loaded is not None:
+                        src_tool = cand_t
+                        src_sid = loaded.session_id or src_sid
             if not src_tool:
                 for cand in _bt.discover_sessions(project, limit=100):
                     if cand.session_id == src_sid or cand.source_path == src_sid:
@@ -2247,8 +2325,10 @@ class Store:
                         break
             if not src_tool:
                 for t_name in _bt.SUPPORTED_TOOLS:
-                    if _bt.load_transcript(t_name, src_sid, project) is not None:
+                    loaded = _bt.load_transcript(t_name, src_sid, project)
+                    if loaded is not None:
                         src_tool = t_name
+                        src_sid = loaded.session_id or src_sid
                         break
             if not src_tool:
                 cands = self._rescue_candidates(project, exclude_sessions=exclude_list, limit=5)
@@ -2271,23 +2351,44 @@ class Store:
             if anchor.get("tool") and anchor.get("session_id"):
                 cand_t = _bt.canonical_tool_name(str(anchor["tool"]))
                 anchor_sid = str(anchor["session_id"]).strip()
-                if (
-                    anchor_sid
-                    and anchor_sid not in exclude_set
-                    and cand_t in _bt.ADAPTERS
-                    and (not src_tool or cand_t == src_tool)
-                    and _bt.load_transcript(cand_t, anchor_sid, project) is not None
-                ):
-                    anchor_stale = False
-                    if best_cand is not None and best_cand.session_id != anchor_sid:
-                        anchor_cand = next((c for c in cands if c.session_id == anchor_sid and c.tool == cand_t), None)
+                loaded_anchor_tr = (
+                    _bt.load_transcript(cand_t, anchor_sid, project)
+                    if (
+                        anchor_sid
+                        and anchor_sid not in exclude_set
+                        and cand_t in _bt.ADAPTERS
+                        and (not src_tool or cand_t == src_tool)
+                    )
+                    else None
+                )
+                if loaded_anchor_tr is not None:
+                    anchor_cand = next((c for c in cands if c.session_id == anchor_sid and c.tool == cand_t), None)
+                    is_boot = False
+                    if anchor_cand is None and hasattr(_bt, "is_bootstrap_resume_session") and hasattr(_bt, "SessionDescriptor"):
+                        try:
+                            boot_desc = _bt.SessionDescriptor(
+                                tool=cand_t,
+                                session_id=loaded_anchor_tr.session_id or anchor_sid,
+                                cwd=loaded_anchor_tr.cwd,
+                                title=loaded_anchor_tr.title,
+                                updated_at=loaded_anchor_tr.updated_at,
+                                source_path=loaded_anchor_tr.source_path,
+                                turn_count=len(loaded_anchor_tr.turns),
+                            )
+                            is_boot = _bt.is_bootstrap_resume_session(boot_desc, project)
+                        except Exception:
+                            is_boot = False
+                    anchor_stale = is_boot
+                    if not anchor_stale and best_cand is not None and best_cand.session_id != anchor_sid:
                         anchor_dt = parse_ts(str(anchor.get("ts") or "")) or (parse_ts(anchor_cand.updated_at) if anchor_cand else None)
                         best_dt = parse_ts(best_cand.updated_at)
-                        if anchor_dt is not None and best_dt is not None and (best_dt - anchor_dt).total_seconds() > 60:
+                        if anchor_dt is None and anchor_cand is None:
+                            anchor_stale = True
+                        elif anchor_dt is not None and best_dt is not None and (best_dt - anchor_dt).total_seconds() > 60:
                             anchor_stale = True
                     if not anchor_stale:
                         src_tool = cand_t
-                        src_sid = anchor_sid
+                        src_sid = loaded_anchor_tr.session_id or anchor_sid
 
             if not src_tool or not src_sid:
                 if best_cand is None:
@@ -2299,13 +2400,15 @@ class Store:
                 src_tool = best_cand.tool
                 src_sid = best_cand.session_id
         else:
-            if src_tool not in _bt.ADAPTERS or _bt.load_transcript(src_tool, src_sid, project) is None:
+            loaded_explicit = _bt.load_transcript(src_tool, src_sid, project) if src_tool in _bt.ADAPTERS else None
+            if loaded_explicit is None:
                 cands = self._rescue_candidates(project, tools=[src_tool] if src_tool else None, exclude_sessions=exclude_list, limit=5)
                 return {
                     "ok": False,
                     "rescue_candidates": [s.to_dict() for s in cands],
                     "hint": f"Requested source session {src_sid!r} was not found for tool {src_tool!r}.",
                 }
+            src_sid = loaded_explicit.session_id or src_sid
 
         return {"ok": True, "src_tool": src_tool, "src_sid": src_sid}
 
@@ -2361,7 +2464,12 @@ class Store:
                     newest_p = claimable[-1]
                     chosen_handoff_id = newest_p.get("handoff_id")
                     if newest_p.get("mode") == "rescue":
-                        newer_cands = self._rescue_candidates(project, exclude_sessions=exclude_self, limit=3)
+                        newer_cands = self._rescue_candidates(
+                            project,
+                            tools=[from_tool] if from_tool else None,
+                            exclude_sessions=exclude_self,
+                            limit=3,
+                        )
                         if newer_cands:
                             top_dt = parse_ts(newer_cands[0].updated_at)
                             env_dt = parse_ts(str(newest_p.get("ts") or ""))
@@ -2526,6 +2634,8 @@ class Store:
             }
             if distilled is not None:
                 env["loss_accounting"] = distilled.get("loss_accounting", {})
+            env = _scrub_surrogates(env)
+            brief_md = _scrub_surrogates(brief_md)
             return {
                 "status": "rescue_preview",
                 "handoff": env,
@@ -2533,6 +2643,11 @@ class Store:
                 "brief_markdown": brief_md,
                 "delta": delta,
             }
+
+        if target_tool == src_tool and session_id and session_id.strip() == src_sid:
+            raise ValueError(
+                f"cannot rescue same-tool session {src_sid!r} into identical session_id {session_id!r}; pass a fresh session_id or omit --session"
+            )
 
         ev_path_pre = project / ".agent-baton" / "events.jsonl"
         active_pre = self._active_from_events(self.read_jsonl(ev_path_pre))
@@ -2544,6 +2659,11 @@ class Store:
             self.paths_overlap(src_active_pre.get("files", []), lease.get("files", [])) for lease in other_active_pre
         ):
             raise ActiveLeaseError("transferred handoff lease overlaps another active lease")
+
+        ws_file_pre = project / ".agent-baton" / "workstreams.json"
+        ws_existed_before = ws_file_pre.exists()
+        ws_before_text = ws_file_pre.read_text(encoding="utf-8") if ws_existed_before else ""
+        pre_rescue_delta = self._compute_workstream_delta(project, rescue_ws, target_tool, account)
 
         created = self.handoff(
             project,
@@ -2587,18 +2707,30 @@ class Store:
                 )
             except Exception:
                 pass
+            try:
+                with locked(self._lock_for(ev_path_pre)):
+                    if ws_existed_before:
+                        atomic_write(ws_file_pre, ws_before_text, mode=0o600)
+                    elif ws_file_pre.exists():
+                        ws_file_pre.unlink()
+            except Exception:
+                pass
+            bdir_created = created.get("bundle_dir")
+            if bdir_created:
+                shutil.rmtree(bdir_created, ignore_errors=True)
             raise
         env = picked[0]
-        # Auto-dismiss any older unclaimed rescue previews/envelopes for the same source session
+        if pre_rescue_delta.get("entries") and not (env.get("delta") or {}).get("entries"):
+            env["delta"] = pre_rescue_delta
+        # Auto-dismiss any older unclaimed rescue previews/envelopes for the same source session or workstream
         try:
             events_now = self.read_jsonl(project / ".agent-baton" / "events.jsonl")
             for old_p in self._collect_pending_handoffs_from_events(events_now):
-                if (
-                    old_p.get("handoff_id") != hid
-                    and old_p.get("mode") == "rescue"
-                    and old_p.get("session_id") == src_sid
-                    and _canon_tool_name(str(old_p.get("tool", ""))) == src_tool
-                ):
+                if old_p.get("handoff_id") == hid or old_p.get("mode") != "rescue":
+                    continue
+                same_source = (old_p.get("session_id") == src_sid and _canon_tool_name(str(old_p.get("tool", ""))) == src_tool)
+                same_ws = ((old_p.get("workstream") or "default") == rescue_ws)
+                if same_source or same_ws:
                     self.dismiss_handoff(
                         project,
                         handoff_id=old_p.get("handoff_id"),
@@ -2635,12 +2767,28 @@ class Store:
         project = self.project_root(project)
         if not handoff_id or "/" in handoff_id or "\\" in handoff_id or handoff_id in (".", ".."):
             raise ValueError(f"invalid handoff_id: {handoff_id!r}")
-        handoffs_root = (project / ".agent-baton" / "handoffs").resolve()
-        tpath = (handoffs_root / handoff_id / "transcript.jsonl").resolve()
-        if not tpath.is_relative_to(handoffs_root):
-            raise ValueError(f"invalid handoff_id: {handoff_id!r}")
-        if not tpath.exists():
+        rel_bundle = f".agent-baton/handoffs/{handoff_id}"
+        tpath = self._resolve_bundle_file(project, rel_bundle, "transcript.jsonl")
+        if tpath is None:
+            raise ValueError(f"invalid or symlinked handoff transcript path for {handoff_id!r}")
+        if not tpath.exists() or not tpath.is_file():
             raise FileNotFoundError(f"transcript not found for handoff {handoff_id}: {tpath}")
+        matching_ev = next(
+            (
+                ev for ev in reversed(self.read_jsonl(project / ".agent-baton" / "events.jsonl"))
+                if ev.get("kind") == "handoff" and ev.get("handoff_id") == handoff_id
+            ),
+            None,
+        )
+        if matching_ev is not None:
+            exp_tr = str(matching_ev.get("transcript_sha256") or "").strip()
+            if exp_tr:
+                actual_tr = hashlib.sha256(tpath.read_bytes()).hexdigest()
+                if actual_tr != exp_tr:
+                    raise ValueError(f"handoff transcript checksum mismatch for {handoff_id}")
+            elif int(matching_ev.get("transcript_turns") or 0) > 0 and matching_ev.get("bundle_path"):
+                if not self._verify_bundle_checksum(project, matching_ev):
+                    raise ValueError(f"handoff bundle integrity check failed for {handoff_id}")
         return _bt.query_transcript(
             tpath,
             search=search,
@@ -3446,7 +3594,25 @@ class Store:
         session_id: Optional[str],
         git_env: Dict[str, str],
         timeout: int = 15,
+        *,
+        force: bool = False,
     ) -> Dict[str, Any]:
+        if not force:
+            st_res = subprocess.run(
+                ["git", "-C", str(project), "-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"],
+                capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,
+            )
+            if st_res.returncode == 0:
+                dirty_lines = [
+                    line[3:].strip()
+                    for line in st_res.stdout.splitlines()
+                    if len(line) > 3 and not _is_baton_meta(line[3:].strip())
+                ]
+                if dirty_lines:
+                    raise ValueError(
+                        "cannot undo rollback: working tree has uncommitted changes. "
+                        "Commit/checkpoint first or pass force=True."
+                    )
         latest_undo = f"{self.UNDO_REF_PREFIX}/latest"
         verify = subprocess.run(
             ["git", "-C", str(project), "rev-parse", "--verify", latest_undo],
@@ -3725,7 +3891,7 @@ class Store:
         git_env = self._git_env()
 
         if undo:
-            return self._restore_undo_snapshot(project, tool=tool, session_id=session_id, git_env=git_env, timeout=timeout)
+            return self._restore_undo_snapshot(project, tool=tool, session_id=session_id, git_env=git_env, timeout=timeout, force=force)
 
         if checkpoint:
             return self._rollback_ref_checkpoint(
@@ -4835,11 +5001,18 @@ class Store:
             hooks_list = entry.get("hooks")
             if not isinstance(hooks_list, list):
                 return False
+            markers = (
+                "hooks/codex/",
+                "session-context.sh",
+                ".agent-baton/hooks/",
+                str(codex_hooks_dir),
+                str(session_context_script),
+            )
             for h in hooks_list:
                 if not isinstance(h, dict):
                     continue
                 cmd = str(h.get("command", ""))
-                if any(tok in cmd for tok in ("hooks/codex/", "session-context.sh", "agent-baton")):
+                if any(tok in cmd for tok in markers):
                     return True
             return False
 
@@ -4934,7 +5107,7 @@ class Store:
 
         for hook in self._codex_hook_sources(source_root):
             dst = codex_hooks_dir / hook.name
-            if not check_diff or not dst.exists() or dst.read_bytes() != hook.read_bytes():
+            if not check_diff or dst.is_symlink() or not dst.exists() or dst.read_bytes() != hook.read_bytes():
                 self._install_file(hook, dst, force=force_hooks)
                 if hook.suffix == ".sh":
                     dst.chmod(0o755)
@@ -4948,7 +5121,7 @@ class Store:
         for extra_name in ("session-context.sh", "agent_push_gate.py", "approve_push.py"):
             extra_src = source_root / "hooks" / extra_name
             extra_dst = hooks_dir / extra_name
-            if extra_src.exists() and (not check_diff or not extra_dst.exists() or extra_dst.read_bytes() != extra_src.read_bytes()):
+            if extra_src.exists() and (not check_diff or extra_dst.is_symlink() or not extra_dst.exists() or extra_dst.read_bytes() != extra_src.read_bytes()):
                 self._install_file(extra_src, extra_dst, force=force_hooks)
                 extra_dst.chmod(0o755)
                 tag = "session_context_hook" if extra_name == "session-context.sh" else f"hook_helper:{extra_name}"
@@ -4968,7 +5141,7 @@ class Store:
         for git_hook in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
             src = source_root / "hooks" / git_hook
             dst = hooks_dir / git_hook
-            if src.exists() and (not check_diff or not dst.exists() or dst.read_bytes() != src.read_bytes()):
+            if src.exists() and (not check_diff or dst.is_symlink() or not dst.exists() or dst.read_bytes() != src.read_bytes()):
                 self._install_file(src, dst, force=force_hooks)
                 dst.chmod(0o755)
                 if f"git_hook:{git_hook}" not in fixed:
@@ -5089,7 +5262,7 @@ class Store:
             connection = sqlite3.connect(index_path, timeout=2.0)
             try:
                 rows = connection.execute(
-                    "SELECT payload FROM events WHERE (private = 0 OR ? = 1) ORDER BY ts DESC, seq DESC LIMIT ?",
+                    "SELECT payload FROM events WHERE (private = 0 OR ? = 1) ORDER BY ts_epoch DESC, ts DESC, seq DESC LIMIT ?",
                     (1 if include_private else 0, limit_n),
                 ).fetchall()
                 return [json.loads(r[0]) for r in rows]
@@ -5141,12 +5314,13 @@ class Store:
                 connection = sqlite3.connect(tmp_path)
                 try:
                     connection.execute(
-                        "CREATE TABLE events (seq INTEGER, ts TEXT, kind TEXT, summary TEXT, actor TEXT, private INTEGER, payload TEXT)"
+                        "CREATE TABLE events (seq INTEGER, ts_epoch REAL, ts TEXT, kind TEXT, summary TEXT, actor TEXT, private INTEGER, payload TEXT)"
                     )
                     connection.execute("CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT)")
                     rows = [
                         (
                             int(event.get("seq", 0) or 0),
+                            ts_sort_key(event.get("ts", ""))[0],
                             event.get("ts", ""),
                             event.get("kind", ""),
                             event.get("summary", ""),
@@ -5156,7 +5330,7 @@ class Store:
                         )
                         for event in valid_events
                     ]
-                    connection.executemany("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+                    connection.executemany("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
                     connection.execute("INSERT INTO index_meta VALUES ('fingerprint', ?)", (fingerprint,))
                     connection.commit()
                 finally:
@@ -5187,7 +5361,7 @@ class Store:
                 if "events" not in tables or "index_meta" not in tables:
                     return False
                 cols = {row[1] for row in connection.execute("PRAGMA table_info(events)").fetchall()}
-                if "private" not in cols:
+                if "private" not in cols or "ts_epoch" not in cols:
                     return False
                 if expected_fingerprint is not None:
                     row = connection.execute("SELECT value FROM index_meta WHERE key = 'fingerprint'").fetchone()
@@ -5206,12 +5380,29 @@ class Store:
         hook_paths: List[tuple[pathlib.Path, bool]] = []  # (path, require_exec)
 
         home = pathlib.Path.home()
-        for cfg in (home / ".codex" / "hooks.json", home / ".gemini" / "config" / "hooks.json"):
+        for cfg in (
+            home / ".codex" / "hooks.json",
+            home / ".gemini" / "config" / "hooks.json",
+            home / ".claude" / "settings.json",
+            home / ".claude" / "settings.local.json",
+        ):
             if cfg.exists() or cfg.is_symlink():
                 hook_paths.append((cfg, False))
-        user_ctx = self.root / "hooks" / "session-context.sh"
-        if user_ctx.exists() or user_ctx.is_symlink():
-            hook_paths.append((user_ctx, True))
+        cast_cfg = home / ".config" / "agent-baton" / "cast.json"
+        if cast_cfg.exists() or cast_cfg.is_symlink():
+            paths.append(cast_cfg)
+        for extra_h, req_x in (
+            ("session-context.sh", True),
+            ("agent_push_gate.py", True),
+            ("approve_push.py", True),
+            ("pre-commit", True),
+            ("pre-push", True),
+            ("commit-msg", True),
+            ("commit_msg_lint.py", False),
+        ):
+            user_hp = self.root / "hooks" / extra_h
+            if user_hp.exists() or user_hp.is_symlink():
+                hook_paths.append((user_hp, req_x))
         user_codex_dir = self.root / "hooks" / "codex"
         if user_codex_dir.is_dir():
             for p in sorted(user_codex_dir.iterdir()):
@@ -5255,20 +5446,41 @@ class Store:
                 elif not hp_dir.exists():
                     issues.append(f"missing core.hooksPath directory: {hp_dir}")
                 else:
-                    for hname in ("pre-push", "commit-msg"):
+                    for hname, req_x in (
+                        ("pre-push", True),
+                        ("commit-msg", True),
+                        ("pre-commit", True),
+                        ("commit_msg_lint.py", False),
+                        ("session-context.sh", True),
+                        ("agent_push_gate.py", True),
+                        ("approve_push.py", True),
+                    ):
                         hp_script = hp_dir / hname
                         if hp_script.exists() or hp_script.is_symlink():
-                            hook_paths.append((hp_script, True))
-            for gh in ("pre-push", "commit-msg"):
+                            hook_paths.append((hp_script, req_x))
+            for gh, req_x in (
+                ("pre-push", True),
+                ("commit-msg", True),
+                ("pre-commit", True),
+                ("commit_msg_lint.py", False),
+            ):
                 gh_p = project / ".git" / "hooks" / gh
                 if gh_p.exists() or gh_p.is_symlink():
-                    hook_paths.append((gh_p, True))
+                    hook_paths.append((gh_p, req_x))
             proj_hooks = project / ".agent-baton" / "hooks"
             if proj_hooks.exists():
-                for hname in ("pre-push", "commit-msg", "session-context.sh"):
+                for hname, req_x in (
+                    ("pre-push", True),
+                    ("commit-msg", True),
+                    ("pre-commit", True),
+                    ("commit_msg_lint.py", False),
+                    ("session-context.sh", True),
+                    ("agent_push_gate.py", True),
+                    ("approve_push.py", True),
+                ):
                     hp = proj_hooks / hname
                     if hp.exists() or hp.is_symlink():
-                        hook_paths.append((hp, True))
+                        hook_paths.append((hp, req_x))
                 codex_sub = proj_hooks / "codex"
                 if codex_sub.is_dir():
                     for cp in sorted(codex_sub.iterdir()):
@@ -5589,6 +5801,7 @@ class Store:
                         problems.append(f"invalid or out-of-bounds handoff bundle path: {ev['bundle_path']}")
                         continue
                     if not ev.get("bundle_sha256"):
+                        problems.append(f"missing handoff bundle checksum: {ev.get('handoff_id', ev['bundle_path'])}")
                         continue
                     bjson = self._resolve_bundle_file(project, ev["bundle_path"], "bundle.json")
                     bmd = self._resolve_bundle_file(project, ev["bundle_path"], "HANDOFF.md")
@@ -5604,8 +5817,20 @@ class Store:
                             problems.append(f"unreadable handoff bundle: {bjson}: {exc}")
                     if bmd is None or not bmd.exists():
                         problems.append(f"missing handoff brief: {bdir / 'HANDOFF.md'}")
+                    elif ev.get("handoff_md_sha256"):
+                        try:
+                            if hashlib.sha256(bmd.read_bytes()).hexdigest() != ev["handoff_md_sha256"]:
+                                problems.append(f"handoff brief checksum mismatch: {bmd}")
+                        except OSError as exc:
+                            problems.append(f"unreadable handoff brief: {bmd}: {exc}")
                     if int(ev.get("transcript_turns") or 0) > 0 and (btr is None or not btr.exists()):
                         problems.append(f"missing handoff transcript: {bdir / 'transcript.jsonl'}")
+                    elif ev.get("transcript_sha256") and btr is not None and btr.exists():
+                        try:
+                            if hashlib.sha256(btr.read_bytes()).hexdigest() != ev["transcript_sha256"]:
+                                problems.append(f"handoff transcript checksum mismatch: {btr}")
+                        except OSError as exc:
+                            problems.append(f"unreadable handoff transcript: {btr}: {exc}")
             s = self.project_status(project)
             if s["git"]["state"] == "unknown":
                 problems.append(f"git state unknown: {project}")
@@ -5897,7 +6122,13 @@ class Store:
             lines.append(f"{n}. **【{item.get('title', '未命名问题')}】**")
             lines.append(f"   - **🔴 问题现象**：{str(item.get('symptom') or '').strip() or '未提供。'}")
             lines.append(f"   - **🔍 根本原因**：{str(item.get('cause') or '').strip() or '未提供。'}")
-            fixes = [f for f in (item.get("fixes") or []) if str(f).strip()]
+            raw_fixes = item.get("fixes")
+            if isinstance(raw_fixes, str):
+                fixes = [raw_fixes] if raw_fixes.strip() else []
+            elif isinstance(raw_fixes, (list, tuple)):
+                fixes = [f for f in raw_fixes if str(f).strip()]
+            else:
+                fixes = []
             if len(fixes) == 1:
                 lines.append(f"   - **💡 解决方案**：{fixes[0]}")
             elif fixes:
@@ -7191,6 +7422,7 @@ class Store:
         git_env = self._git_env()
         _has_head, _head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
 
+        ref = self._validate_git_ref_arg(ref, "ref")
         log_res = subprocess.run(
             ["git", "-C", str(project), "log", f"-n{max(1, int(limit))}", "--pretty=format:%H\t%h\t%cI\t%s", ref],
             capture_output=True, text=True, errors="replace", env=git_env, timeout=timeout,

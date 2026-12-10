@@ -7,6 +7,16 @@ from typing import Any, Dict, List, Optional
 
 import baton_core
 
+try:
+    import baton_cast
+except ImportError:
+    baton_cast = None  # type: ignore[assignment]
+
+try:
+    import baton_fleet
+except ImportError:
+    baton_fleet = None  # type: ignore[assignment]
+
 PROTOCOL_VERSION = "2026-07-28"
 SUPPORTED_PROTOCOL_VERSIONS = (
     PROTOCOL_VERSION,
@@ -223,9 +233,34 @@ TOOLS = [
             "project": {"type": "string"},
             "handoff_id": {"type": "string"},
             "stale_rescue_only": {"type": "boolean"},
+            "all_pending": {"type": "boolean"},
             "tool": {"type": "string"},
             "session": {"type": "string"},
         }}},
+    {"name": "hooks_drift", "description": "Inspect read-only git hook drift across registered projects", "inputSchema": {
+        "type": "object",
+        "properties": {"timeout": {"type": "integer"}}}},
+    {"name": "fleet_list", "description": "List recent parallel fleet dispatch runs for a project", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "limit": {"type": "integer"}}}},
+    {"name": "fleet_collect", "description": "Collect live worker states, reports, and sandbox diffs from a fleet run", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "full_worker": {"type": "string"}, "diff_worker": {"type": "string"}}}},
+    {"name": "fleet_show", "description": "Show one fleet worker report and diff in full", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
+                       "run_id": {"type": "string"}, "diff": {"type": "boolean"},
+                       "log_tail": {"type": "integer"}},
+        "required": ["worker"]}},
+    {"name": "fleet_ask", "description": "Ask a headless read-only second opinion via baton cast scenes", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "task": {"type": "string"},
+                       "scene": {"type": "string"}, "member": {"type": "string"},
+                       "members": {"type": "array", "items": {"type": "string"}},
+                       "diff": {"type": "string"}, "resume": {"type": "string"},
+                       "timeout": {"type": "integer"}, "allow_nested": {"type": "boolean"}},
+        "required": ["task"]}},
     {"name": "transcript", "description": "Query full lossless transcript stored inside a handoff bundle", "inputSchema": {
         "type": "object",
         "properties": {
@@ -312,6 +347,11 @@ def _opt_dict_list(arguments: Dict[str, Any], name: str) -> Optional[List[Dict[s
     val = arguments[name]
     if not isinstance(val, list) or any(not isinstance(x, dict) for x in val):
         raise ValueError(f"{name} must be an array of objects")
+    if name == "root_causes":
+        for idx, item in enumerate(val):
+            fixes = item.get("fixes")
+            if fixes is not None and (not isinstance(fixes, list) or any(not isinstance(f, str) for f in fixes)):
+                raise ValueError(f"root_causes[{idx}].fixes must be an array of strings")
     return val
 
 
@@ -653,6 +693,7 @@ def _handle_handoff_dismiss(store: baton_core.Store, arguments: Dict[str, Any], 
         project,
         handoff_id=_opt_str(arguments, "handoff_id"),
         stale_rescue_only=_parse_bool(arguments.get("stale_rescue_only"), False),
+        all_pending=_parse_bool(arguments.get("all_pending"), False),
         tool=_opt_str(arguments, "tool") or "agent",
         session_id=_opt_str(arguments, "session") or "",
     )
@@ -698,6 +739,58 @@ def _handle_transcript(store: baton_core.Store, arguments: Dict[str, Any], proje
     )
 
 
+def _handle_hooks_drift(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    timeout_v = _parse_int(arguments.get("timeout"), 15, "timeout", min_value=1)
+    return store.hooks_drift(timeout=timeout_v if timeout_v is not None else 15)
+
+
+def _handle_fleet_list(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    limit_v = _parse_int(arguments.get("limit"), 15, "limit", min_value=1)
+    return baton_fleet.FleetManager(store).list_runs(project, limit=limit_v if limit_v is not None else 15)
+
+
+def _handle_fleet_collect(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).collect(
+        project,
+        run_id=_opt_str(arguments, "run_id"),
+        full_worker=_opt_str(arguments, "full_worker"),
+        diff_worker=_opt_str(arguments, "diff_worker"),
+    )
+
+
+def _handle_fleet_show(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).show_worker(
+        project,
+        _req_str(arguments, "worker"),
+        run_id=_opt_str(arguments, "run_id"),
+        diff=_parse_bool(arguments.get("diff"), False),
+        log_tail=_parse_int(arguments.get("log_tail"), None, "log_tail", min_value=1),
+    )
+
+
+def _handle_fleet_ask(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_cast is None:
+        raise RuntimeError("baton_cast module unavailable")
+    timeout_v = _parse_int(arguments.get("timeout"), None, "timeout", min_value=1)
+    return baton_cast.run_ask(
+        project,
+        _req_str(arguments, "task"),
+        scene=_opt_str(arguments, "scene"),
+        member=_opt_str(arguments, "member"),
+        members=_opt_str_list(arguments, "members"),
+        diff_spec=_opt_str(arguments, "diff"),
+        resume=_opt_str(arguments, "resume"),
+        timeout=timeout_v,
+        allow_nested=_parse_bool(arguments.get("allow_nested"), False),
+    )
+
+
 _TOOL_HANDLERS = {
     "status": _handle_status,
     "start": _handle_start,
@@ -720,6 +813,11 @@ _TOOL_HANDLERS = {
     "resume": _handle_resume,
     "handoff_dismiss": _handle_handoff_dismiss,
     "transcript": _handle_transcript,
+    "hooks_drift": _handle_hooks_drift,
+    "fleet_list": _handle_fleet_list,
+    "fleet_collect": _handle_fleet_collect,
+    "fleet_show": _handle_fleet_show,
+    "fleet_ask": _handle_fleet_ask,
 }
 
 
@@ -772,7 +870,7 @@ def _read_resource(uri: str, store: baton_core.Store) -> Dict[str, Any]:
                 })
         payload = rows
     elif base_uri == "baton://memories":
-        payload = store.active_memories(include_private=include_private)
+        payload = store.active_memories(include_private=include_private, all_scopes=True)
     elif base_uri == "baton://checkpoints":
         cp_rows = []
         for proj in store.registered_projects():

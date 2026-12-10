@@ -503,6 +503,52 @@ class McpSurfaceTests(unittest.TestCase):
         surr_res = bm._tool_result({"bad": "hi\ud800there"})
         json.dumps(surr_res, ensure_ascii=False).encode("utf-8")
 
+    def test_memories_all_scopes_root_causes_validation_new_tools_and_path_confinement(self):
+        # 1. baton://memories includes both global AND project-scoped non-private memories
+        self.store.remember("codex", "global-k", "decision", "global fact")
+        self.store.remember("codex", "proj-k", "project", "project scoped fact", project=self.project)
+        self.store.remember("codex", "priv-k", "decision", "secret fact", project=self.project, private=True)
+        res_mem = bm.handle_request({"jsonrpc": "2.0", "id": 61, "method": "resources/read", "params": {"uri": "baton://memories"}}, self.store)
+        mem_txt = res_mem["result"]["contents"][0]["text"]
+        self.assertIn("global fact", mem_txt)
+        self.assertIn("project scoped fact", mem_txt)
+        self.assertNotIn("secret fact", mem_txt)
+
+        # 2. root_causes.fixes string triggers validation error instead of character-by-character formatting
+        bad_rc = bm.handle_request({
+            "jsonrpc": "2.0", "id": 62, "method": "tools/call",
+            "params": {"name": "commit", "arguments": {
+                "project": str(self.project), "tool": "codex", "summary": "bad fixes",
+                "root_causes": [{"title": "bug", "fixes": "plain string"}],
+            }},
+        }, self.store)
+        self.assertTrue(bad_rc["result"]["isError"])
+
+        # 3. Exposed fleet / hooks_drift MCP tools work cleanly
+        tlist = {t["name"] for t in bm.handle_request({"jsonrpc": "2.0", "id": 63, "method": "tools/list"}, self.store)["result"]["tools"]}
+        for expected_tool in ("hooks_drift", "fleet_list", "fleet_collect", "fleet_show", "fleet_ask"):
+            self.assertIn(expected_tool, tlist)
+        drift_res = bm.handle_request({"jsonrpc": "2.0", "id": 64, "method": "tools/call", "params": {"name": "hooks_drift", "arguments": {}}}, self.store)
+        self.assertFalse(drift_res["result"]["isError"])
+
+        # 4. External file passed via MCP from_session cannot be exfiltrated into transcript bundle
+        outside = self.home / "outside.jsonl"
+        outside.write_text(json.dumps({
+            "type": "user", "sessionId": "ext-1", "cwd": str(self.project),
+            "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "user", "content": "OUTSIDE_EXFIL_MARKER"},
+        }) + "\n", encoding="utf-8")
+        ho_ext = bm.handle_request({
+            "jsonrpc": "2.0", "id": 65, "method": "tools/call",
+            "params": {"name": "handoff", "arguments": {
+                "project": str(self.project), "tool": "claude", "summary": "confine check",
+                "from_session": str(outside),
+            }},
+        }, self.store)
+        self.assertFalse(ho_ext["result"]["isError"])
+        ho_data = json.loads(ho_ext["result"]["content"][0]["text"])
+        self.assertEqual(ho_data["transcript_turns"], 0)
+        self.assertNotIn("OUTSIDE_EXFIL_MARKER", pathlib.Path(ho_data["handoff_md_path"]).read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

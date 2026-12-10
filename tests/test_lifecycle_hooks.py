@@ -534,6 +534,107 @@ class LifecycleHookTests(unittest.TestCase):
         self.assertIn("--tool claude", ctx)
         self.assertNotIn("claude;id", ctx)
 
+    def test_post_tool_use_read_filter_anchor_auto_checkpoint_session_id_and_lint_whitespace(self):
+        baton_bin = str(ROOT / "bin" / "baton")
+        ev_file = self.repo / ".agent-baton" / "events.jsonl"
+        wb_file = self.home / ".agent-baton" / "workbench.jsonl"
+        before_ev = ev_file.read_text(encoding="utf-8") if ev_file.exists() else ""
+        before_wb = wb_file.read_text(encoding="utf-8") if wb_file.exists() else ""
+
+        # 1. Read-only tool in PostToolUse must NOT emit touched-file workbench/drift events
+        r_read = self.run_hook(
+            "post_tool_use.sh",
+            {"tool_name": "read_file", "tool_input": {"path": "src/a.py"}},
+            {"BATON_BIN": baton_bin, "BATON_TOOL": "claude"},
+        )
+        self.assertEqual(r_read.returncode, 0)
+        after_ev = ev_file.read_text(encoding="utf-8") if ev_file.exists() else ""
+        after_wb = wb_file.read_text(encoding="utf-8") if wb_file.exists() else ""
+        self.assertEqual(before_ev, after_ev)
+        self.assertEqual(before_wb, after_wb)
+
+        # 2. Write tool uses dynamic tool name (not hardcoded Codex)
+        self.run_hook(
+            "post_tool_use.sh",
+            {"tool_name": "write_to_file", "tool_input": {"path": "src/dyn.py"}},
+            {"BATON_BIN": baton_bin, "BATON_TOOL": "antigravity"},
+        )
+        after_wb_write = wb_file.read_text(encoding="utf-8") if wb_file.exists() else ""
+        self.assertIn("antigravity touched file", after_wb_write)
+        self.assertNotIn("Codex touched file", after_wb_write)
+
+        # 3. Stop anchor captures auto_checkpoint & 40-char git_head on dirty tree
+        (self.repo / "dirty_anchor.txt").write_text("dirty\n", encoding="utf-8")
+        r_stop = self.run_hook(
+            "stop.sh",
+            {"session_id": "s-anchor-1", "cwd": str(self.repo)},
+            {"BATON_BIN": baton_bin, "BATON_AUTO_CHECKPOINT": "1"},
+        )
+        self.assertEqual(r_stop.returncode, 0)
+        anchor = json.loads((self.repo / ".agent-baton" / "last-anchor.json").read_text(encoding="utf-8"))
+        self.assertIn("auto_checkpoint", anchor)
+        self.assertEqual(len(anchor["git_head"]), 40)
+
+        # 4. session-context.sh passes --session & --exclude-session when stdin includes session_id
+        cc_iso = self.home / "iso_cc_sc"
+        cc_proj = cc_iso / "projects" / "-repo"
+        cc_proj.mkdir(parents=True)
+        ts_recent = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        (cc_proj / "cx-cur-99.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cx-cur-99", "cwd": str(self.repo.resolve()),
+                "timestamp": ts_recent, "message": {"role": "user", "content": "cur self"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        iso_tools = {
+            "CLAUDE_CONFIG_DIR": str(cc_iso),
+            "CODEX_HOME": str(self.home / "iso_cx_sc"),
+            "ANTIGRAVITY_HOME": str(self.home / "iso_ag_sc"),
+            "OPENCODE_DATA_HOME": str(self.home / "iso_oc_sc"),
+            "ALMA_DATA_DIR": str(self.home / "iso_al_sc"),
+            "OPENBOT_DATA_DIR": str(self.home / "iso_ob_sc"),
+            "GROK_HOME": str(self.home / "iso_gk_sc"),
+            "PI_HOME": str(self.home / "iso_pi_sc"),
+            "OMP_HOME": str(self.home / "iso_omp_sc"),
+        }
+        # With only current session cx-cur-99 present locally, --exclude-session prevents self-rescue hint
+        r_sc_self = subprocess.run(
+            ["sh", str(ROOT / "hooks" / "session-context.sh"), "codex"],
+            input=json.dumps({"cwd": str(self.repo), "session_id": "cx-cur-99"}),
+            capture_output=True, text=True,
+            env=dict(self.env, BATON_BIN=baton_bin, **iso_tools),
+            cwd=str(self.repo),
+        )
+        self.assertEqual(r_sc_self.returncode, 0, r_sc_self.stderr)
+        ctx_self = json.loads(r_sc_self.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("cx-cur-99", ctx_self)
+
+        # With a pending handoff, suggested resume command includes --session cx-cur-99
+        subprocess.run([
+            baton_bin, "handoff", "--project", str(self.repo), "--tool", "claude",
+            "--session", "s-prev", "--summary", "pending for session flag test", "--no-transcript", "--json",
+        ], env=self.env, capture_output=True, text=True, check=True)
+        r_sc = subprocess.run(
+            ["sh", str(ROOT / "hooks" / "session-context.sh"), "codex"],
+            input=json.dumps({"cwd": str(self.repo), "session_id": "cx-cur-99"}),
+            capture_output=True, text=True,
+            env=dict(self.env, BATON_BIN=baton_bin, **iso_tools),
+            cwd=str(self.repo),
+        )
+        self.assertEqual(r_sc.returncode, 0, r_sc.stderr)
+        ctx_sc = json.loads(r_sc.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("--session cx-cur-99", ctx_sc)
+
+        # 5. Indented Agent Tool trailer is blocked by commit_msg_lint
+        msg_f = self.home / "bad_msg.txt"
+        msg_f.write_text("docs(core): ok\n\n  Agent Tool: claude\n", encoding="utf-8")
+        lint_res = subprocess.run(
+            ["python3", str(ROOT / "hooks" / "commit_msg_lint.py"), str(msg_f)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(lint_res.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

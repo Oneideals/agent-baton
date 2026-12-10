@@ -650,6 +650,59 @@ class HandoffBundleCoreTests(unittest.TestCase):
             else:
                 os.environ["CODEX_HOME"] = old_cx
 
+    def test_bundle_full_integrity_delta_rescue_and_safety_guards(self):
+        # 1. Tampering HANDOFF.md or transcript.jsonl fails verification, doctor, and transcript_query
+        old_cc = os.environ.get("CLAUDE_CONFIG_DIR")
+        cc_dir = self.home / "int_cc"
+        (cc_dir / "projects" / "-repo").mkdir(parents=True)
+        (cc_dir / "projects" / "-repo" / "cc-int-1.jsonl").write_text(
+            json.dumps({
+                "type": "user", "sessionId": "cc-int-1", "cwd": str(self.project.resolve()),
+                "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "user", "content": "fix bug\n```py\nerr\n```"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        os.environ["CLAUDE_CONFIG_DIR"] = str(cc_dir)
+        try:
+            ho = self.store.handoff(
+                self.project, tool="claude", summary="integrity test",
+                session_id="cc-int-1", from_session="cc-int-1",
+            )
+            self.assertIn("handoff_md_sha256", ho)
+            self.assertIn("transcript_sha256", ho)
+            bdir = pathlib.Path(ho["bundle_dir"])
+            (bdir / "transcript.jsonl").write_text('{"turn":1,"role":"user","text":"tampered"}\n', encoding="utf-8")
+            self.assertFalse(self.store._verify_bundle_checksum(self.project, ho))
+            self.assertTrue(any("transcript checksum mismatch" in p for p in self.store.doctor()))
+            with self.assertRaises(ValueError):
+                self.store.transcript_query(self.project, ho["handoff_id"])
+            self.store.dismiss_handoff(self.project, handoff_id=ho["handoff_id"])
+
+            # 2. Same-tool rescue preserves pre_rescue_delta across intervening workstream handoff
+            self.store.handoff(self.project, tool="claude", summary="cc-left", session_id="cc-int-1", attach_transcript=False)
+            ho_mid = self.store.handoff(self.project, tool="codex", summary="codex-intervened", session_id="cx-mid", files=["mid.py"], attach_transcript=False)
+            self.store.pickup(self.project, "codex", accept=True, handoff_id=ho_mid["handoff_id"], session_id="cx-mid-2")
+            rescued = self.store.resume(
+                self.project, "claude", session_id="cc-new", rescue=True,
+                from_tool="claude", from_session="cc-int-1",
+            )
+            self.assertTrue(any(e.get("handoff_id") == ho_mid["handoff_id"] for e in rescued["delta"]["entries"]))
+
+            # 3. Same-tool rescue into identical session_id is rejected before polluting events
+            with self.assertRaises(ValueError):
+                self.store.resume(self.project, "claude", session_id="cc-int-1", rescue=True, from_tool="claude", from_session="cc-int-1")
+
+            # 4. Bare dismiss_handoff & git option-injection in trace are blocked
+            with self.assertRaises(ValueError):
+                self.store.dismiss_handoff(self.project)
+            with self.assertRaises(ValueError):
+                self.store.trace(self.project, ref="--exec=evil")
+        finally:
+            if old_cc is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = old_cc
+
 
 if __name__ == "__main__":
     unittest.main()

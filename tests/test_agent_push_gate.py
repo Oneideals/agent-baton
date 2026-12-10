@@ -177,6 +177,8 @@ class AgentPushGateSchemeXTests(unittest.TestCase):
         self.assertEqual(self._run("git push origin main"), 2)
 
     def test_applescript_dialog_compiles_cleanly(self):
+        if sys.platform != "darwin" or not os.path.exists("/usr/bin/osacompile"):
+            self.skipTest("macOS osacompile only")
         sys.path.insert(0, str(REPO / "hooks"))
         import agent_push_gate as g  # noqa: E402
         # Compile-check AppleScript via osacompile so syntax bugs (`giving up!`) can never recur.
@@ -393,6 +395,46 @@ class AgentPushGateSchemeXTests(unittest.TestCase):
                     self._run_payload({"tool_name": "Bash", "tool_input": {"command": bad_list}, "cwd": str(self.repo)}).returncode,
                     2,
                 )
+
+    def test_case_insensitive_protected_paths_hookspath_env_and_redirection_obfuscation(self):
+        # 1. Mixed-case write targets must not bypass APFS/case-insensitive filesystems
+        for mixed in (
+            str(self.home / ".GIT" / "hooks" / "pre-push"),
+            str(self.repo / ".Git" / "Config"),
+            str(self.home / ".GITCONFIG"),
+            str(self.home / ".config" / "GIT" / "config"),
+            str(self.home / ".config" / "AGENT-BATON" / "cast.json"),
+        ):
+            with self.subTest(target=mixed):
+                res = self._run_payload({
+                    "tool_name": "write_file",
+                    "tool_input": {"file_path": mixed, "content": "x"},
+                    "cwd": str(self.repo),
+                })
+                self.assertEqual(res.returncode, 2, f"mixed-case write allowed: {mixed}")
+
+        # 2. Inline core.hooksPath, `--` separator on git config, persistent BATON_TEST, obfuscated redirect
+        bypasses = [
+            "git -c core.hooksPath=/tmp/empty push origin main",
+            "git -c core.hooksPath=/tmp/empty status",
+            "git --config-env=core.hooksPath=EV push origin main",
+            "git config -- core.hooksPath /tmp/empty",
+            "export BATON_TEST=1; git push origin main",
+            'echo x > "$HOME/.GIT/hooks/pre-push"',
+            r'ec\ho x > "$HOME/.gitconfig"',
+            "git -C " + str(self.repo) + r" p\ush origin main",
+        ]
+        for cmd in bypasses:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._run(cmd), 2, f"bypass slipped through: {cmd}")
+
+        # 3. Inspecting core.hooksPath remains allowed (even with --)
+        for allowed in (
+            "git config --get core.hooksPath",
+            "git config --list",
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertEqual(self._run(allowed), 0)
 
 
 if __name__ == "__main__":

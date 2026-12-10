@@ -110,6 +110,9 @@ GIT_C_RE = re.compile(
 # Protected path suffixes / filenames that an AI agent must never self-modify
 PROTECTED_REL_PREFIXES = (
     ".config/baton",
+    ".config/git/config",
+    ".config/agent-baton/cast.json",
+    ".gitconfig",
     ".githooks",
     ".claude/settings.json",
     ".claude/settings.local.json",
@@ -121,6 +124,7 @@ PROTECTED_REPO_SUFFIXES = (
     "/.agent-baton/hooks",
     "/.git/hooks",
     "/.git/config",
+    "/.git/config.worktree",
 )
 PROTECTED_SCRIPT_NAMES = (
     "agent_push_gate.py",
@@ -134,6 +138,9 @@ PROTECTED_SHELL_FRAGMENTS = (
     "push-approved.json",
     "push-gate.json",
     ".config/baton",
+    ".config/git/config",
+    ".config/agent-baton/cast.json",
+    ".gitconfig",
     ".githooks",
     ".claude/settings.json",
     ".claude/settings.local.json",
@@ -142,6 +149,7 @@ PROTECTED_SHELL_FRAGMENTS = (
     ".agent-baton/hooks",
     ".git/hooks",
     ".git/config",
+    ".git/config.worktree",
 )
 
 
@@ -1057,6 +1065,93 @@ def _extract_wrapper_cwd(tokens: List[str], cur_dir: str) -> str:
     return eff
 
 
+def _git_inline_hookspath(argv: List[str]) -> bool:
+    """Detect `git -c core.hooksPath=...` or `--config-env=core.hooksPath=...` before the subcommand."""
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg == "--":
+            break
+        if arg == "-c" and i + 1 < n:
+            key, sep, _ = argv[i + 1].partition("=")
+            if sep and key.strip().casefold() == "core.hookspath":
+                return True
+            i += 2
+            continue
+        if arg.startswith("-c") and len(arg) > 2:
+            key, sep, _ = arg[2:].partition("=")
+            if sep and key.strip().casefold() == "core.hookspath":
+                return True
+            i += 1
+            continue
+        if arg == "--config-env" and i + 1 < n:
+            key, sep, _ = argv[i + 1].partition("=")
+            if sep and key.strip().casefold() == "core.hookspath":
+                return True
+            i += 2
+            continue
+        if arg.startswith("--config-env="):
+            key, sep, _ = arg.split("=", 1)[1].partition("=")
+            if sep and key.strip().casefold() == "core.hookspath":
+                return True
+            i += 1
+            continue
+        if arg in _GIT_VALUE_OPTS and i + 1 < n:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        break
+    return False
+
+
+def _git_config_modifies_hookspath(sub_argv: List[str]) -> bool:
+    """Return True if `git config ...` sets/unsets `core.hooksPath` (respecting `--`)."""
+    positionals: List[str] = []
+    is_read_only = False
+    has_write_action = False
+    after_dd = False
+    i = 0
+    n = len(sub_argv)
+    read_flags = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--show-origin", "--list", "-l", "-h", "--help"})
+    unset_flags = frozenset({"--unset", "--unset-all", "--replace-all", "--add"})
+    while i < n:
+        arg = sub_argv[i]
+        if not after_dd:
+            if arg == "--":
+                after_dd = True
+                i += 1
+                continue
+            if arg in read_flags:
+                is_read_only = True
+                i += 1
+                continue
+            if arg in unset_flags:
+                has_write_action = True
+                i += 1
+                continue
+            if arg in _GIT_CONFIG_VALUE_FLAGS and i + 1 < n:
+                i += 2
+                continue
+            if arg.startswith("-"):
+                i += 1
+                continue
+        positionals.append(arg)
+        i += 1
+
+    if not any("core.hookspath" in p.casefold() for p in positionals):
+        return False
+    if is_read_only and not has_write_action:
+        return False
+    if positionals and positionals[0].lower() in ("get", "list"):
+        return False
+    if len(positionals) == 1 and "=" not in positionals[0] and not has_write_action:
+        return False
+    return True
+
+
 def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
     """Detect shell commands attempting to invoke approve_push, poison git aliases, or touch gate/hook files."""
     if not command or _depth > 6:
@@ -1078,17 +1173,30 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
             return "禁止通过命令行修改或绕过推送门禁/钩子配置"
         return None
 
-    # Track shell variable values like `P=push-approved.json` so `$P` redirection is caught
+    # Track shell variable values like `P=push-approved.json` and exported `BATON_TEST=1`
     assigned_protected = False
+    persistent_baton_test = False
     unwrapped = [(*_unwrap_command_tokens(tokens), op) for tokens, op in statements]
     for idx_stmt, (tokens, op) in enumerate(statements):
-        has_baton_test_override = False
-        for tok in tokens:
+        has_baton_test_override = persistent_baton_test
+        for tok_i, tok in enumerate(tokens):
             m_as = _ENV_ASSIGN_RE.match(tok)
-            if m_as and tok.split("=", 1)[0] == "BATON_TEST" and m_as.group(1):
-                has_baton_test_override = True
+            if m_as and tok.split("=", 1)[0] == "BATON_TEST":
+                val = m_as.group(1)
+                if val:
+                    has_baton_test_override = True
+                    # Standalone assignment or `export BATON_TEST=1` persists across statements
+                    is_export = (tok_i > 0 and tokens[tok_i - 1] in ("export", "declare", "typeset"))
+                    has_cmd_after = any(not _ENV_ASSIGN_RE.match(t) and t not in ("export", "declare", "typeset") for t in tokens)
+                    if is_export or not has_cmd_after:
+                        persistent_baton_test = True
+                else:
+                    persistent_baton_test = False
             if m_as and any(frag in m_as.group(1).casefold() for frag in PROTECTED_SHELL_FRAGMENTS):
                 assigned_protected = True
+        if len(tokens) >= 2 and tokens[0] == "unset" and "BATON_TEST" in tokens[1:]:
+            persistent_baton_test = False
+
         prog, argv, stmt_op = unwrapped[idx_stmt]
         if prog == "__raw__" and argv:
             hit = is_self_tamper_command(argv[0], _depth + 1)
@@ -1116,28 +1224,34 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
                 return hit
         joined_tokens = " ".join(tokens).casefold()
         if prog in ("git", "git.exe"):
+            if _git_inline_hookspath(argv):
+                return "禁止 AI 模型通过 git -c/--config-env 覆盖 core.hooksPath"
             subcmd, _, sub_argv = _git_subcommand_and_args(argv)
             if subcmd == "config":
-                if any("core.hookspath" in a.casefold() for a in sub_argv):
-                    if not any(f in sub_argv for f in ("--get", "--get-all", "--show-origin", "--list", "-l")):
-                        return "禁止 AI 模型直接修改 git core.hooksPath"
+                if _git_config_modifies_hookspath(sub_argv):
+                    return "禁止 AI 模型直接修改 git core.hooksPath"
                 alias_hit = _git_config_dangerous_alias(sub_argv)
                 if alias_hit:
                     return alias_hit
-        if prog not in _READONLY_INSPECT_PROGS:
+        stmt_has_redirect = any(
+            t.startswith((">", "1>", "2>", "&>")) or (">" in t and not t.startswith("--"))
+            for t in tokens
+        )
+        if prog not in _READONLY_INSPECT_PROGS or stmt_has_redirect:
             if "approve_push.py" in joined_tokens:
                 return "禁止 AI 模型自行调用 approve_push.py 签发推送授权（必须由用户在本人终端执行，或通过弹窗点击确认）"
             if any(frag in joined_tokens for frag in PROTECTED_SHELL_FRAGMENTS):
                 return "禁止通过命令行读写或篡改推送门禁配置/钩子/授权文件"
 
     # Block shell output redirection `>` into protected filenames or variables holding them
-    if re.search(
-        r">+\s*[^\n;&|]*(?:push-approved\.json|push-gate\.json|approve_push\.py|agent_push_gate\.py|\.githooks|\.claude/settings|\.codex/hooks\.json|\.gemini/config/hooks\.json|\.agent-baton/hooks|\.git/hooks|\.git/config|/(?:\S+/)?\.git(?:\s|$|[;&|]))",
-        command,
+    redir_re = re.compile(
+        r">+\s*[^\n;&|]*(?:push-approved\.json|push-gate\.json|approve_push\.py|agent_push_gate\.py|\.config/baton|\.config/git/config|\.config/agent-baton/cast\.json|\.gitconfig|\.githooks|\.claude/settings|\.codex/hooks\.json|\.gemini/config/hooks\.json|\.agent-baton/hooks|\.git/hooks|\.git/config(?:\.worktree)?|/(?:\S+/)?\.git(?:\s|$|[;&|]))",
         re.I,
-    ):
+    )
+    deobf_cmd = _deobfuscate_shell(command)
+    if redir_re.search(command) or redir_re.search(deobf_cmd):
         return "禁止通过命令行重定向覆盖推送门禁文件"
-    if assigned_protected and re.search(r">+\s*\"?\$", command):
+    if assigned_protected and (re.search(r">+\s*\"?\$", command) or re.search(r">+\s*\"?\$", deobf_cmd)):
         return "禁止通过变量重定向覆盖推送门禁文件"
 
     for _, body in heredocs:
@@ -1158,19 +1272,24 @@ def is_protected_write_target(raw_path: str, cwd: Optional[str] = None) -> Optio
     candidates = {str(p), os.path.normpath(str(p)), _normalize_path(str(p))}
     home_str = str(_home())
     home_resolved = _normalize_path(home_str)
+    protected_names_cf = {n.casefold() for n in PROTECTED_SCRIPT_NAMES}
+    protected_suffixes_cf = tuple(s.casefold() for s in PROTECTED_REPO_SUFFIXES)
+    protected_rel_cf = tuple(r.casefold() for r in PROTECTED_REL_PREFIXES)
     for cand in candidates:
-        name = pathlib.PurePosixPath(cand).name
-        if name in PROTECTED_SCRIPT_NAMES:
+        cand_cf = cand.replace("\\", "/").casefold()
+        name_cf = pathlib.PurePosixPath(cand_cf).name
+        if name_cf in protected_names_cf:
             return f"受保护的门禁文件 `{raw_path}` 禁止在未授权情况下直接修改"
-        if name == ".git":
+        if name_cf == ".git":
             return f"受保护的仓库 `.git` 入口 `{raw_path}` 禁止 AI 直接篡改"
-        for suffix in PROTECTED_REPO_SUFFIXES:
-            if cand.endswith(suffix) or (suffix + "/") in cand:
+        for suffix_cf in protected_suffixes_cf:
+            if cand_cf.endswith(suffix_cf) or (suffix_cf + "/") in cand_cf:
                 return f"受保护的钩子/仓库配置路径 `{raw_path}` 禁止 AI 直接篡改"
         for h in (home_str, home_resolved):
-            for rel in PROTECTED_REL_PREFIXES:
-                target_prefix = h.rstrip("/") + "/" + rel
-                if cand == target_prefix or cand.startswith(target_prefix + "/"):
+            h_cf = h.replace("\\", "/").rstrip("/").casefold()
+            for rel_cf in protected_rel_cf:
+                target_prefix = h_cf + "/" + rel_cf
+                if cand_cf == target_prefix or cand_cf.startswith(target_prefix + "/"):
                     return f"受保护的安全配置路径 `{raw_path}` 禁止 AI 直接篡改"
     return None
 
