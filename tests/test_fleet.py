@@ -2071,8 +2071,14 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         codex_ro = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,))
         self.assertIn("-s", codex_ro)
         self.assertIn("read-only", codex_ro)
-        self.assertIn("--add-dir", codex_ro)
-        self.assertIn(str(wdir), codex_ro)
+        # codex `-s read-only` rejects `--add-dir` (no additional writable roots) and exits 1
+        # before the task is delivered, so :ro: codex must never receive it.
+        self.assertNotIn("--add-dir", codex_ro)
+        self.assertNotIn(str(wdir), codex_ro)
+
+        agy_ro = bf.resolve_agent_command("agy", "ro", writable_dirs=(wdir,))
+        self.assertIn("--add-dir", agy_ro)
+        self.assertIn(str(wdir), agy_ro)
 
         claude_ro = bf.resolve_agent_command("claude", "ro")
         if os.name != "nt":
@@ -2393,6 +2399,48 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         diff_out = orch._sandbox_diff(racy_dir, racy_sha, stat_only=False)
         self.assertIn("-baseline", diff_out)
         self.assertIn("+modified", diff_out)
+
+    def test_workspace_snapshot_handles_symlinks_in_git_and_non_git_dirs(self) -> None:
+        fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+
+        # Non-git directory: dispatch used to die with "too many values to unpack (expected 2)"
+        # the moment os.walk hit a symlink.
+        plain = self.home / "plain"
+        plain.mkdir()
+        (plain / "a.txt").write_text("a", encoding="utf-8")
+        (plain / "link").symlink_to("a.txt")
+        (plain / "dangling").symlink_to("missing-target")
+        snap = fm._workspace_snapshot(plain, is_git=False)
+        self.assertFalse(snap["is_git"])
+        self.assertEqual(snap["entries"]["a.txt"], ["", 1, (plain / "a.txt").lstat().st_mtime_ns, None])
+        link_entry = snap["entries"]["link"]
+        self.assertEqual(link_entry[0], "")
+        self.assertEqual(link_entry[3], "a.txt")
+        self.assertEqual(link_entry[1], (plain / "link").lstat().st_size)
+        self.assertEqual(snap["entries"]["dangling"][3], "missing-target")
+        self.assertTrue(bf._diff_workspace_snapshots(snap, fm._workspace_snapshot(plain, is_git=False))["clean"])
+
+        # Git repository: the porcelain branch hit the same unpack error on a symlink.
+        # Untracked entries are enough; `self.repo` has a clean tree with nothing to commit.
+        (self.repo / "a.txt").write_text("a", encoding="utf-8")
+        (self.repo / "link").symlink_to("a.txt")
+        git_snap = fm._workspace_snapshot(self.repo, is_git=True)
+        self.assertTrue(git_snap["is_git"])
+        self.assertEqual(git_snap["entries"]["link"][3], "a.txt")
+        self.assertEqual(git_snap["entries"]["a.txt"][3], None)
+        self.assertTrue(bf._diff_workspace_snapshots(git_snap, fm._workspace_snapshot(self.repo, is_git=True))["clean"])
+
+        # Retargeting a symlink is a modification even when size and mtime are unchanged
+        # (same-length target, mtime restored): only the recorded link target differs.
+        (self.repo / "b.txt").write_text("b", encoding="utf-8")
+        retargeted = fm._workspace_snapshot(self.repo, is_git=True)
+        link_lstat = (self.repo / "link").lstat()
+        (self.repo / "link").unlink()
+        (self.repo / "link").symlink_to("b.txt")
+        os.utime(self.repo / "link", ns=(link_lstat.st_atime_ns, link_lstat.st_mtime_ns), follow_symlinks=False)
+        changed = bf._diff_workspace_snapshots(retargeted, fm._workspace_snapshot(self.repo, is_git=True))
+        self.assertFalse(changed["clean"])
+        self.assertIn("link", changed["further_modified"])
 
 
 if __name__ == "__main__":

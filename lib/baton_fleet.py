@@ -184,7 +184,10 @@ def resolve_agent_command(
                 argv.extend(["--add-dir", str(wdir)])
                 allowed.extend([f"Write({wdir}/**)", f"Edit({wdir}/**)"])
             argv.extend(["--allowedTools", ",".join(allowed)])
-        elif key in ("codex", "agy"):
+        elif key == "agy":
+            # codex is deliberately absent: under `-s read-only` it rejects `--add-dir`
+            # ("effective permissions do not allow additional writable roots") and exits 1
+            # before the task is delivered (codex-cli 0.175.0). agy tolerates it.
             for wdir in writable_dirs:
                 argv.extend(["--add-dir", str(wdir)])
         elif key == "omp":
@@ -3591,15 +3594,16 @@ class FleetManager:
         Covers Git repositories (HEAD, branch, and NUL-delimited porcelain entries
         with size/mtime) as well as plain non-Git directories.
         """
-        def _stat_pair(rel: str) -> List[Any]:
+        def _stat_pair(rel: str) -> Tuple[Any, Any, Optional[str]]:
+            """Return ``(size, mtime_ns, symlink_target)``; target is ``None`` unless ``rel`` is a symlink."""
             p_rel = project / rel
             try:
                 st = p_rel.lstat()
                 if stat.S_ISLNK(st.st_mode):
-                    return ["symlink", st.st_mtime_ns, os.readlink(p_rel)]
-                return [st.st_size, st.st_mtime_ns]
+                    return (st.st_size, st.st_mtime_ns, os.readlink(p_rel))
+                return (st.st_size, st.st_mtime_ns, None)
             except OSError:
-                return [None, None]
+                return (None, None, None)
 
         if is_git:
             head_res = self._git(project, "--no-optional-locks", "rev-parse", "HEAD")
@@ -3621,14 +3625,14 @@ class FleetManager:
                         continue
                     code, rel = tok[:2], tok[3:]
                     if not _is_snapshot_noise(rel):
-                        sz, mt = _stat_pair(rel)
-                        entries[rel] = [code, sz, mt]
+                        sz, mt, link = _stat_pair(rel)
+                        entries[rel] = [code, sz, mt, link]
                     if ("R" in code or "C" in code) and idx < len(tokens):
                         old_rel = tokens[idx]
                         idx += 1
                         if old_rel and not _is_snapshot_noise(old_rel):
-                            sz, mt = _stat_pair(old_rel)
-                            entries[old_rel] = [code + "<-", sz, mt]
+                            sz, mt, link = _stat_pair(old_rel)
+                            entries[old_rel] = [code + "<-", sz, mt, link]
             return {"is_git": True, "head": head, "branch": branch, "entries": entries}
 
         entries = {}
@@ -3643,8 +3647,8 @@ class FleetManager:
                 if count >= max_non_git_files:
                     truncated = True
                     break
-                sz, mt = _stat_pair(rel)
-                entries[rel] = ["", sz, mt]
+                sz, mt, link = _stat_pair(rel)
+                entries[rel] = ["", sz, mt, link]
                 count += 1
             if truncated:
                 break
