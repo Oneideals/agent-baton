@@ -154,17 +154,133 @@ ENV_SCRUB_KEYS = (
 )
 
 
+CODEX_RO_PROFILE_PREFIX = "baton_fleet_ro_"
+CODEX_RO_LEGACY_SANDBOX = ("-s", "read-only")
+CODEX_RO_PROFILE_TIMEOUT = 5.0
+
+
+def _toml_basic_string(value: str) -> str:
+    """Quote ``value`` as a TOML basic string (codex parses ``-c`` values as TOML)."""
+    escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    out = ['"']
+    for ch in value:
+        if ch in escapes:
+            out.append(escapes[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def codex_ro_profile_flags(writable_dirs: Sequence[pathlib.Path], token: str) -> List[str]:
+    """``-c`` overrides letting a codex ``:ro:`` worker write its report dir and nothing else.
+
+    codex ``-s read-only`` cannot write anywhere, so a ``:ro:`` worker could never deliver its
+    report file. A permission profile that extends ``:read-only`` and marks only the report dir
+    as ``write`` keeps the workspace read-only while giving the worker somewhere to write.
+
+    - ``sandbox_mode="read-only"`` is a floor: if codex ignores the profile (e.g. legacy
+      ``sandbox_mode`` in the user config), the worker falls back to plain read-only.
+    - The profile name is random per dispatch: a same-named ``[permissions.*]`` table in the
+      user config is merged into the profile and can widen write access.
+    - Paths are real paths: codex refuses writable roots that contain a symlink component.
+    """
+    if not re.fullmatch(r"[0-9a-f]{4,32}", token or ""):
+        raise ValueError(f"invalid codex profile token {token!r}")
+    name = f"{CODEX_RO_PROFILE_PREFIX}{token}"
+    entries = ",".join(f'{_toml_basic_string(os.path.realpath(str(d)))}="write"' for d in writable_dirs)
+    return [
+        "-c", 'sandbox_mode="read-only"',
+        "-c", f'default_permissions="{name}"',
+        "-c", f'permissions.{name}.extends=":read-only"',
+        "-c", f'permissions.{name}.filesystem={{{entries}}}',
+        "-c", f'permissions.{name}.network.enabled=false',
+    ]
+
+
+def verify_codex_ro_profile(
+    writable_dirs: Sequence[pathlib.Path],
+    token: str,
+    *,
+    timeout: float = CODEX_RO_PROFILE_TIMEOUT,
+) -> bool:
+    """Return True only if this codex really enforces the ``:ro:`` profile from :func:`codex_ro_profile_flags`.
+
+    Runs ``codex sandbox`` (no model call, no auth) with the exact flags the worker will get and
+    attempts two real writes: one into the report dir (must succeed) and one into the working
+    root (must fail). Anything else — old codex, unknown ``-c`` keys, a profile that gets
+    ignored or widened, a symlinked report dir, a missing binary, a timeout — returns False so
+    the caller keeps the plain read-only sandbox.
+    """
+    if not writable_dirs:
+        return False
+    try:
+        flags = codex_ro_profile_flags(writable_dirs, token)
+    except ValueError:
+        return False
+    probe_root = pathlib.Path(tempfile.mkdtemp(prefix="baton-codex-ro-probe-"))
+    allow = pathlib.Path(os.path.realpath(str(writable_dirs[0]))) / f".baton-ro-probe-{token}"
+    deny = probe_root / "probe-denied"
+    try:
+        try:
+            allow.unlink()
+        except OSError:
+            pass
+        proc = subprocess.run(
+            ["codex", "sandbox", *flags, "--", "/bin/sh", "-c",
+             'printf PONG > "$1" 2>/dev/null; printf X > "$2" 2>/dev/null; exit 0',
+             "sh", str(allow), str(deny)],
+            cwd=str(probe_root),
+            input="\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            return False
+        wrote_report = allow.is_file() and allow.read_text(encoding="utf-8", errors="replace") == "PONG"
+        return wrote_report and not deny.exists()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        shutil.rmtree(probe_root, ignore_errors=True)
+        try:
+            allow.unlink()
+        except OSError:
+            pass
+
+
+def _without_legacy_sandbox(argv: Sequence[str]) -> List[str]:
+    """Drop the ``-s read-only`` pair from a codex ``:ro:`` argv (the profile replaces it)."""
+    out: List[str] = []
+    idx = 0
+    items = list(argv)
+    while idx < len(items):
+        if items[idx] == CODEX_RO_LEGACY_SANDBOX[0] and items[idx + 1:idx + 2] == [CODEX_RO_LEGACY_SANDBOX[1]]:
+            idx += 2
+            continue
+        out.append(items[idx])
+        idx += 1
+    return out
+
+
 def resolve_agent_command(
     agent: str,
     mode: str,
     *,
     writable_dirs: Sequence[pathlib.Path] = (),
+    codex_profile_token: Optional[str] = None,
 ) -> List[str]:
     """Build CLI argv for a fleet worker according to its access mode (`ro` vs `rw`).
 
     `:ro:` workers avoid permission-bypass flags (`--dangerously-skip-permissions`,
     `--dangerously-bypass-approvals-and-sandbox`, `--always-approve`, `--auto-approve`)
     and run under each CLI's native sandbox/read-only profile instead.
+
+    ``codex_profile_token`` is only set by the dispatcher after :func:`verify_codex_ro_profile`
+    confirmed that codex enforces the read-only-plus-report-dir profile.
     """
     key = resolve_agent_name(agent)
     meta = SUPPORTED_AGENTS[key]
@@ -184,10 +300,13 @@ def resolve_agent_command(
                 argv.extend(["--add-dir", str(wdir)])
                 allowed.extend([f"Write({wdir}/**)", f"Edit({wdir}/**)"])
             argv.extend(["--allowedTools", ",".join(allowed)])
+        elif key == "codex":
+            # No `--add-dir`: codex rejects it under `-s read-only` ("effective permissions do
+            # not allow additional writable roots") and exits 1 before the task is delivered.
+            if writable_dirs and codex_profile_token:
+                argv = _without_legacy_sandbox(argv)
+                argv.extend(codex_ro_profile_flags(writable_dirs, codex_profile_token))
         elif key == "agy":
-            # codex is deliberately absent: under `-s read-only` it rejects `--add-dir`
-            # ("effective permissions do not allow additional writable roots") and exits 1
-            # before the task is delivered (codex-cli 0.175.0). agy tolerates it.
             for wdir in writable_dirs:
                 argv.extend(["--add-dir", str(wdir)])
         elif key == "omp":
@@ -3904,6 +4023,7 @@ class FleetManager:
         working_dir: pathlib.Path,
         backend_name: str = "hc",
         scene_spec: Optional[Dict[str, Any]] = None,
+        report_writable: bool = True,
     ) -> str:
         mode_rule = (
             "READ-ONLY MODE: Do NOT create, edit, or delete any workspace/repository files (except writing your assigned report file below)."
@@ -3935,7 +4055,12 @@ class FleetManager:
             f"4. Deliverable contract (MANDATORY):\n"
             f"   a) Write your full detailed report (findings, `file:line` evidence, commands/tests run, risks) to:\n"
             f"      `{report_path}`\n"
-            f"{notify_step}"
+            + (
+                ""
+                if report_writable
+                else "      (This sandbox cannot write files. If the write is refused, print the full report as your final message instead.)\n"
+            )
+            + f"{notify_step}"
         )
 
     _detect_folder_trust_keys = staticmethod(detect_folder_trust_keys)
@@ -4107,6 +4232,17 @@ class FleetManager:
         sandboxes_dir = rdir / "sandboxes"
         workers_dir.mkdir(parents=True, exist_ok=True)
 
+        # One verification per dispatch for all codex :ro: workers (same binary, same report dir).
+        # A remote `--on` machine runs a different codex than the one probed here, so it stays legacy.
+        codex_profile_token: Optional[str] = None
+        codex_profile_fallback = False
+        if any(w["mode"] == "ro" and w["agent"] == "codex" for w in parsed_workers):
+            tok = secrets.token_hex(4)
+            if not machine and verify_codex_ro_profile((workers_dir,), tok):
+                codex_profile_token = tok
+            else:
+                codex_profile_fallback = True
+
         owned_coord = False
         parent_addr = ""
         launched: List[Dict[str, Any]] = []
@@ -4157,7 +4293,14 @@ class FleetManager:
                 else:
                     work_cwd = project
 
-                cmd_argv = resolve_agent_command(w["agent"], w["mode"], writable_dirs=(workers_dir,))
+                cmd_argv = resolve_agent_command(
+                    w["agent"], w["mode"],
+                    writable_dirs=(workers_dir,),
+                    codex_profile_token=codex_profile_token,
+                )
+                report_writable = not (
+                    w["mode"] == "ro" and w["agent"] == "codex" and codex_profile_token is None
+                )
                 prompt = self._build_worker_prompt(
                     run_id=run_id,
                     worker=w,
@@ -4168,6 +4311,7 @@ class FleetManager:
                     working_dir=work_cwd,
                     backend_name=backend_name,
                     scene_spec=scene_spec,
+                    report_writable=report_writable,
                 )
 
                 spawn_meta = rt.spawn_worker(
@@ -4201,6 +4345,7 @@ class FleetManager:
                     "isolation": actual_iso,
                     "baseline_sha": baseline_sha,
                     "report_path": str(report_path),
+                    "report_writable": report_writable,
                     "boot_turn": 0,
                     "first_message": {"sent": False, "reason": "booting"},
                 }
@@ -4274,6 +4419,7 @@ class FleetManager:
             "pre_porcelain": pre_porcelain,
             "pre_dirty_stats": pre_dirty_stats,
             "pre_snapshot": pre_snapshot,
+            "codex_ro_profile": "enabled" if codex_profile_token else ("fallback" if codex_profile_fallback else None),
             "context_files": list(context_files),
             "notes": list(notes),
             "workers": launched,

@@ -2089,6 +2089,138 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         self.assertIn("--dangerously-skip-permissions", bf.resolve_agent_command("claude", "rw"))
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", bf.resolve_agent_command("codex", "rw"))
 
+    def test_codex_ro_profile_flags_are_read_only_plus_report_dir(self) -> None:
+        import tomllib
+
+        wdir = self.home / "workers dir"
+        wdir.mkdir()
+        (self.home / "real").mkdir()
+        (self.home / "link").symlink_to(self.home / "real")
+        flags = bf.codex_ro_profile_flags((wdir, self.home / "link"), "a1b2c3d4")
+        self.assertEqual(flags[0::2], ["-c"] * 5)
+
+        doc = tomllib.loads("\n".join(flags[1::2]) + "\n")
+        name = f"{bf.CODEX_RO_PROFILE_PREFIX}a1b2c3d4"
+        self.assertEqual(doc["sandbox_mode"], "read-only")
+        self.assertEqual(doc["default_permissions"], name)
+        prof = doc["permissions"][name]
+        self.assertEqual(prof["extends"], ":read-only")
+        self.assertEqual(prof["network"], {"enabled": False})
+        # Writable roots are real paths: codex refuses a writable root with a symlink component.
+        self.assertEqual(prof["filesystem"], {
+            os.path.realpath(str(wdir)): "write",
+            os.path.realpath(str(self.home / "real")): "write",
+        })
+
+        for bad in ("", "abc", "A1B2C3D4", "../x", "a1b2 c3", "a" * 40, "a1b2;c", None):
+            with self.assertRaises(ValueError):
+                bf.codex_ro_profile_flags((wdir,), bad)
+
+        odd = self.home / 'q"uote\\back\nline'
+        odd_doc = tomllib.loads("\n".join(bf.codex_ro_profile_flags((odd,), "a1b2c3d4")[1::2]) + "\n")
+        self.assertEqual(odd_doc["permissions"][name]["filesystem"], {os.path.realpath(str(odd)): "write"})
+
+    def test_codex_ro_argv_uses_profile_only_after_verification(self) -> None:
+        wdir = self.home / "workers"
+        legacy = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,))
+        self.assertIn("-s", legacy)
+        self.assertIn("read-only", legacy)
+        self.assertNotIn("-c", legacy)
+
+        prof = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,), codex_profile_token="a1b2c3d4")
+        self.assertEqual(prof[:3], ["codex", "--no-daemon", "-a"])
+        self.assertNotIn("-s", prof)
+        self.assertNotIn("--add-dir", prof)
+        self.assertIn('sandbox_mode="read-only"', prof)
+        self.assertIn('default_permissions="baton_fleet_ro_a1b2c3d4"', prof)
+
+        self.assertEqual(
+            bf.resolve_agent_command("codex", "rw"),
+            bf.resolve_agent_command("codex", "rw", writable_dirs=(wdir,), codex_profile_token="a1b2c3d4"),
+        )
+
+    def test_verify_codex_ro_profile_accepts_only_report_dir_writable(self) -> None:
+        from unittest import mock
+
+        wdir = self.home / "workers"
+        wdir.mkdir()
+        fake_bin = self.home / "fake_codex_bin"
+        fake_bin.mkdir()
+
+        def write_fake(body: str) -> None:
+            p = fake_bin / "codex"
+            p.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"PATH": str(fake_bin)}):
+            # Only the report dir is writable -> accepted, and the probe file is cleaned up.
+            write_fake("import sys\nopen(sys.argv[-2], 'w').write('PONG')\n")
+            self.assertTrue(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4"))
+            self.assertEqual(list(wdir.iterdir()), [])
+
+            # Also writes outside the report dir (profile ignored or widened) -> rejected.
+            write_fake("import sys\nopen(sys.argv[-2], 'w').write('PONG')\nopen(sys.argv[-1], 'w').write('X')\n")
+            self.assertFalse(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4"))
+            self.assertEqual(list(wdir.iterdir()), [])
+
+            # Writes nothing / exits non-zero / hangs / bad input -> rejected.
+            write_fake("pass\n")
+            self.assertFalse(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4"))
+            write_fake("import sys\nsys.exit(3)\n")
+            self.assertFalse(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4"))
+            write_fake("import time\ntime.sleep(30)\n")
+            self.assertFalse(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4", timeout=1.0))
+            self.assertFalse(bf.verify_codex_ro_profile((), "a1b2c3d4"))
+            self.assertFalse(bf.verify_codex_ro_profile((wdir,), "bad token"))
+            self.assertEqual(list(wdir.iterdir()), [])
+
+        with mock.patch.dict(os.environ, {"PATH": str(self.home / "no_such_bin")}):
+            self.assertFalse(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4"))
+
+    def test_dispatch_codex_ro_report_writable_follows_verification(self) -> None:
+        from unittest import mock
+
+        def prompt_for(manifest, worker):
+            terms = json.loads(self.hc_state.read_text(encoding="utf-8"))["terms"].values()
+            hits = [t.get("prompt", "") for t in terms if worker["report_path"] in t.get("prompt", "")]
+            self.assertEqual(len(hits), 1, worker["name"])
+            return hits[0]
+
+        fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+        with mock.patch.dict(os.environ, self.env):
+            with mock.patch.object(bf, "verify_codex_ro_profile", return_value=True) as verified:
+                mf = fm.dispatch(self.repo, goal="profile", worker_specs=["a:codex:ro:inspect", "b:agy:ro:review"])
+            self.assertEqual(mf["codex_ro_profile"], "enabled")
+            self.assertEqual(verified.call_count, 1)
+            workers_dir, token = verified.call_args[0][0][0], verified.call_args[0][1]
+            by_name = {w["name"]: w for w in mf["workers"]}
+            self.assertTrue(by_name["a"]["report_writable"])
+            self.assertTrue(by_name["b"]["report_writable"])
+            launch = by_name["a"]["launch_command"]
+            self.assertNotIn("-s", launch)
+            self.assertIn(f'default_permissions="baton_fleet_ro_{token}"', launch)
+            self.assertIn(
+                f'permissions.baton_fleet_ro_{token}.filesystem={{"{os.path.realpath(str(workers_dir))}"="write"}}',
+                launch,
+            )
+            self.assertNotIn("cannot write files", prompt_for(mf, by_name["a"]))
+
+            with mock.patch.object(bf, "verify_codex_ro_profile", return_value=False):
+                mf2 = fm.dispatch(self.repo, goal="fallback", worker_specs=["a:codex:ro:inspect", "b:agy:ro:review"])
+            self.assertEqual(mf2["codex_ro_profile"], "fallback")
+            by2 = {w["name"]: w for w in mf2["workers"]}
+            self.assertFalse(by2["a"]["report_writable"])
+            self.assertTrue(by2["b"]["report_writable"])
+            self.assertIn("-s", by2["a"]["launch_command"])
+            self.assertNotIn("-c", by2["a"]["launch_command"])
+            self.assertIn("cannot write files", prompt_for(mf2, by2["a"]))
+            self.assertNotIn("cannot write files", prompt_for(mf2, by2["b"]))
+
+            with mock.patch.object(bf, "verify_codex_ro_profile", side_effect=AssertionError("must not probe")):
+                mf3 = fm.dispatch(self.repo, goal="no codex", worker_specs=["b:agy:ro:review"])
+            self.assertIsNone(mf3["codex_ro_profile"])
+            self.assertTrue(mf3["workers"][0]["report_writable"])
+
     def test_recursion_guard_and_env_scrub_across_all_three_backends(self) -> None:
         # 1. Both BATON_FLEET_WORKER and AGENT_CAST_ACTIVE must block dispatch
         for env_key, val in (("BATON_FLEET_WORKER", "fl-1:w1"), ("AGENT_CAST_ACTIVE", "1")):
