@@ -301,7 +301,7 @@ Expected: PASS.
 ### Task 6: Install and verify the global hook
 
 **Files:**
-- Modify: `/Users/jerrycheng/.githooks/commit-msg` (installation target)
+- Modify: `~/.githooks/commit-msg` (installation target)
 - Test: smoke tests via shell
 
 **Interfaces:**
@@ -323,8 +323,8 @@ Expected: PASS, 142 or more tests.
 Run:
 
 ```bash
-cp /Users/jerrycheng/.githooks/commit-msg \
-  /Users/jerrycheng/.githooks/commit-msg.pre-five-section-redesign.bak-$(date +%Y%m%d-%H%M%S)
+cp ~/.githooks/commit-msg \
+  ~/.githooks/commit-msg.pre-five-section-redesign.bak-$(date +%Y%m%d-%H%M%S)
 ```
 
 - [ ] **Step 3: Install the updated hook**
@@ -332,9 +332,9 @@ cp /Users/jerrycheng/.githooks/commit-msg \
 Run:
 
 ```bash
-cp hooks/commit-msg /Users/jerrycheng/.githooks/commit-msg
-chmod +x /Users/jerrycheng/.githooks/commit-msg
-cmp hooks/commit-msg /Users/jerrycheng/.githooks/commit-msg
+cp hooks/commit-msg ~/.githooks/commit-msg
+chmod +x ~/.githooks/commit-msg
+cmp hooks/commit-msg ~/.githooks/commit-msg
 ```
 
 Expected: files are identical.

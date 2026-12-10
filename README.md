@@ -6,55 +6,62 @@
 
 **跨工具 · 跨账号 · 多 CLI 协同调度、零遗漏交接与物理级安全交付基础设施**
 
+[![CI](https://github.com/Oneideals/agent-baton/actions/workflows/ci.yml/badge.svg)](https://github.com/Oneideals/agent-baton/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/version-v2.4-0EA5E9?style=flat-square)](#)
-[![Python](https://img.shields.io/badge/python-3.11%2B%20%7C%20Hooks%203.9%2B-34D399?style=flat-square)](#2-快速安装与-5-分钟上手)
+[![Python](https://img.shields.io/badge/python-3.11%2B%20%7C%20Hooks%20%26%20Cast%203.9%2B-34D399?style=flat-square)](#2-快速安装与-5-分钟上手)
 [![Dependencies](https://img.shields.io/badge/dependencies-0%20%7C%20Stdlib%20Only-6366F1?style=flat-square)](#)
-[![Tools](https://img.shields.io/badge/local%20AI%20tools-9%20CLIs-A78BFA?style=flat-square)](#5-跨工具跨账号零遗漏交接与-9-工具离线救援)
-[![Fleet](https://img.shields.io/badge/fleet%20orchestration-6%20CLIs%20via%20hc-10B981?style=flat-square)](#4-多-cli-异构舰队编排baton-fleet)
-[![MCP](https://img.shields.io/badge/MCP%20server-21%20Tools%20%7C%206%20Resources-F59E0B?style=flat-square)](#7-长期记忆obsidian-复盘mcp-与生命周期-hooks)
-[![License](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
+[![Rescue](https://img.shields.io/badge/session%20rescue-9%20Local%20CLIs-A78BFA?style=flat-square)](#5-跨工具跨账号零遗漏交接与-9-工具离线救援)
+[![Cast & Fleet](https://img.shields.io/badge/multi--CLI-15%20Agents%20%7C%203%20Backends-10B981?style=flat-square)](#4-多-cli-协同双引擎baton-fleet-ask--dispatch)
+[![MCP](https://img.shields.io/badge/MCP%20server-26%20Tools%20%7C%206%20Resources%20%7C%203%20Prompts-F59E0B?style=flat-square)](#7-长期记忆obsidian-复盘mcp-与全生命周期-hooks)
+[![License: MIT](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
 
-[核心定位与全景](#1-它解决什么问题与能力全景) · [安装与快速上手](#2-快速安装与-5-分钟上手) · [租约与漂移检测](#3-核心机制租约防踩踏与漂移检测) · [多 CLI 舰队编排](#4-多-cli-异构舰队编排baton-fleet) · [零遗漏交接与救援](#5-跨工具跨账号零遗漏交接与-9-工具离线救援) · [快照与方案 X 门禁](#6-三阶段交付闭环与方案-x-物理隔离门禁) · [记忆 / MCP / Hooks](#7-长期记忆obsidian-复盘mcp-与生命周期-hooks) · [命令速查](#8-完整命令速查)
+[核心定位与近期更新](#1-它解决什么问题与能力全景) · [安装与快速上手](#2-快速安装与-5-分钟上手) · [租约与漂移检测](#3-核心机制租约防踩踏与漂移检测) · [多 CLI 协同双引擎](#4-多-cli-协同双引擎baton-fleet-ask--dispatch) · [零遗漏交接与救援](#5-跨工具跨账号零遗漏交接与-9-工具离线救援) · [快照与方案 X 门禁](#6-三阶段交付闭环与方案-x-物理隔离门禁) · [记忆 / MCP / Hooks](#7-长期记忆obsidian-复盘mcp-与全生命周期-hooks) · [命令速查](#8-完整命令速查) · [参与贡献](#10-开源治理参与贡献与许可)
 
 </div>
 
 ---
 
-**Agent Baton** 是一套**零外部依赖、纯 Python 3 标准库**驱动的多 AI 编程基础设施。它让同一台机器上的 **9 大本地 AI 编程工具**（Claude Code、Codex、Antigravity、OpenCode、Alma、OpenBot、Grok、Pi、OMP）及多账号能够共享文件租约、上下文交接、长期记忆、后台多 CLI 并发沙盒以及物理防抢跑推送门禁。
+**Agent Baton** 是一套**零外部依赖、纯 Python 标准库**驱动的多 AI 编程基础设施。它让同一台机器上的本地 AI 编程工具与多账号体系共享统一的文件租约、无截断上下文交接、跨模型协同编排、长期演进记忆以及防模型“未验收抢跑推送”的物理安全门禁。
 
 ---
 
 ## 1. 它解决什么问题与能力全景
 
-当你在同一台机器上高频混用多个 AI CLI、多个订阅账号时，传统开发流程会反复撞上六类工程痛点：
+高频混用多种 AI 编程 CLI 与多个订阅账号时，传统单机工作流常会反复踩中六类工程痛点：
 
 | 痛点场景 | 传统行为的风险 | Agent Baton 的工程解法 |
 | --- | --- | --- |
-| **多工具并发互相踩** | 两个 Agent 同时修改同一批文件，Git 只在冲突发生后报错 | **建议性可验证租约 (`start` / `lease-drift`)**：动手前登记文件集合，重叠即拒；`PostToolUse` 实时检测越界写入 |
-| **额度归零 / 换号断联** | 换工具或账号额度耗尽中断后，决策、弯路与断点全部清零 | **零遗漏交接包与 9 工具离线救援 (`handoff` / `resume --rescue`)**：L0+L1+L2 三层无截断归档，原生只读捞回现场 |
-| **单模型死磕 / 并发写冲突** | 多路任务要么只能做无头一次性进程，要么在主工作区互相覆盖 | **多 CLI 异构舰队 (`baton fleet`)**：基于 `hc` 后台真实交互式 PTY 并发调度 6 大 CLI，`:rw:` 走 APFS CoW 零拷贝沙盒 |
-| **AI 未经验收抢跑推送** | 模型自己拼凑 `USER_APPROVED=1` 或直接 `git push` 绕过拦截 | **三阶段交付 + 方案 X 物理隔离 (`agent_push_gate.py`)**：双模式本地快照、人类点击弹窗或 TTY 签票方可执行五段式发版 |
-| **排查结论随会话消失** | 两小时排障得出的避坑结论随窗口关闭而遗失 | **按 Key 演进的长期记忆 (`remember` / `recall` / `why`)**：支持中文 bigram 检索、置信度/过期/作废链及 Obsidian 复盘 |
-| **依赖 Agent “自觉记忆”** | 模型上下文一拥挤就忘记调用记忆和状态检查命令 | **MCP + 全生命周期 Hooks**：`baton-mcp` 暴露 21 工具 + 6 资源；`SessionStart` / Codex 6 阶段 / Antigravity 自动注入 |
+| **多工具并发互相踩** | 两个 Agent 同时改同一批文件，等到 Git 冲突才发现 | **建议性可验证租约 (`start` / `lease-drift`)**：动手前登记文件集，重叠即拒；`PostToolUse` 实时检测越界写入 |
+| **额度耗尽 / 换号断联** | 换工具或账号耗尽中断后，上下文决策、报错与断点全丢 | **零遗漏交接包与 9 工具只读救援 (`handoff` / `resume --rescue`)**：L0+L1+L2 无截断归档，原生只读捞回现场 |
+| **轻量问策与并发赛马** | 要么切窗口手动贴 prompt，要么多 Agent 在主工作区互相覆盖 | **协同双引擎 (`baton fleet ask` & `dispatch`)**：15 类 CLI/ACP 一键无头会诊 + `hc`/`tmux`/`pty` 并行 PTY 写隔离沙盒 |
+| **AI 绕过验收抢跑推送** | 模型自行拼凑 `USER_APPROVED=1`、Alias 或重定向绕过门禁 | **三阶段交付 + 方案 X 物理隔离 (`hooks/agent_push_gate.py`)**：链式零污染快照，人类弹窗或 TTY 签票方可执行发版 |
+| **排查结论随会话遗失** | 几小时排障换来的经验随聊天窗口关闭而彻底清零 | **按 Key 演进的长期记忆 (`remember` / `recall` / `why`)**：支持中文 bigram 相关度检索、作废链与 Obsidian 复盘 |
+| **依赖 Agent“自觉调用”** | 上下文拥挤时模型忘记查询状态、记忆或遵守交付流程 | **MCP (`26` 工具) + 全生命周期 Hooks**：`SessionStart` / Codex 6 阶段 / Antigravity 自动注入与断点落盘 |
+
+> ### 🆕 近期重点更新（v2.4+ 演进亮点）
+>
+> - **Headless 轻量会诊与 ACP 场景引擎 (`baton fleet ask` / `setup` / `show` / `scenes` / `member` / `models` / `set`)**：原生集成 15 类主流编码 CLI 与 ACP Agent（含 Codex、Claude Code、Antigravity、Gemini CLI、Grok、OpenCode、Hermes、OpenClaw、pi、DeepSeek Harness、ZCode、CodeBuddy、Qwen Code、Kimi Code、MiniMax）及 5 套内置工作流场景（`plan`、`critique`、`implement`、`review`、`ask`），支持 `@file` 提示词、跨轮 `--resume` 与 `--env-file` 凭据隔离。
+> - **`baton fleet` 三后端降级与 `racy-git` 零漏检沙盒**：全面支持 **`hc` -> `tmux` -> 零依赖 `pty`** 自动降级适配；沙盒差异采集引入 `git read-tree` 零 stat-cache 基准，彻底根除同长度跨秒修改在 Git diff 中的 `racy-git` 漏检隐患，并补强多轮 `round >= 2` 收敛判断与符号链接逃逸防护。
+> - **MCP 服务升级至 26 Tools**：[`lib/baton_mcp.py`](lib/baton_mcp.py) 新增 `hooks_drift` 与 `fleet_list` / `fleet_collect` / `fleet_show` / `fleet_ask`，主对话无需反复拼装 Shell 命令即可编排舰队与巡检钩子漂移。
+> - **全仓安全纵深加固与静态文档校验**：`agent_push_gate.py` 补齐大小写不敏感路径校验、`git -c core.hooksPath` / `--config-env` / 链式变量注入与重定向旁路拦截；`baton_transcripts.py` 升级为线性 O(N) 凭据脱敏与跨工具 schema 严格校验；新增 [`scripts/lint_docs_cli.py`](scripts/lint_docs_cli.py) 与 GitHub Actions 跨平台 CI（Ubuntu + macOS）。
 
 ### 系统架构全景
 
 ![系统全景架构](docs/assets/system-architecture.svg)
 
-### 现有核心能力 × 新增基础设施能力对照
+### 模块能力矩阵
 
 <details open>
 <summary><b>点击展开 / 收起完整能力矩阵</b></summary>
 
-| 模块领域 | 既有核心底座 | 新增 / 升级核心能力 |
-| --- | --- | --- |
-| **租约与协同** | `start` / `heartbeat` / `finish` / `abort`；4 小时硬过期；文件重叠拒签 | `--intent`（`read`/`write`/`delete`/`generate`）、`--pid` 存活探测与 `lease-break --stale`、7 天过期租约回看、`PostToolUse` 自动触发 `lease_drift` 检测 |
-| **多 CLI 并发编排** | — | **`baton fleet`**（`dispatch`/`wait`/`collect`/`send`/`attach`/`apply`/`clean`/`list`）+ `/baton-fleet` 技能：支持 **`hc`、`tmux` 与零依赖 Python `pty` 三后端自动适配**，后台交互式 PTY 调度 6 类 CLI，共享 `brief.md`，APFS CoW / `git worktree` 沙盒写隔离 |
-| **跨工具 / 跨账号交接** | 基础 `handoff` / `pickup`（受 `MAX_FIELD=4000` 截断、同工具自认领受限） | **L0+L1+L2 无截断交接包**、**9 工具只读本地会话扫描与离线救援 (`sessions`/`resume --rescue`)**、同工具跨账号原子租约过户、`Workstream Delta`、`transcript` 原文溯源、`/baton-handoff` & `/baton-resume` |
-| **快照、回滚与发版** | `checkpoint` / `rollback` / `sync-git` / 分级提交校验 | **默认链式 `ref` 零污染快照**（`refs/baton/checkpoints/*` + Stop/PreCompact 自动快照）、`rollback --undo` 安全备份、`baton commit` / `amend` / `trace`（Tier 1/2 + `refs/notes/baton`）、`pre-push` 拦截主干 WIP、`sync-git --squash` 折叠尾随 WIP |
-| **物理安全防线** | `pre-push` `USER_APPROVED=1` 门禁、`commit-msg` 校验、密钥扫描 | **方案 X Agent 层门禁 (`agent_push_gate.py` + `approve_push.py`)**：POSIX `shlex` 词法分析消除文档误报、拒信内联授权、防 AI 自篡改、macOS 弹窗确认、`pre-commit` (`gitleaks`)、`doctor --hooks` 全仓一致性巡检 & 提交前漂移告警 |
-| **长期记忆与复盘** | Key-Value 记忆、`superseded` 作废、`--private` 隔离、`recall` 中文 bigram、`review` 写 Obsidian | `--scope` / `--source-session` / `--confidence` / `--expires-at` / `--superseded-by`、**`baton why <key>` 演进链溯源**、投影防抖（仅耐久性内容变更才落盘） |
-| **接入、可观测与评测** | `status` / `log` / `overview` / `doctor` / `archive` | **`baton-mcp`**（21 Tools / 6 Resources / 3 Prompts）、**Codex 6 阶段 & Antigravity 生命周期 Hooks**、`timeline` / `export` / `index rebuild`、`doctor --fix` / `--security` / `--hooks`、**`baton eval`（9 场景 E2E 评测）** |
+| 模块领域 | 核心能力与近期增强 |
+| --- | --- |
+| **租约与协同** | `start` / `heartbeat` / `finish` / `abort`；4 小时硬过期与 7 天过期回看；`--intent`（`read`/`write`/`delete`/`generate`）、`--pid` 存活探测与 `lease-break --stale`；Codex `PostToolUse` `WRITE_TOOLS` 门控与 `lease-drift` 自动告警 |
+| **多 CLI 并发与会诊** | **轻量会诊 (`fleet ask`)**：15 类 CLI/ACP 注册发现、`5` 内置场景 + `~/.config/agent-baton/scenes/` 自定义模板、`--acp` stdio JSON-RPC、敏感字段与递归防环保护。<br>**交互式 PTY 舰队 (`fleet dispatch`)**：`hc` / `tmux` / `pty` 三后端，APFS CoW / `git worktree` 隔离、`git read-tree` 精确 diff、`wait` / `collect` / `send` / `attach` / `apply` / `clean` / `list` |
+| **跨工具 / 跨账号交接** | **L0+L1+L2 无截断交接包** + **9 工具只读本地会话救援 (`sessions` / `resume --rescue`)**；同工具跨账号原子过户；`Workstream Delta` 多跳增量摘要；`baton transcript` 流式溯源；`handoff-dismiss --stale-rescue / --all-pending` |
+| **快照、回滚与原子提交** | 默认链式 `refs/baton/checkpoints/*` 零污染快照（Tree-SHA 去重、unborn HEAD 支持、`Stop`/`PreCompact` 兜底）；`baton commit` / `amend` / `trace`（Tier 1/2 + `refs/notes/baton`）；`rollback --undo --force` 防误删备份；`sync-git --squash` 折叠尾随 WIP |
+| **方案 X 物理安全防线** | POSIX 词法级 Shell/Write 检查、拒信内联授权、拦截 `core.hooksPath`/alias/heredoc/混合大小写受保护文件/环境变量传递与重定向绕过；macOS 原生确认弹窗（`osascript`）与人类 TTY 预签票据；`pre-push` 主干 WIP 拦截；`commit-msg` 分级校验；`pre-commit` 密钥扫描 |
+| **记忆、MCP 与全机巡检** | 按 Key 演进记忆（`remember` / `recall` / `why`）、`--scope` / `--confidence` / `--expires-at` / `--superseded-by`、中文 bigram 匹配、Obsidian 复盘 (`review`)；`baton-mcp` **26 Tools / 6 Resources / 3 Prompts**；`doctor --hooks / --security / --fix`；`baton eval`（9 场景 E2E）；`scripts/lint_docs_cli.py` 文档与契约检查 |
 
 </details>
 
@@ -64,49 +71,50 @@
 
 ### 环境要求与安装
 
-需要 **Python 3.11+**（核心库与 Git 钩子兼容系统 Python 3.9+）与 **Git**；`baton fleet` 多 CLI 编排支持任意终端与零额外依赖：**`hc`（`herdr-core`）→ `tmux` → 纯 Python 标准库 `pty`** 自动降级适配，无需绑定特定终端或外部二进制。
+- **运行环境**：**Python 3.11+**（Hooks 与 `baton_cast` 兼容 **Python 3.9+**）与 **Git**；**零第三方 Python 运行时依赖**。
+- **Fleet 后端支持**：`baton fleet dispatch` 按 **`hc` (`herdr-core`) -> `tmux` -> 纯 Python 标准库 `pty`** 自动适配；`baton fleet ask` 支持本机已安装的任意编码 CLI 或 `--acp` 智能体。
 
 ```bash
-# 1. 克隆仓库并链接 CLI
+# 1. 克隆开源仓库并链接 CLI
 git clone https://github.com/Oneideals/agent-baton.git ~/.agent-baton
 ln -s ~/.agent-baton/bin/baton ~/.local/bin/baton
 
-# 2. 一键健康检查
+# 2. 健康自检
 baton doctor
 
-# 3. 推荐：一键安装用户级 CLI 软链、推送门禁、Codex 生命周期 Hooks 与斜杠技能 (/baton-handoff, /baton-resume, /baton-fleet)
+# 3. 安装用户级 CLI 软链、Codex 6 阶段 Hooks 与斜杠技能 (/baton-handoff, /baton-resume, /baton-fleet)
 baton install --user --skills
 
 # 4. 为当前 Git 仓库装配防抢跑 Git Hooks 与 Antigravity PreInvocation/Stop Hooks
 baton install-hooks --git --antigravity
 ```
 
-> **默认路径约定**：所有项目作用域命令的项目路径参数（`[项目路径]` / `[--project <路径>]`）**省略时默认使用当前工作目录**；跨目录操作时再显式传入目标路径即可（显式 `.` 仍向后兼容）。
+> **默认路径约定**：所有项目作用域命令的项目路径参数（`[项目路径]` / `[--project <路径>]`）在省略时**默认使用当前工作目录**（显式路径与 `.` 均向后兼容）。
 
 ### 5 分钟快速上手
 
 ```bash
-# ── 场景 A：在 Git 项目内受保护地开发与交付 ───────────────────────────
-# 1) 动手前登记租约（重叠文件会直接拒绝并发工具）
+# ── 场景 A：受保护的 Git 开发、链式快照与原子提交 ────────────────────────
+# 1) 动手前登记租约（文件重叠会自动拒绝并发工具）
 baton start --tool claude --session fix-auth \
   --summary '修复刷新令牌并发覆盖导致的偶发 401' \
   --file src/auth.py --file tests/test_auth.py
 
-# 2) 超过 4 小时的长任务定期发心跳续期（空 --summary 保持原任务语义）
+# 2) 长任务（>4 小时）定时发心跳续期
 baton heartbeat --tool claude --session fix-auth
 
-# 3) 每轮修改完成：先打零历史污染的本地链式快照（默认 ref 模式，不污染 git log），再释放租约
+# 3) 修改完成：写零历史污染的链式快照并释放租约
 baton checkpoint --tool claude --summary '为 refresh_token 添加互斥锁与边界单测'
 baton finish --tool claude --session fix-auth \
   --summary '已修复并发刷新竞态并通过全部单测' \
   --issue 'retry-backoff:open:重试退避仍是固定间隔，待改为指数退避'
 
-# 4) 如需撤销或形成原子本地提交：
-baton rollback                     # 秒级回退最新快照（自动保存 undo 安全点）
-baton rollback --undo --force      # 误回退/误 amend 后一键救回
+# 4) 如需撤销或形成本地原子提交：
+baton rollback                     # 回退最新 1 步快照（自动生成 undo 安全点）
+baton rollback --undo --force      # 误回退 / 误 amend 后一键恢复
 baton commit --all --from-context --type fix --why '修复刷新令牌竞态条件' --verification 'pytest -> 18 passed'
 
-# 5) 人类实测验收通过并明确授权后，整理推送（主分支禁止推送未合并 WIP）
+# 5) 人类验收通过后带授权发布（主分支禁止裸推 WIP；Section 3 对外发布日志严禁内部路径）
 USER_APPROVED=1 baton sync-git --tool claude --squash --from-context \
   --summary 'fix(auth): 修复并发刷新令牌偶发失效 [DONE]' \
   --problem '高并发下 refresh_token 偶发返回 401' \
@@ -118,74 +126,80 @@ USER_APPROVED=1 baton sync-git --tool claude --squash --from-context \
   --risk '低风险：仅作用于刷新临界区' \
   --rollback 'git revert <release-sha>'
 
-# ── 场景 B：非 Git 项目文件改动与长期记忆沉淀 ──────────────────────────
-baton workbench --tool claude --file ~/.zshrc --summary '加 PATH 前缀避免 npm 全局包被覆盖'
+# ── 场景 B：一键跨模型第二意见 / 代码审查（Headless 同步）───────────────────
+baton fleet setup
+baton fleet ask "检查当前未提交改动是否存在并发死锁风险" --scene review --diff HEAD
 
+# ── 场景 C：非 Git 改动台账与长期记忆沉淀 ───────────────────────────────────
+baton workbench --tool claude --file ~/.zshrc --summary '调整 PATH 优先级避免全局命令冲突'
 baton remember --tool claude --key npm-prefix-collision --category lesson \
   --confidence high --verified \
-  --text 'npm 全局前缀与 nvm default 冲突时，postinstall 会抢改 ~/.local/bin 软链'
-
-baton recall npm        # 按相关度检索（支持中文 bigram 部分匹配）
-baton why npm-prefix-collision  # 查看该记忆的来源与演进历史
+  --text 'npm 全局前缀与版本管理器冲突时，全局安装会覆盖本地 bin 软链'
+baton recall npm
+baton why npm-prefix-collision
 ```
 
 ---
 
 ## 3. 核心机制：租约防踩踏与漂移检测
 
-Baton 在每个项目下以只追加文件 `.agent-baton/events.jsonl`（权限 `0600`，独立项目级文件锁）为唯一真相源，通过三项基础机制协作：
+Baton 以每个项目下的只追加日志文件 `.agent-baton/events.jsonl`（权限 `0600`，项目级文件锁）为唯一真相源：
 
 1. **可验证文件租约（Lease & Drift）**：
-   - `baton start` 登记目标文件集合（`--file` 可重复；**不带 `--file` 视为覆盖全项目 `files: all`**，会与任何其它请求重叠并拦截）。
-   - 支持 `--intent read|write|delete|generate` 声明操作意图，支持 `--pid <pid>` 绑定宿主进程存活状态。
-   - **4 小时硬过期 (`LEASE_HOURS = 4`)**：超 4 小时未发 `heartbeat` 的租约会自动从活跃集剔除，并在近 7 天内出现在 `recently-expired-leases` 警示区中。
-   - **僵死租约识别与清理**：`baton status` 会对登记进程已消亡的租约标记 `[stale: process gone]`，可直接用 `baton lease-break --stale` 精准清理（不会误杀活跃租约）。
-   - **租约漂移检测 (`lease_drift`)**：配合 Codex `PostToolUse` 或 `baton lease-drift`，当实际修改文件超出当前租约范围或被其他工具越界修改时，自动追加 `lease_drift` 告警事件。
-2. **只追加不可篡改事件（Event）**：项目内事件进 `<project>/.agent-baton/events.jsonl`，非 Git 文件改动进 `~/.agent-baton/workbench.jsonl`（支持 5 秒防重与 `--private` 标记）。
-3. **投影文件自动刷新与防抖（Projection）**：`PROGRESS.md` 与 `.agent-baton/current.md` 由 Baton 自动生成且受内容指纹防抖保护（仅当实质状态变化、忽略时间戳差异时才写盘），**永不进入 Git 提交**。
-
-<details>
-<summary><b>示例：<code>baton status</code> 实时状态输出视图</b></summary>
-
-```text
-project: /Users/dev/code/myapp
-git: dirty branch=feat/auth-lock head=a4c91e28...
-  M src/auth.py
-active-leases: 1
-  claude fix-auth 修复刷新令牌并发覆盖 files=src/auth.py,tests/test_auth.py
-recently-expired-leases: 0
-open-issues: 1
-  retry-backoff: 重试退避仍是固定间隔，待改为指数退避
-pending-handoffs: 1
-  [HANDOFF] 9f2a1c4e claude/acct-a->any ws=auth-fix 刷新锁已完成待补压测
-events: 14
-```
-
-</details>
+   - `baton start` 登记目标文件集合（重复 `--file`；不带 `--file` 视为覆盖全项目 `files: all`）。
+   - 支持 `--intent read|write|delete|generate` 与 `--pid <pid>` 宿主进程存活绑定。
+   - **4 小时硬过期 (`LEASE_HOURS = 4`)**：超期未 `heartbeat` 的租约自动从活跃集移出，并在近 7 天内出现在 `recently-expired-leases` 警示区。
+   - **僵死租约精准清理**：宿主进程已退出时 `baton status` 会标出 `[stale: process gone]`，运行 `baton lease-break --stale` 只清理已死租约。
+   - **实时漂移告警 (`lease_drift`)**：配合 Codex `PostToolUse` 钩子或 `baton lease-drift`，仅对真实写工具（`WRITE_TOOLS`）检测越界文件修改并记录漂移事件。
+2. **只追加不可篡改事件**：项目内事件进 `<project>/.agent-baton/events.jsonl`；系统级与跨项目改配置进 `~/.agent-baton/workbench.jsonl`（5 秒防重，支持 `--private`）。
+3. **投影自动刷新与防抖**：`PROGRESS.md` 与 `.agent-baton/current.md` 由内容指纹防抖生成（仅实质状态变更时写入），且始终被 `.gitignore` 隔离，不参与提交。
 
 ---
 
-## 4. 多 CLI 异构舰队编排（`baton fleet`）
+## 4. 多 CLI 协同双引擎（`baton fleet ask` & `dispatch`）
 
-当单一模型难以同时胜任深度排查、红队挑刺与多方案编码赛马时，可用 `baton fleet`（及其斜杠技能 `/baton-fleet`）通过 **`herdr-core` (`hc`)**、**`tmux`** 或 **零依赖纯 Python `pty`** 的后台真实交互式 PTY 并发编排 **6 大编码 CLI**（支持 `--backend auto|hc|tmux|pty` 或环境变量 `BATON_FLEET_BACKEND`）。
+Agent Baton 把多智能体协同拆分为**零窗口无头会诊**与**交互式并行 PTY 沙盒**两条互补路径，共用统一的安全策略与场景契约：
 
 ![Baton Fleet 多 CLI 编排与写隔离](docs/assets/fleet-orchestration.svg)
 
-### 支持的 6 类异构编码智能体与分工定位
+### 模式一：Headless 轻量会诊与 ACP 引擎（`baton fleet ask / setup / show / scenes / member / models / set`）
 
-| CLI 标识 | 支持别名 | 启动模板 (`hc`) | 推荐分工定位 |
-| --- | --- | --- | --- |
-| `codex` | — | `fleet-codex` (`codex --no-daemon ...`) | 深度后端逻辑、并发竞态排查、严格边界验证 |
-| `agy` | `antigravity`, `gemini` | `fleet-agy` (`agy --dangerously-skip-permissions`) | 超长上下文跨文件扫描、前端 / UI 链路追踪 |
-| `grok` | — | `fleet-grok` (`grok --always-approve`) | 红队对抗审查、反向用例挑刺、替代架构挑战 |
-| `pi` | — | `fleet-pi` (`pi`) | 极速外科手术式补丁原型与多方案赛马对比 |
-| `omp` | `oh-my-pi` | `fleet-omp` (`omp --auto-approve`) | 并发代码修改、快速实现备选方案并跑测试验证 |
-| `claude` | `claude-code`, `cc` | `fleet-claude` (`claude --dangerously-skip-permissions`) | 复杂多模块重构、架构一致性与规格对齐 |
+适合"让另一个模型独立出方案 / 审方案 / 审改动 / 随口问一句"场景：单次同步调用、无需启动重型 PTY 面板，底层由 [`lib/baton_cast.py`](lib/baton_cast.py) 与 [`template/agents.json`](template/agents.json) 驱动。
 
-### 典型多路协同工作流
+- **开箱支持 15 类 CLI 与 ACP 智能体**：`codex`、`claude`、`antigravity`、`gemini`、`grok`、`opencode`、`hermes`、`openclaw`、`pi`（`pi-acp`）、`dsh`（DeepSeek Harness）、`zcode`、`codebuddy`、`qwen`、`kimi`、`minimax`。
+- **5 大内置场景模板（[`template/scenes/`](template/scenes/)）+ 用户扩展（`~/.config/agent-baton/scenes/`）**：
+  - `plan`（只读，`read`）：独立各出一份实现方案，对照依据核实；
+  - `critique`（只读，`read`，`max_rounds: 2`）：对照方案核查事实出入、高/中/低风险与替代做法；
+  - `implement`（可写，`write`）：边界清晰任务交办并要求返回改动/验证清单；
+  - `review`（只读、`exec: false`、自动附带 `--diff`）：按轻重与"[查过/推测]"审查代码改动；
+  - `ask`（只读，`read`）：卡壳或报错时快速听取第二意见。
+- **工程与安全保障**：
+  - 支持 `@path` 读取长提示词文件，自动过滤 `.env`/密钥等敏感未跟踪文件并限制内联 diff 大小；
+  - `--env-file <path>` 在子进程注入专用环境变量并自动清理宿主敏感凭据，密钥不落盘进 `cast.json`；
+  - 内置 `max_rounds` 上限、调用冷却、只读场景工作树篡改快照对比（`lstat()`）以及 `ACP` 读写/执行权限精确门禁。
 
 ```bash
-# 1. 扇出异构成员：:ro: 共享主目录只读侦察，:rw: 自动获得 <100ms APFS CoW 隔离沙盒
+# 1. 自动扫描本机已安装的编码 CLI / ACP 工具并生成成员配置 (~/.config/agent-baton/cast.json)
+baton fleet setup
+baton fleet show                       # 查看可用成员、场景与当前默认路由
+
+# 2. 注册自定义成员 / 小号配置（通过 --env-file 传入独立 API Key，不写入 cast.json）
+baton fleet member claude-alt claude --env-file ~/.config/agent-baton/alt.env -- claude
+baton fleet models codex               # 查询可用模型与推理强度选项
+baton fleet set critique --order codex,claude --member codex --effort high
+
+# 3. 发起轻量单轮或连续多轮会诊
+baton fleet ask "请对照当前改动核查并发与回滚边界" --scene review --diff HEAD --to codex
+baton fleet ask "@brief.md" --scene plan --me claude
+baton fleet ask "按第 2 条建议收敛后再复核" --scene critique --resume codex:<session-id>
+```
+
+### 模式二：并行多路 PTY 舰队编排（`baton fleet dispatch / wait / collect / send / attach / apply / clean`）
+
+适合"多个异构模型同时独立改代码赛马 + 只读红队并行审计 + 存活终端随时交互追问"场景，支持 **`hc`、`tmux` 与零依赖 `pty`** 三后端：
+
+```bash
+# 1. 扇出异构成员：:ro: 共享主目录只读，:rw: 自动获得 APFS CoW / git worktree 隔离沙盒
 baton fleet dispatch \
   --goal "定位并发刷新令牌偶发 401 的根因并产出最小修复方案" \
   --context-file src/auth.py:40-130 \
@@ -194,60 +208,53 @@ baton fleet dispatch \
   --worker "audit:codex:ro:追踪 refresh_token 加锁顺序与竞态窗口" \
   --worker "redteam:grok:ro:寻找能击穿当前状态机的边界并发反例" \
   --worker "fix-pi:pi:rw:实现最小互斥锁修复并运行 pytest tests/test_auth.py" \
-  --worker "fix-omp:omp:rw:实现无锁原子替换备选方案并运行单测"
+  --worker "fix-omp:omp:rw:实现备选修复并运行单测"
 
-# 2. 等待汇合（hc 走 OSC 7501 屏障；tmux/pty 走 OSC 7501 流解析 + 原子 .done.json 哨兵）
-baton fleet wait --timeout 300        # 可加 --any 在任意成员完成/阻塞时立即唤醒
-baton fleet attach audit              # 如需人工接管某活终端，直接交互接入（Ctrl+\ 脱离）
+# 2. 等待汇合与交互接管
+baton fleet wait --timeout 300        # 可加 --any 任意成员就绪即唤醒
+baton fleet attach audit              # 直接接入活终端（pty/hc 下 Ctrl+\ 脱离）
 
-# 3. 汇总有界结果（每个成员仅回传 <=1200 字摘要 + diff stat，防止主上下文膨胀）
+# 3. 汇总有界结果与沙盒补丁
 baton fleet collect
-baton fleet collect --full audit      # 按需调阅某个成员的完整 Markdown 报告
-baton fleet collect --diff fix-pi     # 查看 :rw: 沙盒的完整 unified patch
+baton fleet collect --full audit
+baton fleet collect --diff fix-pi
 
-# 4. 跨成员交叉质询：直接向仍在运行的活终端追加指令（零冷启动开销）
-baton fleet send audit "redteam 指出第 88 行先解锁后写状态，请对照 src/auth.py 核实" --wait
-
-# 5. 安全采纳胜出方案（先 git apply --check 预检并备份原文件，绝不自动提交）
-baton fleet apply --pick fix-pi
-
-# 6. 清理后台终端（hc/tmux/pty）与临时沙盒（workers/*.md 技术详单默认保留；加 --purge 全删）
-baton fleet clean
+# 4. 向仍在运行的活终端追加指令 / 采纳胜出方案 / 清理现场
+baton fleet send audit "redteam 指出第 88 行先解锁后写状态，请核实" --followup --wait
+baton fleet apply --pick fix-pi       # 应用前预检符号链接越界与冲突，并保留 pre-apply 备份
+baton fleet clean                     # 清理后台进程与沙盒（--purge 连带删除详单）
 ```
 
-> **核心工程设计细节**：
-> - **自动清障与防串台**：启动阶段自动识别并确认 Claude / Codex / Grok / AGY 的 `trust this folder` 弹窗；在 linked git worktree 下会自动先创建独立 worktree 再叠加 CoW 文件，避免污染主仓 `.git` 指针。
-> - **故障原子回滚**：`dispatch` 中途若任一步失败，自动销毁已创建的 PTY 与沙盒，不留孤儿进程。
-> - **只读校验**：`collect` 会校验 `:ro:` 成员运行期间主工作区是否出现意外脏改（`ro_workspace_clean`）。
+> **沙盒可靠性保障**：`_run_sandbox_git_diff` 使用 `git read-tree <baseline_sha>` 构建零 stat-cache 临时索引，彻底避免相同字节长度原地修改在跨整数秒边界触发 Git `racy-git` 静默漏检；`:ro:` 成员在 `collect` 时校验工作区防脏改；`dispatch` 中途任一环节失败自动回滚已启动进程、sandbox 与 worktree。
 
 ---
 
 ## 5. 跨工具/跨账号零遗漏交接与 9 工具离线救援
 
-当单账号额度见底、需要在不同工具间切换（例如 `Claude → Codex → Antigravity → Claude`），或者旧账号**突然耗尽额度来不及执行总结**时，Baton 提供**主动打包 + 断联离线救援**双通道接力体系。
+当单账号额度归零、跨工具接力，或旧会话**未及总结就突发中断**时，Baton 通过**主动无截断打包 + 9 工具只读离线救援**保障上下文零遗失：
 
 ![跨工具与跨账号零遗漏交接及 9 工具离线救援](docs/assets/handoff-rescue-flow.svg)
 
 ### 9 大本机工具只读适配器矩阵
 
-所有适配器**100% 仅用 Python 3 标准库**实现，对源客户端数据库与日志**严格只读**（SQLite `mode=ro` 遇 WAL 写锁自动回退临时副本快照；超大 JSONL 流式扫描并设单行 2 MiB 保护）：
+[`lib/baton_transcripts.py`](lib/baton_transcripts.py) 全部基于 Python 标准库实现，对源客户端数据库**严格只读**（SQLite `mode=ro` 遇锁回退至 `0600` 权限临时快照，严格 schema 校验防跨工具误识别，默认禁止越出源数据根目录）：
 
-| # | Tool Slug | 别名 | 默认本地存储路径（支持环境变量覆盖） | 存储格式 | 特殊解析与恢复机制 |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `claude` | `claude-code`, `cc` | `~/.claude/projects/<encoded>/*.jsonl` (`CLAUDE_CONFIG_DIR`) | JSONL | 提取消息、`toolUseResult`、错误与 compaction 边界，跳过系统噪音 |
-| 2 | `codex` | — | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (`CODEX_HOME`) | JSONL | 解析 `response_item`、`turn_context` 与 `turn_aborted` 异常中断标记 |
-| 3 | `antigravity` | `agy`, `gemini` | `~/.gemini/antigravity-cli/conversation_summaries.db` + `brain/<id>/` (`ANTIGRAVITY_HOME`) | SQLite | 直读 FTS `user_body`/`agent_body` 与摘要，并索引 `brain/<id>/` 产物 |
-| 4 | `opencode` | — | `~/.local/share/opencode/opencode.db` (`OPENCODE_DATA_HOME`) | SQLite | 读取 `session` / `message` / `part` / `todo`，兼容旧版表缺省降级 |
-| 5 | `alma` | `alam` | `~/Library/Application Support/alma/chat_threads.db` (`ALMA_DATA_DIR`) | SQLite | 解析消息 `parts`（过滤 `reasoning`）及 `thread_briefs` / `agent_handoffs` |
-| 6 | `openbot` | — | `~/Library/Application Support/OpenBot/openbot.db` (`OPENBOT_DATA_DIR`) | SQLite | 提取 `projection_thread_messages`、`turns` 及外部 provider 血缘 |
-| 7 | `grok` | — | `~/.grok/sessions/session_search.sqlite` + `chat_history.jsonl` (`GROK_HOME`) | SQLite + JSONL | 融合 `summary.json` 与 `updates.jsonl` 末轮增量；加密思考块记入损耗账本 |
-| 8 | `pi` | — | `~/.pi/agent/sessions/<encoded-cwd>/*.jsonl` (`PI_HOME`) | 树形 JSONL | 沿活跃叶节点回溯 `parentId` 链自动剔除放弃分支，识别 `compaction` |
-| 9 | `omp` | `oh-my-pi` | `~/.omp/agent/sessions/<encoded-cwd>/*.jsonl` + `history.db` (`OMP_HOME`) | 树形 JSONL + SQLite | 复用树形 `parentId` 回溯器，并附加 `history.db` 会话摘要与标题 |
+| # | Tool Slug | 别名 | 默认本地存储路径（支持环境变量覆盖） | 存储格式 |
+| --- | --- | --- | --- | --- |
+| 1 | `claude` | `claude-code`, `cc` | `~/.claude/projects/<encoded>/*.jsonl` (`CLAUDE_CONFIG_DIR`) | JSONL |
+| 2 | `codex` | — | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (`CODEX_HOME`) | JSONL |
+| 3 | `antigravity` | `agy`, `gemini` | `~/.gemini/antigravity-cli/conversation_summaries.db` + `brain/<id>/` (`ANTIGRAVITY_HOME`) | SQLite |
+| 4 | `opencode` | — | `~/.local/share/opencode/opencode.db` (`OPENCODE_DATA_HOME`) | SQLite |
+| 5 | `alma` | `alam` | `~/Library/Application Support/alma/chat_threads.db` (`ALMA_DATA_DIR`) | SQLite |
+| 6 | `openbot` | — | `~/Library/Application Support/OpenBot/openbot.db` (`OPENBOT_DATA_DIR`) | SQLite |
+| 7 | `grok` | — | `~/.grok/sessions/session_search.sqlite` + `chat_history.jsonl` (`GROK_HOME`) | SQLite + JSONL |
+| 8 | `pi` | — | `~/.pi/agent/sessions/<encoded-cwd>/*.jsonl` (`PI_HOME`) | 树形 JSONL |
+| 9 | `omp` | `oh-my-pi` | `~/.omp/agent/sessions/<encoded-cwd>/*.jsonl` + `history.db` (`OMP_HOME`) | 树形 JSONL + SQLite |
 
-### 主动交接 vs 突发断联一键救援
+### 主动交接与断联救援工作流
 
 ```bash
-# ── 方式 A：计划内切账号 / 换工具（保持租约开启，以便接收方原子过户）─────────
+# ── 方式 A：计划内切换账号 / 换工具 ──────────────────────────────────────
 baton checkpoint --tool claude --summary '完成 JWT 验签主体，待补时间戳校验'
 baton handoff --tool claude --account acct-a --session s-a \
   --to any --workstream pay-refactor \
@@ -262,155 +269,72 @@ baton handoff --tool claude --account acct-a --session s-a \
   --rollback 'baton rollback' \
   --file src/jwt.py
 
-# 切换新账号（支持同工具不同 --account/--session）或换工具一键接手：
 baton resume --tool claude --account acct-b --session s-b --workstream pay-refactor
 
-# ── 方式 B：额度突然耗尽、未及执行 handoff 的离线救援 ───────────────────
-baton sessions --limit 10                          # 只读扫描 9 工具近期本地会话
-baton resume --tool codex --session cx-new --auto  # 优先认领有效交接，否则自动只读离线救援
+# ── 方式 B：突发额度耗尽后的只读离线救援 ──────────────────────────────────
+baton sessions --limit 10                          # 扫描 9 工具近期本地会话
+baton resume --tool codex --session cx-new --auto  # 优先认领交接，否则自动救援
 baton resume --tool codex --session cx-new --rescue --from claude --from-session <id>
 
-# ── 方式 C：按需溯源完整对话（不污染首轮上下文窗口）───────────────────────
-baton transcript <handoff-id> --failures           # 仅查看所有失败工具调用与报错堆栈
-baton transcript <handoff-id> --search 'webhook'   # 按关键词搜索原始对话
-baton transcript <handoff-id> --turn 5..15         # 精确翻阅第 5~15 轮
-baton handoff-dismiss --stale-rescue               # 清理过期未认领的救援预览信封
+# ── 方式 C：流式原文溯源与信封清理 ──────────────────────────────────────────
+baton transcript <handoff-id> --failures           # 仅看失败工具调用与报错
+baton transcript <handoff-id> --search 'webhook'   # 按关键词搜索规范化对话
+baton transcript <handoff-id> --turn 5..15         # 精确翻阅指定轮次
+baton handoff-dismiss --stale-rescue               # 清理过期救援预览信封（--all-pending 可全清）
 ```
 
-> **零遗漏与防截断保障**：
-> - 交接包落盘于 `.agent-baton/handoffs/<id>/{HANDOFF.md, bundle.json, transcript.jsonl}`（权限 `0700`/`0600`，SHA256 校验，永不入 Git），使用 `redact_unbounded` 只替换敏感凭据为 `[REDACTED]`，**彻底废除 4000 字符静默截断**。
-> - **显式损耗账本 (`loss_accounting`)**：凡跳过超大行（`>2 MiB`）、加密思考块、未闭合工具调用或异常中断均如实统计，绝不静默丢失。
-> - **多跳 Workstream Delta**：通过 `.agent-baton/workstreams.json` 记录 `A → B → C → A` 交接链游标，切回曾参与过的工具时自动追加「离开期间增量摘要」。
+> **安全与无截断细节**：交接包落盘于 `.agent-baton/handoffs/<id>/{HANDOFF.md, bundle.json, transcript.jsonl}`（目录 `0700`、文件 `0600`），同时记录 `bundle_sha256`、`handoff_md_sha256` 与 `transcript_sha256` 校验码；线性时间 `O(N)` 凭据脱敏仅将密钥/Bearer/URL/Token 替换为 `[REDACTED]`（不误伤 `input_tokens` 等模型计数），并通过 `loss_accounting` 如实登记超大行或加密思考块。
 
 ---
 
 ## 6. 三阶段交付闭环与方案 X 物理隔离门禁
 
-为彻底杜绝 AI 模型在未经人类实测验收时“抢跑推送”，以及防止模型在命令行自签授权或篡改钩子，Baton 建立了**三阶段交付流程**与**方案 X 四层物理防线**。
-
 ![三阶段交付闭环与方案 X 物理隔离门禁](docs/assets/delivery-security-gates.svg)
 
-### 链式零污染快照、分级原子提交与可撤销回滚
+### 零污染链式快照、原子提交与可撤销回滚
 
-| 模式 / 命令 | 命令示例 | 工作机制 | 适用场景 |
-| --- | --- | --- | --- |
-| **`ref` 模式（默认，零历史污染）** | `baton checkpoint --tool claude --summary "完成锁修复"`<br>*(或 `--auto` / `Stop` & `PreCompact` 自动触发)* | 利用独立临时 `GIT_INDEX_FILE` 将工作区树写入链式 `refs/baton/checkpoints/<branch>/*`（含 Tree-SHA 去重、未出生 HEAD 支持），**完全不污染 `git log` 与暂存区** | **默认推荐**：日常高频迭代、生命周期兜底快照 |
-| **`commit` 模式（显式 WIP 提交）** | `baton checkpoint --mode commit --tool claude --summary "实验存档"`<br>*(或设 `BATON_CHECKPOINT_MODE=commit`)* | 创建 `wip(<scope>): ...` 本地快照提交，自动排除敏感文件与投影；失败时**无损还原原暂存区** | 需要显式分支上可见的临时提交或推送 `wip/*` 分支 |
-| **分级原子提交 (`baton commit`)** | `baton commit --all --from-context --why "..." --verification "..."`<br>*(支持 `--file` / `--lease` / `--manifest` / `--dry-run`)* | 按类型自动分级（Tier 1 紧凑结构 / Tier 2 五段式），保护无关已暂存文件，同时写入 **`refs/notes/baton` 全链路溯源**并推进活跃快照链 | 需要干净、可查、信息完整的本地 Git 提交历史 |
-| **安全修正与溯源 (`amend` / `trace`)** | `baton amend --all --why "..."` / `baton trace` | 仅允许修改未推送 `HEAD`（推送后硬拒绝），合并 `refs/notes/baton` 且事前写入 `refs/baton/undo/*` | 补漏修正未推送提交或按 commit 反查动机、检查点与验证 |
+| 模式 / 命令 | 典型用法 | 工作机制 |
+| --- | --- | --- |
+| **`ref` 链式快照（默认）** | `baton checkpoint --tool claude --summary "完成锁修复"` *(支持 `--auto`)* | 使用独立临时 `GIT_INDEX_FILE` 将工作区树写入 `refs/baton/checkpoints/<branch>/*`（Tree-SHA 自动去重、兼容未出生 HEAD），**零污染 `git log`** |
+| **`commit` WIP 模式** | `baton checkpoint --mode commit --tool claude --summary "实验存档"` | 创建本地 `wip(<scope>): ...` 提交，自动排除投影与敏感文件，失败无损恢复暂存区 |
+| **分级原子提交 (`commit`)** | `baton commit --all --from-context --why "..."` | 自动按类型分级（Tier 1 紧凑结构 / Tier 2 五段式），保护无关已暂存文件，同时向 `refs/notes/baton` 写入全链路溯源 |
+| **修正与回退 (`amend`/`trace`/`rollback`)** | `baton amend` / `baton trace` / `baton rollback` | 每次破坏性回退/amend 前先自动保存 `refs/baton/undo/*` 安全点，支持 `baton rollback --undo --force` 撤回 |
 
 ```bash
-baton checkpoints                                  # 列出活跃链式 [ref] 快照与未推送 WIP 提交
-baton trace                                        # 查看 refs/notes/baton 溯源记录、活跃快照与 undo 安全点
-baton rollback                                     # 回退最新 1 步 ref/WIP 快照（操作前自动备份到 refs/baton/undo/*）
-baton rollback --undo --force                      # 撤销上一次误回退或误 amend
-baton rollback --checkpoint <ref-or-sha> --force   # 恢复指定 ref 模式快照（支持 unborn HEAD 与未跟踪清理备份）
-baton rollback --file src/auth.py                  # 仅局部回滚指定文件，保留其他改动
+baton checkpoints                                  # 查看活跃 [ref] 快照与未推送 WIP 提交
+baton trace                                        # 查看 refs/notes/baton 溯源链与 undo 安全点
+baton rollback --file src/auth.py                  # 仅回滚单个文件，保留其余工作区改动
 ```
 
-> 每轮代码修改结束释放租约后，Agent 必须输出 **【📌 本轮版本快照与回滚卡片】** 方便随时撤销：
-> ```markdown
-> > [!tip] 📌 本轮版本快照与回滚卡片 (Checkpoint)
-> > - **快照 ID (Ref/SHA)**: `a4c91e2`
-> > - **本轮摘要**: `为 refresh_token 添加互斥锁与边界单测`
-> > - **↩️ 快捷回滚**: 随时回复“回退本轮修改”或在终端运行 `baton rollback`（或 `baton rollback --undo --force` 撤销误回退）
-> ```
+### 方案 X 物理隔离授权与分级正文防线
 
-### 方案 X 物理隔离授权与分级提交 / 推送门禁
-
-在安装了 Agent 层门禁（`hooks/agent_push_gate.py`）的环境中，**Agent 在命令串里自行拼写 `USER_APPROVED=1 git push` 或 `ALLOW_PUSH=1` 不再被信任**，且任何通过 Shell 或 Write/Edit 工具篡改 `~/.config/baton/`、`~/.githooks/`、`~/.claude/settings*.json`、`~/.codex/hooks.json` 或门禁脚本的行为都会被立即硬阻断（`exit 2`）：
-
-1. **人类物理授权二选一**：
-   - **方式 1（macOS 系统弹窗）**：AI 发起推送请求时触发 `Baton 推送安全门禁` 原生 `osascript` 对话框，仅当人类物理点击 **「允许」** 后放行（同仓库同 HEAD 缓存 5 分钟）。
-   - **方式 2（人类终端预签票据）**：用户在自己的交互式终端运行 `python3 ~/.config/baton/approve_push.py`（默认签发绑定精确仓库路径与 `HEAD` SHA 的 30 分钟票据 `~/.config/baton/push-approved.json`）。
-2. **禁止裸推 WIP 到主干 + `--squash` 折叠尾随 WIP**：
-   - `hooks/pre-push` 拦截将未合并 `wip:` / `checkpoint:` 提交直接推往 `main` / `master` 及非 `wip/*` / `draft/*` 分支（除非显式设置 `ALLOW_WIP_PUSH=1`）。
-   - `baton sync-git --squash` 会智能保留此前已有的正式提交，仅把末尾连续未推送的 WIP 提交折叠成干净正式提交并自动合并 `refs/notes/baton` 溯源，推送完成后自动清理过期 ref 快照。
-   - 注意：Phase 2 `finish` 已释放租约，Phase 3 发版必须走 `baton sync-git`（再次 `finish` 会报 `no active lease`）。
-3. **分级正文校验（由 `hooks/commit-msg` -> `hooks/commit_msg_lint.py` 强制校验）**：
-   - **Tier 1 紧凑提交（`docs`/`test`/`chore`/`style`/`ci`/`build`/`refactor`/`fix`）**：强制 Conventional 标题 + 空行后实质正文（变更动机/范围/验证），拒绝单行无正文提交与 `未提供...` 占位符。
-   - **Tier 2 五段式正式提交（`feat`/`perf`/`revert`/`!`/`[RELEASE]` 或显式 5 段式参数）**：必须包含下列 5 个一级小节及非占位真实内容（推荐使用 `--problem`/`--cause`/`--solution` 或 `--why`，无需手拼复杂 JSON）：
-  1. `## 1. 变更摘要`（`--summary`）
-  2. `## 2. 根因与决策`（`--root-cause`，必须包含 `🔴 问题现象`、`🔍 根本原因`、`💡 解决方案` 三元组）
-  3. `## 3. 官网/用户端发布日志`（`--release-note`，**严禁出现 `hooks/`、`tests/`、`lib/`、`bin/`、`PROTOCOL.md`、`pytest` 等内部词汇**，可直接复制到对外更新日志）
-  4. `## 4. 实现与验证`（`--file-note` + `--verification` + Git diff 统计）
-  5. `## 5. 风险、回滚与待办`（`--risk` + `--rollback` + Baton `[TODO]`，无未决问题时固定写 `待办：无待办。`）
-- **编码与署名纯净性**：入口与钩子共同拦截损坏字符 `U+FFFD`，禁止 `Agent Tool:`、`Session ID:` 与任何智能体 `Co-Authored-By:` 署名。
-
-```text
-fix(auth): 修复并发刷新令牌偶发失效 [DONE]
-
-## 1. 变更摘要
-本次改动：修复并发刷新令牌偶发失效。
-- 影响范围：src
-- 提交类型：正式发版提交
-- 发版方式：默认保留本地提交历史；显式 `--squash` 可压缩为单个发版提交
-
-## 2. 根因与决策
-1. **【并发刷新竞态】**
-   - **🔴 问题现象**：高并发请求下偶发 401
-   - **🔍 根本原因**：多个协程读取旧 refresh_token 后后写覆盖
-   - **💡 解决方案**：引入按用户会话粒度的异步互斥锁
-
-## 3. 官网/用户端发布日志
-> 以下内容可直接复制到官网更新日志。
-- 修复高并发场景下登录态偶发失效的问题。
-
-## 4. 实现与验证
-变更规模：共 2 个文件。
-- 核心改动明细：
-  1. **核心实现与脚本**
-     - 修改 `src/auth.py`（为刷新令牌逻辑添加锁保护）
-     - 修改 `tests/test_auth.py`（补充并发刷新竞态单测）
-- 验证证据：
-  - pytest tests/test_auth.py -> 18 passed
-
-## 5. 风险、回滚与待办
-- 风险：低风险，仅作用于刷新临界区
-- 兼容：完全向后兼容旧版会话结构
-- 回滚：git revert <release-sha>
-- 待办：
-  待办：无待办。
-```
-
-</details>
+- **Agent 层硬拦截（[`hooks/agent_push_gate.py`](hooks/agent_push_gate.py)）**：阻断模型自己拼写 `USER_APPROVED=1 git push`、环境变量 `export BATON_TEST=1; git ...`、`git -c core.hooksPath=...`、`git --config-env=...`、`git config alias.*`、heredoc、列表参数与重定向绕过；保护 `.githooks/`、`.gitconfig`、`.config/git/config`、`.config/agent-baton/cast.json`、`.git/config.worktree`（含混合大小写路径）。仅当人类点击 **macOS 系统弹窗（`osascript`）** 或运行 `python3 ~/.config/baton/approve_push.py` 签发 `(repo, HEAD)` 票据后才放行。
+- **Git 传输层拦截（[`hooks/pre-push`](hooks/pre-push) & [`hooks/commit-msg`](hooks/commit-msg)）**：拦截主干 `main`/`master` 上未合并的 `wip:` / `checkpoint:` 提交；对正式提交按 **Tier 1**（`docs`/`test`/`chore`/`style`/`ci`/`build`/`refactor`/`fix`）与 **Tier 2**（`feat`/`perf`/`revert`/`!`/`[RELEASE]` 五段式：`变更摘要`、`根因与决策`、`官网/用户端发布日志`、`实现与验证`、`风险、回滚与待办`）校验，禁止占位符、`U+FFFD` 损坏字符与任何智能体 `Co-Authored-By:` 署名。
 
 ---
 
-## 7. 长期记忆、Obsidian 复盘、MCP 与生命周期 Hooks
+## 7. 长期记忆、Obsidian 复盘、MCP 与全生命周期 Hooks
 
 ![长期记忆演进、Obsidian 复盘与 MCP / Hooks](docs/assets/memory-mcp-hooks.svg)
 
-### 长期记忆与可解释演进链 (`remember` / `recall` / `why`)
+### 按 Key 演进的长期记忆与 Obsidian 复盘
 
-- **6 大记忆分类**：`decision`（决策）、`lesson`（经验教训）、`plan`（长期规划）、`project`（项目事实）、`progress`（最新进度）、`preference`（用户偏好）。
-- **结构化元数据（新增）**：支持 `--scope`、`--source-session`、`--confidence low|medium|high`、`--expires-at <ISO-8601>`、`--superseded-by <replacement-key>`。
-- **不删除只作废**：同 `--key` 再次 `remember` 会覆盖当前有效值；过期或错误的结论用 `--status superseded` 作废，并用 **`baton why <key>`** 查看完整来源与演进链。
-- **相关度检索与隐私隔离**：`baton recall` 按 `key(10) > summary(5) > category(3) > files(2) > project/scope/session(1)` 加权排序，对中文查询词自动切分 **Bigram 部分匹配**，支持 `--top-k N`。`--private` 记忆默认对所有视图与标准 `recall` 隐藏，仅 owner 使用 `baton recall --include-private` 可见。
+- **6 大记忆分类**：`decision`、`lesson`、`plan`、`project`、`progress`、`preference`，支持 `--scope`、`--source-session`、`--confidence low|medium|high`、`--expires-at <ISO-8601>`、`--superseded-by <replacement-key>`。
+- **`baton recall` & `baton why <key>`**：按权重要素排序并自动对中文执行 Bigram 部分匹配；作废历史保留可追溯演进链。
+- **`baton review`**：渲染每日复盘与分类永久记忆索引到 Obsidian Vault（或环境变量 `BATON_MEMORY_VAULT`，默认 `~/.agent-baton/memory`）。
 
-### Obsidian 每日复盘 (`baton review`)
+### 本地 Stdio MCP 服务（[`bin/baton-mcp`](bin/baton-mcp)）
 
-```bash
-baton review --date yesterday --vault ~/Obsidian/MyVault --timezone Asia/Shanghai
-```
-
-在目标 Vault（或环境变量 `BATON_MEMORY_VAULT`，默认 `~/.agent-baton/memory`）自动生成：
-- `每日复盘/YYYY-MM-DD.md`：按项目聚合当日公开事件，自动跳过 `heartbeat` 噪音与 `private` 事件；
-- `长期记忆/永久记忆.md` 与按分类拆分的 `永久记忆-{偏好,决策,长期规划,项目事实,最新进度,经验教训,全量}.md`；
-- `AI-Agents-Memory.md` 总索引着陆页。
-
-### 本地 Stdio MCP 服务 (`bin/baton-mcp`)
-
-零第三方依赖、不监听任何网络端口的 JSON-RPC 2.0 本地 MCP Server（`SERVER_VERSION = 2.4.0`）：
+零第三方依赖、不监听网络端口的 JSON-RPC 2.0 MCP Server（`SERVER_VERSION = 2.4.0`）：
 
 | 能力面 | 数量 | 暴露清单 |
 | --- | --- | --- |
-| **Tools** | **21** | `status`, `start`, `heartbeat`, `finish`, `checkpoint`, `checkpoints`, `rollback`, `commit`, `amend`, `trace`, `remember`, `recall`, `why`, `timeline`, `doctor`, `handoff`, `pickup`, `sessions`, `resume`, `handoff_dismiss`, `transcript` |
-| **Resources** | **6** | `baton://status`, `baton://leases`, `baton://memories`, `baton://checkpoints`, `baton://issues`, `baton://handoffs` *(支持 `?include_private=true`)* |
+| **Tools** | **26** | `status`, `start`, `heartbeat`, `finish`, `checkpoint`, `remember`, `recall`, `why`, `timeline`, `checkpoints`, `rollback`, `commit`, `amend`, `trace`, `doctor`, `handoff`, `pickup`, `sessions`, `resume`, `handoff_dismiss`, `hooks_drift`, `fleet_list`, `fleet_collect`, `fleet_show`, `fleet_ask`, `transcript` |
+| **Resources** | **6** | `baton://status`, `baton://leases`, `baton://memories`, `baton://checkpoints`, `baton://issues`, `baton://handoffs` |
 | **Prompts** | **3** | `session-start`, `pre-release`, `handoff-template` |
 
 <details>
-<summary><b>展开查看：Claude / Codex / 通用 MCP 客户端配置片段</b></summary>
+<summary><b>展开查看：Claude Code / Codex / 通用 MCP 客户端配置示例</b></summary>
 
 ```json
 {
@@ -425,87 +349,82 @@ baton review --date yesterday --vault ~/Obsidian/MyVault --timezone Asia/Shangha
 
 </details>
 
-### 运行时生命周期 Hooks 与全机诊断 / 端到端评测
+### 生命周期 Hooks、全机诊断与自动化自检
 
-- **多宿主运行时 Hooks**：
-  - `hooks/session-context.sh`（Claude Code & Codex `SessionStart`）：按 `status -> pending handoffs -> 24h 离线救援提示 -> top 8 记忆` 优先级自动注入上下文。
-  - `hooks/codex/*.sh`（Codex 6 阶段）：`PreToolUse`（方案 X 推送门禁 + 租约守卫，设 `BATON_STRICT_LEASE=1` 可在缺失/冲突租约时硬阻断）、`PostToolUse`（自动记 workbench + `lease-drift`）、`PreCompact`/`PostCompact` & `Stop`/`SessionEnd`（维护 `.agent-baton/last-anchor.json` 断点锚点，提醒未收尾租约与未快照改动）。
-  - `hooks/antigravity-baton-hook.py`（Antigravity `PreInvocation` + `Stop`）：首轮完整注入上下文与救援提示，后续轮次注入轻量交付纪律提醒防止注意力漂移，`--stop` 落盘断点锚点。
-- **紧凑路由 + 按需 Runbooks**：`template/AGENTS.md` 保持精简常驻路由，具体操作规程按需读取 `docs/runbooks/{session-start,handoff,release}.md` 与 `PROTOCOL.md`。
-- **可观测性与全机巡检**：
-  - `baton timeline` / `baton export` / `baton index rebuild`：可从 JSONL 一键重建指纹校验的 SQLite 加速索引（`index.sqlite3`）。
-  - `baton doctor --hooks`：对比本机所有已注册仓库（含 linked worktree 与全局/局部 `core.hooksPath`）的生效钩子哈希，区分 `ok` / `drift` / `missing` 与潜在隐患 `shadowed(stale)`。
-  - `baton doctor --security`：审计事件/交接目录权限（`0700`/`0600`）、异常软链、钩子权限、未忽略密钥文件与未脱敏凭据。
-  - `baton doctor --fix`：幂等修复 CLI 软链、仓库 Hooks 与 `.gitignore`。
-  - `baton eval`（`bin/baton-eval`）：内置 **9 项端到端自动化评测场景**（`conflict`、`recall`、`wip-history`、`ref-checkpoint-and-commit`、`five-section-gate`、`handoff`、`installer-repair`、`cross-account-handoff`、`offline-rescue`）。
+- **生命周期 Hooks**：[`hooks/session-context.sh`](hooks/session-context.sh) 在 `SessionStart` 注入状态、待认领交接、自动排除当前 `session_id` 的 24h 离线救援提示与高频记忆；[`hooks/codex/*.sh`](hooks/codex/) 覆盖 Codex 6 阶段生命周期并由 `WRITE_TOOLS` 精确门控 `PostToolUse`；[`hooks/antigravity-baton-hook.py`](hooks/antigravity-baton-hook.py) 提供 Antigravity `PreInvocation` 注入与 `Stop` 锚点落盘。
+- **全机诊断与自检**：
+  - `baton doctor --hooks`：全机检查所有已注册仓库生效钩子哈希，区分 `ok` / `drift` / `missing` / `shadowed(stale)`；
+  - `baton doctor --security`：审计事件与交接目录权限、软链安全性、未忽略敏感文件与潜在凭据；
+  - `baton doctor --fix`：幂等修复软链、钩子与 `.gitignore`；
+  - `baton eval`（[`bin/baton-eval`](bin/baton-eval)）：内置 **9 个端到端自动化评测场景**；
+  - [`scripts/lint_docs_cli.py`](scripts/lint_docs_cli.py)：静态自检文档中的 `baton` 命令参数、相对链接、场景模板、`agents.json` Schema 及密钥泄露。
 
 ---
 
 ## 8. 完整命令速查
 
-> 所有带 `[项目路径]` 或 `[--project <路径>]` 的项目级命令在省略路径时**默认使用当前目录**；`log`、`remember`、`recall`、`why`、`timeline` 默认作用域为全局 workbench（需查单项目时传入 `--project` 或项目参数）。
+> 所有带 `[项目路径]` 或 `[--project <路径>]` 的项目级命令在省略时**默认使用当前工作目录**。
 
 ### A. 项目作业、租约与交付
 
 ```bash
-baton init [项目路径]                           # 显式注册 Git 项目，不改工作树
-baton unregister [项目路径]                     # 从注册表移除项目
-baton prune [--json]                            # 清理失效/重复注册（自动跳过未挂载的 /Volumes 外部盘）
-baton status [项目路径] [--json]                # 查看 git 状态、活跃/过期租约（含 stale 标记）、待交接与 TODO
+baton init [项目路径]
+baton unregister [项目路径]
+baton prune [--json]
+baton status [项目路径] [--json]
 baton start [--project 路径] --tool T --summary '...' [--file F ...] [--session S] [--pid PID] [--intent read|write|delete|generate]
 baton heartbeat [--project 路径] --tool T --session S [--summary '...']
 baton finish [--project 路径] --tool T --session S --summary '...' [--issue ID:open|resolved:TEXT]
-baton abort [--project 路径] --tool T --session S --summary '<中断原因>'
+baton abort [--project 路径] --tool T --session S --summary '<原因>'
 baton lease-break [--project 路径] [--session S] [-f/--force] [--stale]
 baton lease-drift [--project 路径] --tool T --file F [--session S]
-baton resolve <issue-id> [--project 路径] --tool T --text '<解决说明>'
+baton resolve <issue-id> [--project 路径] --tool T --text '<说明>'
 baton checkpoint [--project 路径] [--tool T] --summary '...' [--session S] [--file F ...] [--mode ref|commit] [--auto]
-baton checkpoints [项目路径] [--json]           # 列出活跃链式 [ref] 快照与未推送 WIP 提交
+baton checkpoints [项目路径] [--json]
 baton rollback [steps] [--project 路径] [--commit <sha> | --checkpoint <ref> | --undo] [--file F ...] [-f/--force]
 baton commit [--project 路径] --summary '...' [-a/--all] [--file F ...] [--lease S] [--from-context] [--manifest JSON] [--type T] [--tier auto|compact|full] [--why ...] [--dry-run]
 baton amend [--project 路径] [--summary '...'] [-a/--all] [--file F ...] [--why ...] [--dry-run]
 baton trace [项目路径] [--ref HEAD] [--limit 10] [--json]
-baton sync-git [项目路径] [--squash | --no-squash] [--no-push] [--from-context] [--manifest JSON] --summary '<type>(<scope>): ... [DONE]' \
-  [--problem <现象> --cause <根因> --solution <方案> | --root-cause <JSON|@file>] [--release-note <TEXT>] [--file-note <PATH=说明>] [--verification <TEXT>] [--risk <TEXT>] [--rollback <TEXT>]
-baton sync-git --all                            # 批量刷新所有注册项目的本地投影（不提交不推送）
+baton sync-git [项目路径] [--squash | --no-squash] [--no-push] [--from-context] [--manifest JSON] --summary '<type>(<scope>): ... [DONE]' [--problem <现象> --cause <根因> --solution <方案> | --root-cause <JSON|@file>] [--release-note <TEXT>] [--file-note <PATH=说明>] [--verification <TEXT>] [--risk <TEXT>] [--rollback <TEXT>]
+baton sync-git --all
 ```
 
-### B. 多 CLI 异构舰队 (`baton fleet`)
+### B. 多 CLI 协同（`baton fleet`）
 
 ```bash
-baton fleet dispatch [--project 路径] --goal '...' --worker '<cli>:<ro|rw>:<task>' [--worker '<name>:<cli>:<ro|rw>:<task>'] \
-  [--context-file path[:lines]] [--note '...'] [--isolation auto|cow|worktree] [--on <machine>] [--split]
-baton fleet wait [run_id] [--any] [--timeout 300] [--json]
-baton fleet collect [run_id] [--full <worker|all>] [--diff <worker|all>] [--json]
-baton fleet send <worker> "<prompt>" [--run-id <id>] [--wait] [--timeout 180]
-baton fleet apply [run_id] --pick <worker> [--json]
-baton fleet clean [run_id] [--purge] [--json]
-baton fleet list [--limit 15] [--json]
+baton fleet setup [--json]
+baton fleet show [--me <member>] [--json]
+baton fleet scenes [--json]
+baton fleet member <name> <kind> [--model M] [--effort E] [--env-file PATH] [--short S] [--label L] [--json] -- <cmd...>
+baton fleet models <member> [--json]
+baton fleet set <scene> [--order A,B] [--member M] [--model MOD] [--effort E] [--json]
+baton fleet ask "<task>" [--project 路径] [--scene <id>] [--to <member>] [--me <member>] [--resume <member:sid>] [--diff <base>] [--model M] [--effort E] [--allow-dirty] [--force] [--allow-nested] [--json]
+baton fleet dispatch [--project 路径] --goal '...' --worker '<cli>:<ro|rw>:<task>' [--context-file path[:lines]] [--note '...'] [--isolation auto|cow|worktree] [--backend auto|hc|tmux|pty] [--on <machine>] [--split] [--bg] [--open] [--scene <scene>] [--diff <base>] [--allow-nested] [--json]
+baton fleet wait [run_id] [--project 路径] [--any] [--timeout 300] [--json]
+baton fleet collect [run_id] [--project 路径] [--full <worker|all>] [--diff <worker|all>] [--json]
+baton fleet send <worker> "<prompt>" [--project 路径] [--run-id <id>] [--wait] [--followup] [--force] [--timeout 180] [--json]
+baton fleet attach <worker> [--project 路径] [--run-id <id>]
+baton fleet apply [run_id] --pick <worker> [--project 路径] [--tool T] [--json]
+baton fleet clean [run_id] [--project 路径] [--purge] [--json]
+baton fleet list [--project 路径] [--limit 15] [--json]
 ```
 
-### C. 跨工具 / 跨账号交接与离线救援
+### C. 跨工具/跨账号交接与离线救援
 
 ```bash
 baton sessions [项目路径] [--tool <slug>] [--exclude-session <id>] [--all-projects] [--limit 20] [--json]
-baton handoff [--project 路径] --tool T --summary '...' [--account A] [--session S] [--to any|<tool>] \
-  [--workstream W] [--from-session <id|path>] [--no-transcript] [--budget minimal|standard|verbose|full] \
-  [--since-compact] [--before-user N] [--last N] [--goal ...] [--done ...] [--breakpoint ...] \
-  [--decision ...] [--next ...] [--verification ...] [--constraint ...] [--rollback ...] [--context <text|@file>]
-baton resume [项目路径] --tool T [--account A] [--session S] [--workstream W] [--handoff-id ID] \
-  [--auto] [--rescue] [--from <source-tool>] [--from-session <id|path>] [--budget <preset>] \
-  [--since-compact] [--before-user N] [--last N] [--no-accept] [--allow-same-tool] [--json]
+baton handoff [--project 路径] --tool T --summary '...' [--account A] [--session S] [--to any|<tool>] [--workstream W] [--from-session <id|path>] [--no-transcript] [--budget minimal|standard|verbose|full] [--since-compact] [--before-user N] [--last N] [--goal ...] [--done ...] [--breakpoint ...] [--decision ...] [--next ...] [--verification ...] [--constraint ...] [--rollback ...] [--context <text|@file>]
+baton resume [项目路径] --tool T [--account A] [--session S] [--workstream W] [--handoff-id ID] [--auto] [--rescue] [--from <source-tool>] [--from-session <id|path>] [--budget <preset>] [--since-compact] [--before-user N] [--last N] [--no-accept] [--allow-same-tool] [--json]
 baton pickup [--project 路径] --tool T [--accept] [--account A] [--session S] [--allow-same-tool] [--handoff-id ID] [--workstream W]
 baton transcript <handoff-id> [--project 路径] [--search Q] [--turn N|A..B] [--tail N] [--user-only] [--failures] [--json]
-baton handoff-dismiss [<handoff-id> | --stale-rescue] [--project 路径]
+baton handoff-dismiss [<handoff-id>] [--project 路径] [--stale-rescue] [--all-pending] [--tool T] [--session S] [--json]
 ```
 
 ### D. 记忆、非项目事件、可观测与运维
 
 ```bash
 baton workbench --tool T --summary '...' [--file /abs/path ...] [--session S] [--private]
-baton remember --tool T --key <key> --category <decision|lesson|plan|preference|progress|project> --text '<事实>' \
-  [--project P] [--file F ...] [--status active|superseded] [--verified] [--private] \
-  [--scope S] [--source-session SID] [--confidence low|medium|high] [--expires-at ISO8601] [--superseded-by KEY]
+baton remember --tool T --key <key> --category <decision|lesson|plan|preference|progress|project> --text '<事实>' [--project P] [--file F ...] [--status active|superseded] [--verified] [--private] [--scope S] [--source-session SID] [--confidence low|medium|high] [--expires-at ISO8601] [--superseded-by KEY]
 baton recall [query] [--project P] [--category C] [--limit 20] [--top-k N] [--include-private] [--json]
 baton why <key> [--project P] [--include-private] [--json]
 baton review [--date today|yesterday|YYYY-MM-DD] [--vault <path>] [--timezone Asia/Shanghai] [--json]
@@ -524,60 +443,48 @@ baton migrate [项目路径]
 
 ---
 
-## 9. 存储布局、投影契约与设计取舍
-
-### 本地目录结构
+## 9. 存储布局、设计取舍与文档索引
 
 ```text
 ~/.agent-baton/                          # 全局注册中心与非项目账本 (0700)
 ├── projects.json                        # 已注册 Git 项目清单
 ├── workbench.jsonl                      # 非项目文件事件与全局记忆
-├── index.sqlite3                        # 可丢弃重建的全局加速索引 (0600)
+├── index.sqlite3                        # 可丢弃重建的全局 SQLite 索引 (0600)
 ├── views/overview.md                    # 全局只读总览
-├── archive/                             # 归档的历史 workbench 事件
-├── hooks/                               # 用户级运行时 hooks & push gate 副本
-└── backups/                             # 迁移备份
+├── archive/ & backups/ & hooks/         # 归档历史、迁移备份与用户级 hooks
+
+~/.config/agent-baton/                   # Cast / Fleet 成员与场景自定义配置
+├── cast.json                            # 已扫描或自定义成员注册表 (0600)
+├── cast-state.json                      # 冷却与使用轮次状态
+└── scenes/<id>.md                       # 用户自定义场景模板（优先于内置模板）
 
 ~/.config/baton/                         # 方案 X 物理门禁配置与签票（严禁 AI 读写）
 ├── approve_push.py                      # 人类终端签票辅助脚本
-├── push-gate.json                       # 门禁策略配置（如 {"prompt": true}）
+├── push-gate.json                       # 门禁策略配置
 └── push-approved.json                   # 绑定 repo + HEAD + TTL 的人工预授权票据
 
 <project>/
 ├── PROGRESS.md                          # 只读投影（内容防抖，不入 Git）
-└── .agent-baton/                        # 本地状态目录（不入 Git，建议加入 .gitignore）
+└── .agent-baton/                        # 本地状态目录（已由 .gitignore 排除）
     ├── events.jsonl                     # 唯一项目事件真相源 (0600)
     ├── current.md                       # 精简状态投影（不含 private 事件）
     ├── index.sqlite3                    # 可重建项目 SQLite 索引 (0600)
     ├── last-anchor.json                 # Stop / Compact 自动写入的断点锚点
     ├── workstreams.json                 # 跨工具接力谱系与增量游标
-    ├── archive.jsonl                    # 超 N 天心跳过期归档
-    ├── handoffs/<handoff_id>/           # 权限 0700：三层无截断交接包
-    │   ├── HANDOFF.md                   # 结构化 6 区块交接简报
-    │   ├── bundle.json                  # 全量快照 + 损耗账本 + SHA256
-    │   └── transcript.jsonl             # 脱敏完整规范化对话流
-    └── fleets/<run_id>/                 # baton fleet 运行目录
-        ├── brief.md                     # 共享上下文简报
-        ├── manifest.json                # 舰队成员与沙盒元数据
-        ├── workers/<name>.md            # 各成员完整输出报告
-        └── pre-apply-backup-<name>/     # apply 前的原文件备份
+    ├── handoffs/<handoff_id>/           # 0700：HANDOFF.md + bundle.json + transcript.jsonl
+    └── fleets/<run_id>/                 # baton fleet 运行目录、brief、报告与 pre-apply 备份
 ```
 
-### 核心设计取舍
-
-- **唯一真相源与可丢弃缓存**：`events.jsonl` 与 `workbench.jsonl` 采用只追加 JSONL；`PROGRESS.md`、`current.md`、`overview.md` 与 `index.sqlite3` 均属可再生视图/索引，可随时从事件流无损重建。
-- **可验证建议性租约 vs 操作系统强制文件锁**：Baton 不锁定操作系统文件句柄，不剥夺人类在编辑器直接改码的自由；同时通过 `PreToolUse` 守卫与 `PostToolUse` `lease_drift` 让并发冲突透明可见、可审计。
-- **严格只读外部客户端存储**：跨工具救援从不反向修改 Claude、Codex、Antigravity、Alma、OpenCode、OpenBot、Grok、Pi、OMP 的私有数据库或会话文件，彻底隔离上游客户端升级破坏风险。
-- **物理防抢跑与人类最终控制权**：AI Agent 永远不具备自行 `git push` 或修改门禁配置文件的权限，确保每一步远端发布都经过人类的真实环境验收与物理确认。
+- **唯一真相源与可丢弃缓存**：事件均以只追加 JSONL 持久化，`PROGRESS.md`、`current.md`、`overview.md` 与 `index.sqlite3` 均属可再生索引与视图。
+- **按需查阅文档**：[`PROTOCOL.md`](PROTOCOL.md)（完整协议）· [`docs/runbooks/session-start.md`](docs/runbooks/session-start.md) · [`docs/runbooks/handoff.md`](docs/runbooks/handoff.md) · [`docs/runbooks/release.md`](docs/runbooks/release.md) · [`template/AGENTS.md`](template/AGENTS.md) · [`bin/handoff`](bin/handoff)（兼容旧入口）。
 
 ---
 
-## 10. 兼容性、按需文档与许可
+## 10. 开源治理、参与贡献与许可
 
-- **兼容旧命令入口**：[`bin/handoff`](bin/handoff) / [`bin/handoff-init`](bin/handoff-init)（原 `agent-handoff`）保留用于兼容历史脚本并转发至 `baton`，新接入请一律使用 `baton`。*(注：部分 AI CLI 内置名为 `handoff` 的普通聊天技能，与本项目完全无关。)*
-- **完整协议与按需手册**：
-  - 完整跨工具协作规范：[`PROTOCOL.md`](PROTOCOL.md)
-  - 新会话启动清单：[`docs/runbooks/session-start.md`](docs/runbooks/session-start.md)
-  - 跨工具/跨账号交接手册：[`docs/runbooks/handoff.md`](docs/runbooks/handoff.md)
-  - 正式发版与五段式清单：[`docs/runbooks/release.md`](docs/runbooks/release.md)
+欢迎提交 Issue 与 Pull Request！
+
+- **贡献指南**：请先阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)，了解零第三方依赖规范、测试与 [`scripts/lint_docs_cli.py`](scripts/lint_docs_cli.py) 验证流程；
+- **安全政策**：安全漏洞或门禁绕过风险请遵循 [`SECURITY.md`](SECURITY.md) 通过 GitHub Security Advisories 私密上报；
+- **持续集成**：每次推送与 PR 均通过 [CI 工作流](.github/workflows/ci.yml) 在 Ubuntu 与 macOS 双平台执行静态检查与全量测试；
 - **开源许可**：[MIT License](LICENSE)

@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new adapter, backend, scene, or safety mechanism
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What workflow pain point or gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: How should the CLI/hook/adapter behave? Keep stdlib-only constraints in mind.
+    validations:
+      required: true

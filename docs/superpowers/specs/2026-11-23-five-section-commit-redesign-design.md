@@ -35,7 +35,7 @@
 - 实现与验证段承载内部技术细节。
 - 生成器始终输出五段；无待办时第 5 段写 `- 待办：无待办。`
 - WIP 类提交的标题前缀豁免规则保持不变。
-- 全局钩子 `/Users/jerrycheng/.githooks/commit-msg` 必须与仓库 `hooks/commit-msg` 保持一致。
+- 全局钩子 `~/.githooks/commit-msg` 必须与仓库 `hooks/commit-msg` 保持一致。
 
 ## 已考虑方案
 

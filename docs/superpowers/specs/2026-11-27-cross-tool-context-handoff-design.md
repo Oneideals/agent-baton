@@ -174,7 +174,7 @@
 
 ### 5.1 修复同工具切账号自认领拦截
 
-修改 `Store.pickup()`（[lib/baton_core.py:851](/Users/jerrycheng/Documents/Infra/agent-baton/lib/baton_core.py:851)）：
+修改 `Store.pickup()`（[`lib/baton_core.py:851`](../../../lib/baton_core.py)）：
 - 保留定向路由语义：`to_tool == "any"` 所有工具可见；`to_tool == "codex"` 仅目标工具（及发起方自查）可见；
 - **自认领判定升级**：
   - 若信封记录了非空 `source_session`（`session_id`），且调用方传入了 `session_id`：仅当 `source_session == caller_session` 时禁止自认领；**不同 session（同工具换账号或开新窗口）允许认领**；
@@ -217,7 +217,7 @@
 
 ### 5.4 MCP 与 Hooks 自动打通
 
-1. **MCP Server（[lib/baton_mcp.py](/Users/jerrycheng/Documents/Infra/agent-baton/lib/baton_mcp.py)）**
+1. **MCP Server（[`lib/baton_mcp.py`](../../../lib/baton_mcp.py)）**
    - 补全 `handoff` 工具入参：`context`、`files`、`session`、`account`、`workstream`、`goal`、`completed`、`breakpoint`、`decisions`、`next_steps`、`verification`、`constraints`、`rollback`、`budget`、`from_session`；
    - 补全 `pickup` 工具入参：`accept`（支持 bool）、`session`、`account`、`allow_same_tool`、`handoff_id`；
    - 新增 3 个 MCP Tools：
@@ -230,10 +230,10 @@
 2. **状态投影与启动 Hook 自动感知**
    - `Store.project_status()` 新增 `pending_handoffs` 字段（列表：`handoff_id`, `tool`, `to_tool`, `workstream`, `mode`, `summary`, `ts`, `bundle_path`）；
    - `PROGRESS.md` 与 `.agent-baton/current.md` 新增 `## 🤝 Pending Handoffs` 区块；
-   - [hooks/session-context.sh](/Users/jerrycheng/Documents/Infra/agent-baton/hooks/session-context.sh)（Claude Code / Codex 共用）与 [hooks/antigravity-baton-hook.py](/Users/jerrycheng/Documents/Infra/agent-baton/hooks/antigravity-baton-hook.py)：
+   - [`hooks/session-context.sh`](../../../hooks/session-context.sh)（Claude Code / Codex 共用）与 [`hooks/antigravity-baton-hook.py`](../../../hooks/antigravity-baton-hook.py)：
      - 启动时若存在 `pending_handoffs`，把高优先级待交接摘要与 `baton resume` 指令排在 `recall` 之前注入（防止被 4000 字截断裁掉）；
      - 若无 pending handoff 但本机 9 工具中存在近 24 小时内的更新会话且工作区有未提交改动/活跃或刚过期租约，注入一行救援提示；
-   - 生命周期钩子强化（[hooks/codex/pre_compact.sh](/Users/jerrycheng/Documents/Infra/agent-baton/hooks/codex/pre_compact.sh)、`stop.sh`、`session_end.sh`）：
+   - 生命周期钩子强化（[`hooks/codex/pre_compact.sh`](../../../hooks/codex/pre_compact.sh)、`stop.sh`、`session_end.sh`）：
      - 自动向项目 `.agent-baton/last-anchor.json` 写入轻量断点锚点（`tool`、`session_id`、`event`、`ts`、`git_head`、`dirty_count`），发生异常中断时 `baton resume --rescue` 可精确对齐断点。
 
 ---
