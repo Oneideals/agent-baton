@@ -635,6 +635,63 @@ class LifecycleHookTests(unittest.TestCase):
         )
         self.assertEqual(lint_res.returncode, 1)
 
+    def test_codex_stop_session_end_and_compact_emit_strict_codex_json(self):
+        allowed_keys = {"continue", "stopReason", "suppressOutput", "systemMessage"}
+        # Clean repo: all four hooks emit strict Codex universal JSON (no hookSpecificOutput or plain text)
+        for name in ("pre_compact.sh", "post_compact.sh", "stop.sh", "session_end.sh"):
+            with self.subTest(hook=name):
+                r = self.run_hook(name, {"session_id": "s-json-1"})
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                data = json.loads(r.stdout)
+                self.assertIsInstance(data, dict)
+                self.assertTrue(set(data.keys()).issubset(allowed_keys), f"unexpected keys in {name}: {data}")
+                self.assertIs(data.get("continue"), True)
+
+        # Clean stop should NOT emit a noisy warning banner (no systemMessage)
+        r_clean_stop = self.run_hook("stop.sh", {"session_id": "s-json-1"})
+        self.assertEqual(json.loads(r_clean_stop.stdout), {"continue": True})
+
+        # Dirty repo + open lease: stop emits valid JSON with actionable systemMessage
+        subprocess.run([
+            str(ROOT / "bin" / "baton"), "start", "--project", str(self.repo),
+            "--tool", "codex", "--summary", "active work", "--file", "src/x.py",
+            "--session", "s-json-1", "--intent", "write",
+        ], env=self.env, capture_output=True, text=True, check=True)
+        (self.repo / "dirty_json.py").write_text("x = 1\n", encoding="utf-8")
+        r_dirty_stop = self.run_hook(
+            "stop.sh",
+            {"session_id": "s-json-1"},
+            {"BATON_BIN": str(ROOT / "bin" / "baton")},
+        )
+        self.assertEqual(r_dirty_stop.returncode, 0, r_dirty_stop.stderr)
+        dirty_data = json.loads(r_dirty_stop.stdout)
+        self.assertTrue(set(dirty_data.keys()).issubset(allowed_keys))
+        self.assertIs(dirty_data.get("continue"), True)
+        self.assertIn("active lease(s) still open", dirty_data.get("systemMessage", ""))
+        self.assertIn("uncheckpointed modified file", dirty_data.get("systemMessage", ""))
+
+        # Fallback path when _common.py fails still emits strict Codex JSON on stdout
+        broken_dir = self.home / "broken_codex_hooks"
+        broken_dir.mkdir()
+        for name in ("stop.sh", "session_end.sh", "pre_compact.sh", "post_compact.sh"):
+            src = HOOKS / name
+            dst = broken_dir / name
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            dst.chmod(0o755)
+        (broken_dir / "_common.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+        for name in ("stop.sh", "session_end.sh", "pre_compact.sh", "post_compact.sh"):
+            with self.subTest(fallback=name):
+                r_fb = subprocess.run(
+                    ["sh", str(broken_dir / name)],
+                    input="{}", capture_output=True, text=True, env=self.env, cwd=self.repo,
+                )
+                self.assertEqual(r_fb.returncode, 0)
+                fb_data = json.loads(r_fb.stdout)
+                self.assertTrue(set(fb_data.keys()).issubset(allowed_keys))
+                self.assertIs(fb_data.get("continue"), True)
+                self.assertIn("hook failed", fb_data.get("systemMessage", ""))
+                self.assertIn("hook failed", r_fb.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

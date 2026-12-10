@@ -7,5 +7,5 @@ if [ -n "$PY" ] && "$PY" "$DIR/_common.py" pre_compact; then
   exit 0
 fi
 echo "baton: warning: pre_compact hook failed; run baton status and baton checkpoints manually." >&2
-echo "baton: warning: pre_compact hook failed; run baton status and baton checkpoints manually."
+printf '%s\n' '{"continue": true, "systemMessage": "baton: warning: pre_compact hook failed; run baton status and baton checkpoints manually."}'
 exit 0

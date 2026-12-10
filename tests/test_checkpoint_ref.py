@@ -122,6 +122,8 @@ class RefCheckpointTests(unittest.TestCase):
         empty = self.home / "empty-repo"
         empty.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=empty, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=empty, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=empty, check=True)
         (empty / "first.py").write_text("v = 1\n")
         r = subprocess.run(
             [str(CLI), "checkpoint", "--tool", "claude", "--summary", "unborn snap", "--mode", "ref", "--json"],

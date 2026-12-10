@@ -7,5 +7,5 @@ if [ -n "$PY" ] && "$PY" "$DIR/_common.py" session_end; then
   exit 0
 fi
 echo "baton: warning: session_end hook failed; run baton status and baton checkpoints manually." >&2
-echo "baton: warning: session_end hook failed; run baton status and baton checkpoints manually."
+printf '%s\n' '{"continue": true, "systemMessage": "baton: warning: session_end hook failed; run baton status and baton checkpoints manually."}'
 exit 0

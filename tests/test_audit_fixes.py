@@ -176,6 +176,8 @@ class CoreSecurityAndBugTests(unittest.TestCase):
         rp = self.home / name
         rp.mkdir(parents=True, exist_ok=True)
         _git(rp, "init", "-q", "-b", "main", env=self.env)
+        _git(rp, "config", "user.email", "test@example.com", env=self.env)
+        _git(rp, "config", "user.name", "Test", env=self.env)
         (rp / "a.py").write_text("x = 1\n", encoding="utf-8")
         _git(rp, "add", "a.py", env=self.env)
         _git(rp, "commit", "-qm", initial_msg, env=self.env)

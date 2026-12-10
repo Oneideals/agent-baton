@@ -86,6 +86,18 @@ def print_context(message: str, event_name: Optional[str] = None, *, also_stderr
         print(message, file=sys.stderr)
 
 
+def print_universal_output(system_message: Optional[str] = None) -> None:
+    """Emit Codex-compliant universal hook JSON (`continue` + optional `systemMessage`).
+
+    Codex parses Stop / PreCompact / PostCompact stdout strictly with
+    `#[serde(deny_unknown_fields)]`, rejecting plain text or `hookSpecificOutput`.
+    """
+    out: Dict[str, Any] = {"continue": True}
+    if system_message:
+        out["systemMessage"] = system_message
+    print(json.dumps(out, ensure_ascii=False))
+
+
 def find_baton_cli(hook_dir: pathlib.Path) -> str:
     candidates = [
         os.environ.get("BATON_BIN", ""),
@@ -157,26 +169,26 @@ def _is_meta_path(path: str) -> bool:
     return p == "PROGRESS.md" or p == ".agent-baton" or p.startswith(".agent-baton/")
 
 
-def git_repo_state(cwd: str) -> Tuple[str, str, str, int]:
+def git_repo_state(cwd: str, *, timeout: float = 2.0) -> Tuple[str, str, str, int]:
     try:
         rv = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=2,
+            capture_output=True, text=True, timeout=timeout,
         )
         if rv.returncode != 0 or not rv.stdout.strip():
             return ("", "", "", 0)
         root = rv.stdout.strip()
         head = subprocess.run(
             ["git", "-C", root, "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=2,
+            capture_output=True, text=True, timeout=timeout,
         ).stdout.strip()
         branch = subprocess.run(
             ["git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, timeout=2,
+            capture_output=True, text=True, timeout=timeout,
         ).stdout.strip()
         st_out = subprocess.run(
             ["git", "-C", root, "-c", "core.quotepath=false", "status", "--porcelain"],
-            capture_output=True, text=True, timeout=2,
+            capture_output=True, text=True, timeout=timeout,
         ).stdout
         dirty = sum(
             1 for ln in st_out.splitlines()
@@ -428,6 +440,8 @@ def _maybe_auto_checkpoint(
     ev_name: str,
     payload: Dict[str, Any],
     dirty_count: int,
+    *,
+    timeout: float = 8.0,
 ) -> Optional[Dict[str, Any]]:
     if not cli or not root or dirty_count <= 0 or os.environ.get("BATON_AUTO_CHECKPOINT") == "0":
         return None
@@ -440,7 +454,7 @@ def _maybe_auto_checkpoint(
     if cur_session:
         cmd.extend(["--session", cur_session])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if res.returncode == 0 and res.stdout.strip():
             data = json.loads(res.stdout)
             if isinstance(data, dict) and data.get("committed"):
@@ -454,10 +468,20 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
     payload = read_payload()
     ev_name = str(payload.get("hook_event_name") or payload.get("event") or default_event)
     cwd = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
-    root, branch, head, dirty_count = git_repo_state(str(cwd))
+    is_session_end = default_event == "session_end"
+    git_timeout = 0.8 if is_session_end else 2.0
+    cp_timeout = 1.5 if is_session_end else 8.0
+
+    root, branch, head, dirty_count = git_repo_state(str(cwd), timeout=git_timeout)
     cli = find_baton_cli(hook_dir)
-    auto_cp = _maybe_auto_checkpoint(cli, root, ev_name, payload, dirty_count)
-    if root:
+    if is_session_end and root:
+        # Codex clamps SessionEnd to <= 3s: persist last-anchor first so teardown never loses it.
+        try:
+            write_last_anchor(root, payload, ev_name, branch, head, dirty_count)
+        except Exception:
+            pass
+    auto_cp = _maybe_auto_checkpoint(cli, root, ev_name, payload, dirty_count, timeout=cp_timeout)
+    if root and (not is_session_end or auto_cp):
         try:
             write_last_anchor(root, payload, ev_name, branch, head, dirty_count, auto_cp=auto_cp)
         except Exception:
@@ -466,26 +490,30 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
         msg = f"baton: {ev_name} context captured; run baton status and baton checkpoints before continuing."
         if auto_cp:
             msg = f"baton: auto ref-checkpoint saved {auto_cp.get('ref')} ({auto_cp.get('commit')})\n" + msg
-        print(msg)
+        print_universal_output(msg)
         return 0
 
-    verb = "exiting" if default_event == "session_end" else "ending"
+    if is_session_end:
+        if auto_cp:
+            print_universal_output(f"baton: auto ref-checkpoint saved {auto_cp.get('ref')} ({auto_cp.get('commit')}).")
+        else:
+            print_universal_output()
+        return 0
+
     warnings: List[str] = []
     if cli and root:
         try:
             st = json.loads(subprocess.run([cli, "status", root, "--json"], capture_output=True, text=True, timeout=8).stdout or "{}")
             leases = st.get("active_leases") or []
             if leases:
-                warnings.append(f"baton: WARNING {len(leases)} active lease(s) still open; run baton finish or baton handoff before {verb}.")
+                warnings.append(f"baton: WARNING {len(leases)} active lease(s) still open; run baton finish or baton handoff before ending.")
         except Exception:
             pass
     if auto_cp:
         warnings.append(f"baton: auto ref-checkpoint saved {auto_cp.get('ref')} ({auto_cp.get('commit')}).")
     if dirty_count > 0:
-        stop_verb = "exiting" if default_event == "session_end" else "stopping"
-        warnings.append(f"baton: WARNING {dirty_count} uncheckpointed modified file(s); run baton checkpoint before {stop_verb}.")
-    warnings.append(f"baton: {ev_name} context captured; run baton status and baton checkpoints before continuing.")
-    print("\n".join(warnings))
+        warnings.append(f"baton: WARNING {dirty_count} uncheckpointed modified file(s); run baton checkpoint before stopping.")
+    print_universal_output("\n".join(warnings) if warnings else None)
     return 0
 
 
@@ -518,7 +546,7 @@ def run_post_compact(hook_dir: pathlib.Path) -> int:
                 parts.append("pending-handoffs: " + ", ".join(f"{h.get('handoff_id', '?')}({h.get('summary', '')})" for h in handoffs[:3]))
         except Exception:
             pass
-    print("\n".join(parts))
+    print_universal_output("\n".join(parts))
     return 0
 
 

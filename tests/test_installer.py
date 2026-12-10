@@ -49,6 +49,14 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(any("/usr/local/bin/custom-hook" in json.dumps(e) for e in merged["PreToolUse"]))
         self.assertTrue(any("pre_tool_use.sh" in json.dumps(e) for e in merged["PreToolUse"]))
         self.assertTrue("SessionStart" in merged)
+        session_end_hooks = [
+            h
+            for entry in merged.get("SessionEnd", [])
+            for h in entry.get("hooks", [])
+            if isinstance(h, dict) and "session_end.sh" in str(h.get("command", ""))
+        ]
+        self.assertEqual(len(session_end_hooks), 1)
+        self.assertLessEqual(session_end_hooks[0]["timeout"], 3)
 
     def test_install_project_sets_hooks_path_and_gitignore(self):
         r = self.run_cli("install", "--project")

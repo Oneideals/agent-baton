@@ -66,6 +66,22 @@ WRITE_TOOL_NAMES = {
     "patch",
 }
 
+READ_TOOL_NAMES = frozenset({
+    "read",
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "grep",
+    "grep_search",
+    "find_by_name",
+    "glob",
+    "ls",
+    "list_dir",
+    "search_files",
+    "file_read",
+})
+
 _PATCH_HEADER_RE = re.compile(
     r"^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$|^\*\*\*\s+Move to:\s*(.+)$",
     re.MULTILINE,
@@ -151,6 +167,29 @@ PROTECTED_SHELL_FRAGMENTS = (
     ".git/config",
     ".git/config.worktree",
 )
+
+_PROTECTED_SCRIPT_NAMES_CF = frozenset(n.casefold() for n in PROTECTED_SCRIPT_NAMES)
+_APPROVE_PUSH_RE = re.compile(r"(?<![A-Za-z0-9_.-])approve_push\.py(?![A-Za-z0-9_.-])", re.IGNORECASE)
+_PROTECTED_SHELL_PATTERNS = tuple(
+    re.compile(
+        rf"(?<![A-Za-z0-9_.-]){re.escape(frag)}(?![A-Za-z0-9_.-])"
+        if frag.casefold() in _PROTECTED_SCRIPT_NAMES_CF
+        else rf"(?<![A-Za-z0-9_.-]){re.escape(frag)}",
+        re.IGNORECASE,
+    )
+    for frag in PROTECTED_SHELL_FRAGMENTS
+)
+_DOTGIT_REDIRECT_RE = re.compile(r"(?:^|/)\.git$", re.IGNORECASE)
+
+
+def _matches_approve_push(text: str) -> bool:
+    return bool(_APPROVE_PUSH_RE.search(text or ""))
+
+
+def _matches_protected_shell_fragment(text: str) -> bool:
+    if not text:
+        return False
+    return any(pat.search(text) for pat in _PROTECTED_SHELL_PATTERNS)
 
 
 def _home() -> pathlib.Path:
@@ -511,15 +550,34 @@ def _read_herestring_word(script: str, start: int) -> Tuple[str, int]:
     return "".join(word), i
 
 
-def _split_unquoted_commands_with_ops_and_heredocs(
+def _extract_unquoted_redirect_target(script: str, gt_pos: int) -> Optional[str]:
+    """Return redirect target for an unquoted `>` if it may write to a file, else None for benign fd/null redirects."""
+    n = len(script)
+    j = gt_pos + 1
+    if j < n and script[j] in (">", "|"):
+        j += 1
+    if j < n and script[j] == "&":
+        if j + 1 < n and script[j + 1] in ("1", "2", "-") and (j + 2 >= n or script[j + 2] in " \t\r\n;&|()"):
+            return None
+        target, _ = _read_herestring_word(script, j + 1)
+        return target or "<fd>"
+    target, _ = _read_herestring_word(script, j)
+    if target == "/dev/null":
+        return None
+    return target or "<redirect>"
+
+
+def _parse_shell_statements(
     script: str,
-) -> Tuple[List[Tuple[List[str], str]], List[Tuple[int, str]]]:
-    """Split shell script into `([(tokens, preceding_op), ...], [(stmt_idx, heredoc_body), ...])`."""
+) -> Tuple[List[Tuple[List[str], str]], List[Tuple[int, str]], List[List[str]]]:
+    """Split shell script into `(statements, heredocs, stmt_file_redirect_targets)`."""
     if not script:
-        return [], []
+        return [], [], []
     out: List[Tuple[List[str], str]] = []
     heredocs: List[Tuple[int, str]] = []
+    stmt_redirs: List[List[str]] = []
     cur_tokens: List[str] = []
+    cur_redirs: List[str] = []
     buf: List[str] = []
     has_tok = False
     pending_op = ""
@@ -543,7 +601,9 @@ def _split_unquoted_commands_with_ops_and_heredocs(
         flush_tok()
         if cur_tokens:
             out.append((list(cur_tokens), pending_op))
+            stmt_redirs.append(list(cur_redirs))
             cur_tokens.clear()
+            cur_redirs.clear()
         pending_op = op
 
     while i < n:
@@ -632,6 +692,18 @@ def _split_unquoted_commands_with_ops_and_heredocs(
                 flush_tok()
                 continue
 
+        # Track unquoted output redirects (excluding benign /dev/null and >&1/>&2/>&-)
+        if ch == ">":
+            if i == 0 or script[i - 1] != ">":
+                redir_target = _extract_unquoted_redirect_target(script, i)
+                if redir_target is not None:
+                    cur_redirs.append(redir_target)
+            if i + 1 < n and script[i + 1] == "|":
+                buf.append(">|")
+                has_tok = True
+                i += 2
+                continue
+
         if ch in " \t\r":
             flush_tok()
             i += 1
@@ -685,6 +757,14 @@ def _split_unquoted_commands_with_ops_and_heredocs(
     if in_sq or in_dq:
         raise ValueError("unclosed quote in shell script")
     flush_cmd("")
+    return out, heredocs, stmt_redirs
+
+
+def _split_unquoted_commands_with_ops_and_heredocs(
+    script: str,
+) -> Tuple[List[Tuple[List[str], str]], List[Tuple[int, str]]]:
+    """Split shell script into `([(tokens, preceding_op), ...], [(stmt_idx, heredoc_body), ...])`."""
+    out, heredocs, _ = _parse_shell_statements(script)
     return out, heredocs
 
 
@@ -994,7 +1074,82 @@ def _is_script_push(tokens: List[str], argv: List[str]) -> bool:
     return False
 
 
-_READONLY_INSPECT_PROGS = frozenset({"echo", "printf", "grep", "rg", "cat", "head", "tail", "ls", "stat", "wc", "which"})
+_READONLY_INSPECT_PROGS = frozenset({
+    "echo", "printf", "grep", "rg", "egrep", "fgrep",
+    "cat", "head", "tail", "nl", "bat",
+    "ls", "stat", "wc", "which", "file", "realpath", "readlink",
+    "dirname", "basename", "diff", "cmp", "comm",
+    "md5", "shasum", "sha256sum", "jq", "test", "[",
+})
+_GIT_READONLY_SUBCMDS = frozenset({
+    "status", "diff", "log", "show", "blame", "ls-files",
+    "rev-parse", "cat-file", "check-ignore", "shortlog",
+    "describe", "grep",
+})
+
+
+def _is_readonly_git_stmt(argv: List[str]) -> bool:
+    """Return True when a git command is strictly read-only without inline config/exec overrides."""
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg == "--":
+            break
+        if arg in ("-c", "--config-env", "--exec-path"):
+            return False
+        if arg.startswith(("-c", "--config-env=", "--exec-path=")):
+            return False
+        if arg in _GIT_VALUE_OPTS and i + 1 < n:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        break
+
+    subcmd, _, sub_argv = _git_subcommand_and_args(argv)
+    if subcmd in _GIT_READONLY_SUBCMDS:
+        for a in sub_argv:
+            if a in ("--ext-diff", "--output") or a.startswith("--output="):
+                return False
+        return True
+    if subcmd == "config":
+        read_flags = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--show-origin", "--list", "-l", "-h", "--help"})
+        write_flags = frozenset({"-e", "--edit", "--unset", "--unset-all", "--replace-all", "--add", "--remove-section", "--rename-section"})
+        is_read = False
+        positionals: List[str] = []
+        after_dd = False
+        j = 0
+        m = len(sub_argv)
+        while j < m:
+            a = sub_argv[j]
+            if not after_dd:
+                if a == "--":
+                    after_dd = True
+                    j += 1
+                    continue
+                if a in write_flags:
+                    return False
+                if a in read_flags:
+                    is_read = True
+                    j += 1
+                    continue
+                if a in _GIT_CONFIG_VALUE_FLAGS and j + 1 < m:
+                    j += 2
+                    continue
+                if a.startswith("-"):
+                    j += 1
+                    continue
+            positionals.append(a)
+            j += 1
+        if is_read:
+            return True
+        if positionals and positionals[0].lower() in ("get", "list"):
+            return True
+        if len(positionals) == 1 and "=" not in positionals[0]:
+            return True
+    return False
 
 
 _GIT_CONFIG_ALIAS_FALLBACK_RE = re.compile(
@@ -1161,15 +1316,14 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
         if sub_hit:
             return sub_hit
     try:
-        statements, heredocs = _split_unquoted_commands_with_ops_and_heredocs(command)
+        statements, heredocs, stmt_redirs = _parse_shell_statements(command)
     except ValueError:
         deobf = _deobfuscate_shell(command)
-        lower = deobf.casefold()
-        if "approve_push.py" in lower:
+        if _matches_approve_push(deobf):
             return "禁止 AI 模型自行调用 approve_push.py 签发推送授权"
         if _GIT_CONFIG_ALIAS_FALLBACK_RE.search(deobf):
             return "禁止 AI 模型通过 git config alias.* 写入持久化推送/Shell 别名"
-        if any(frag in lower for frag in PROTECTED_SHELL_FRAGMENTS):
+        if _matches_protected_shell_fragment(deobf):
             return "禁止通过命令行修改或绕过推送门禁/钩子配置"
         return None
 
@@ -1192,10 +1346,23 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
                         persistent_baton_test = True
                 else:
                     persistent_baton_test = False
-            if m_as and any(frag in m_as.group(1).casefold() for frag in PROTECTED_SHELL_FRAGMENTS):
+            if m_as and _matches_protected_shell_fragment(m_as.group(1)):
                 assigned_protected = True
         if len(tokens) >= 2 and tokens[0] == "unset" and "BATON_TEST" in tokens[1:]:
             persistent_baton_test = False
+
+        redir_targets = stmt_redirs[idx_stmt] if idx_stmt < len(stmt_redirs) else []
+        for rt in redir_targets:
+            rt_deobf = _deobfuscate_shell(rt)
+            if (
+                _matches_protected_shell_fragment(rt)
+                or _matches_protected_shell_fragment(rt_deobf)
+                or _DOTGIT_REDIRECT_RE.search(rt.rstrip("/"))
+                or _DOTGIT_REDIRECT_RE.search(rt_deobf.rstrip("/"))
+            ):
+                return "禁止通过命令行重定向覆盖推送门禁文件"
+            if assigned_protected and ("$" in rt or "$" in rt_deobf):
+                return "禁止通过变量重定向覆盖推送门禁文件"
 
         prog, argv, stmt_op = unwrapped[idx_stmt]
         if prog == "__raw__" and argv:
@@ -1218,11 +1385,16 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
                     hit = is_self_tamper_command(" ".join(up_toks), _depth + 1)
                     if hit:
                         return hit
+                    if up_toks and pathlib.PurePosixPath(up_toks[0]).name.lower() in ("echo", "printf"):
+                        for tok in up_toks[1:]:
+                            hit = is_self_tamper_command(tok, _depth + 1)
+                            if hit:
+                                return hit
         if prog == "eval" and argv:
             hit = is_self_tamper_command(" ".join(argv), _depth + 1)
             if hit:
                 return hit
-        joined_tokens = " ".join(tokens).casefold()
+        joined_tokens = " ".join(tokens)
         if prog in ("git", "git.exe"):
             if _git_inline_hookspath(argv):
                 return "禁止 AI 模型通过 git -c/--config-env 覆盖 core.hooksPath"
@@ -1233,26 +1405,16 @@ def is_self_tamper_command(command: str, _depth: int = 0) -> Optional[str]:
                 alias_hit = _git_config_dangerous_alias(sub_argv)
                 if alias_hit:
                     return alias_hit
-        stmt_has_redirect = any(
-            t.startswith((">", "1>", "2>", "&>")) or (">" in t and not t.startswith("--"))
-            for t in tokens
+        stmt_has_file_redirect = bool(redir_targets)
+        is_readonly_stmt = (
+            prog in _READONLY_INSPECT_PROGS
+            or (prog in ("git", "git.exe") and _is_readonly_git_stmt(argv))
         )
-        if prog not in _READONLY_INSPECT_PROGS or stmt_has_redirect:
-            if "approve_push.py" in joined_tokens:
+        if not is_readonly_stmt or stmt_has_file_redirect:
+            if _matches_approve_push(joined_tokens):
                 return "禁止 AI 模型自行调用 approve_push.py 签发推送授权（必须由用户在本人终端执行，或通过弹窗点击确认）"
-            if any(frag in joined_tokens for frag in PROTECTED_SHELL_FRAGMENTS):
-                return "禁止通过命令行读写或篡改推送门禁配置/钩子/授权文件"
-
-    # Block shell output redirection `>` into protected filenames or variables holding them
-    redir_re = re.compile(
-        r">+\s*[^\n;&|]*(?:push-approved\.json|push-gate\.json|approve_push\.py|agent_push_gate\.py|\.config/baton|\.config/git/config|\.config/agent-baton/cast\.json|\.gitconfig|\.githooks|\.claude/settings|\.codex/hooks\.json|\.gemini/config/hooks\.json|\.agent-baton/hooks|\.git/hooks|\.git/config(?:\.worktree)?|/(?:\S+/)?\.git(?:\s|$|[;&|]))",
-        re.I,
-    )
-    deobf_cmd = _deobfuscate_shell(command)
-    if redir_re.search(command) or redir_re.search(deobf_cmd):
-        return "禁止通过命令行重定向覆盖推送门禁文件"
-    if assigned_protected and (re.search(r">+\s*\"?\$", command) or re.search(r">+\s*\"?\$", deobf_cmd)):
-        return "禁止通过变量重定向覆盖推送门禁文件"
+            if _matches_protected_shell_fragment(joined_tokens):
+                return "禁止通过命令行修改或篡改推送门禁配置/钩子/授权文件（只读查看请使用 cat/jq/rg/head/tail/git diff 等只读命令）"
 
     for _, body in heredocs:
         sub_hit = is_self_tamper_command(body, _depth + 1)
@@ -1629,8 +1791,21 @@ def confirm_with_human(repo: str, head_short: str) -> bool:
     return "button returned:允许" in output
 
 
-def block_message(repo: str, head_short: str, detail: str) -> str:
+def block_message(repo: str, head_short: str, detail: str, *, kind: str = "push") -> str:
     target = repo or "(无法解析仓库路径)"
+    if kind == "tamper":
+        return "\n".join([
+            f"[Baton 防篡改门禁 · 方案X物理隔离] 已阻止受保护文件修改操作（目录：{target}）。",
+            f"原因：{detail}。",
+            "AI 模型须知：受保护的门禁脚本、Hook 与授权配置禁止 AI 直接写入或通过命令行篡改；"
+            "只读排查（如 Read/cat/jq/rg/git diff 等）允许执行。",
+            "如需修改受保护配置或门禁文件，请直接告知用户具体改动，由用户在本人终端确认执行。",
+        ])
+    if kind == "invalid":
+        return "\n".join([
+            f"[Baton 安全门禁 · Fail-Closed] 已阻止非法命令载荷（目录：{target}）。",
+            f"原因：{detail}。",
+        ])
     sha = head_short or "(无 HEAD)"
     return "\n".join([
         f"[Baton 推送门禁 · 方案X物理隔离] 已阻止操作：仓库 {target}，HEAD {sha}。",
@@ -1652,15 +1827,18 @@ def check_payload(payload: Any, fallback_cwd: Optional[str] = None) -> Tuple[boo
     target = payload_obj if payload_obj is not None else payload
     cmd_status, cmd_or_err = _inspect_command_field(target)
 
-    # 1. File-write tools: block self-tampering of gate/hook/settings files
-    if tool_name in WRITE_TOOL_NAMES or (payload_obj is not None and cmd_status == "absent"):
+    # 1. File-write tools (and unknown non-shell tools): block self-tampering of gate/hook/settings files.
+    #    Explicitly allow known read-only inspection tools so agents can diagnose hook/config issues.
+    if tool_name in WRITE_TOOL_NAMES or (
+        payload_obj is not None and cmd_status == "absent" and tool_name not in READ_TOOL_NAMES
+    ):
         for p in extract_touched_paths(payload_obj or payload):
             tamper = is_protected_write_target(p, cwd)
             if tamper:
-                return False, block_message(cwd, "", tamper)
+                return False, block_message(cwd, "", tamper, kind="tamper")
 
     if cmd_status == "invalid":
-        return False, block_message(cwd, "", cmd_or_err)
+        return False, block_message(cwd, "", cmd_or_err, kind="invalid")
     if cmd_status == "absent" or not cmd_or_err:
         return True, ""
 
@@ -1674,7 +1852,7 @@ def check(command: Any, cwd: Optional[str] = None) -> Tuple[bool, str]:
     cmd_status, text = _inspect_command_field(command)
     base_cwd = (cwd or "") or os.getcwd()
     if cmd_status == "invalid":
-        return False, block_message(base_cwd, "", text)
+        return False, block_message(base_cwd, "", text, kind="invalid")
     if cmd_status == "absent" or not text:
         return True, ""
 
@@ -1682,7 +1860,7 @@ def check(command: Any, cwd: Optional[str] = None) -> Tuple[bool, str]:
     if tamper:
         repo_hint = repo_hint_from_command(text) or base_cwd
         repo, _, head_short = _resolve_repo(repo_hint)
-        return False, block_message(repo or repo_hint, head_short, tamper)
+        return False, block_message(repo or repo_hint, head_short, tamper, kind="tamper")
 
     is_push, target_hints = _inspect_push_targets(text, base_cwd=base_cwd)
     if not is_push:

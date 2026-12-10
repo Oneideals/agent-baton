@@ -970,7 +970,7 @@ class CoreTests(unittest.TestCase):
 
         # 6. Diverged --squash does NOT wipe local base onto non-ancestor origin/main
         remote_div = self.home / "div_remote.git"
-        subprocess.run(["git", "init", "--bare", str(remote_div)], check=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(remote_div)], check=True)
         subprocess.run(["git", "remote", "add", "origin", str(remote_div)], cwd=self.project, check=True)
         subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.project, check=True)
         # Create a diverged commit on origin/main from a separate clone

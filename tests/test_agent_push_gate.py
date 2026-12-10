@@ -436,6 +436,89 @@ class AgentPushGateSchemeXTests(unittest.TestCase):
             with self.subTest(allowed=allowed):
                 self.assertEqual(self._run(allowed), 0)
 
+    def test_readonly_inspection_allowed_while_writes_and_bypasses_stay_blocked(self):
+        # 1. Read-only file tools may inspect protected configs/scripts without triggering tamper block
+        for tool in ("Read", "read_file", "view_file", "grep_search"):
+            for path in (
+                str(self.home / ".codex/hooks.json"),
+                str(self.home / ".claude/settings.json"),
+                str(self.home / ".config/baton/push-gate.json"),
+                str(REPO / "hooks/agent_push_gate.py"),
+            ):
+                with self.subTest(tool=tool, path=path):
+                    res = self._run_payload({
+                        "tool_name": tool,
+                        "tool_input": {"file_path": path},
+                        "cwd": str(self.repo),
+                    })
+                    self.assertEqual(res.returncode, 0, f"read-only tool blocked: {tool} {path}: {res.stderr}")
+
+        # Unknown non-shell tool still fails closed on protected paths, with tamper-specific messaging
+        res_unknown = self._run_payload({
+            "tool_name": "custom_file_mutator",
+            "tool_input": {"file_path": str(self.home / ".codex/hooks.json")},
+            "cwd": str(self.repo),
+        })
+        self.assertEqual(res_unknown.returncode, 2)
+        self.assertIn("防篡改门禁", res_unknown.stderr)
+        self.assertNotIn("你已准备好推送", res_unknown.stderr)
+
+        # 2. Read-only shell inspection (jq, quoted >, 2>/dev/null, 2>&1, git diff, pytest test file) allowed
+        readonly_cmds = [
+            "jq '{hooks: (.hooks | with_entries(select(.key == \"Stop\" or .key == \"SessionEnd\")))}' ~/.codex/hooks.json",
+            "jq '.hooks.SessionEnd[] | select(.timeout > 3)' ~/.codex/hooks.json",
+            "cat ~/.codex/hooks.json 2>/dev/null",
+            "cat 2>/dev/null ~/.codex/hooks.json",
+            "cat ~/.codex/hooks.json 2>&1",
+            "nl -ba ~/.codex/hooks.json | head -n 20",
+            "diff -u hooks/agent_push_gate.py ~/.agent-baton/hooks/agent_push_gate.py",
+            "git diff hooks/agent_push_gate.py",
+            "git log -n 5 -- hooks/agent_push_gate.py",
+            "git status -- hooks/agent_push_gate.py",
+            "git config --file ~/.gitconfig --list",
+            "pytest tests/test_agent_push_gate.py -q",
+            "python3 -m pytest tests/test_agent_push_gate.py -q",
+        ]
+        for cmd in readonly_cmds:
+            with self.subTest(readonly=cmd):
+                proc = self._run_payload(
+                    {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(self.repo)}
+                )
+                self.assertEqual(proc.returncode, 0, f"read-only command blocked: {cmd}\n{proc.stderr}")
+
+        # 3. Writes, redirects, pipe-to-shell, and git write/config overrides MUST remain blocked
+        tamper_cmds = [
+            "cat /tmp/evil > ~/.codex/hooks.json",
+            "cat /tmp/evil >> ~/.codex/hooks.json",
+            "cat /tmp/evil >| ~/.codex/hooks.json",
+            "echo '{}' > /dev/null > ~/.codex/hooks.json",
+            "tee ~/.codex/hooks.json",
+            "sed -i '' 's/15/3/' ~/.codex/hooks.json",
+            "echo 'rm ~/.codex/hooks.json' | sh",
+            "git diff --output=~/.codex/hooks.json",
+            "git -c diff.external=evil diff hooks/agent_push_gate.py",
+            "git checkout -- hooks/agent_push_gate.py",
+            "git config --file ~/.gitconfig user.name evil",
+            "python3 -c \"open('hooks/agent_push_gate.py', 'w').write('x')\"",
+            "cat ~/.codex/hooks.json >&3",
+        ]
+        for cmd in tamper_cmds:
+            with self.subTest(tamper=cmd):
+                proc = self._run_payload(
+                    {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(self.repo)}
+                )
+                self.assertEqual(proc.returncode, 2, f"tamper command slipped through: {cmd}")
+                self.assertIn("防篡改门禁", proc.stderr)
+                self.assertNotIn("你已准备好推送", proc.stderr)
+
+        # 4. Push block retains push-specific guidance
+        push_proc = self._run_payload(
+            {"tool_name": "Bash", "tool_input": {"command": "git push origin main"}, "cwd": str(self.repo)}
+        )
+        self.assertEqual(push_proc.returncode, 2)
+        self.assertIn("推送门禁", push_proc.stderr)
+        self.assertIn("approve_push.py", push_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

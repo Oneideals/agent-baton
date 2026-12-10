@@ -5019,6 +5019,7 @@ class Store:
         event_timeouts = {
             "PreToolUse": 60,
             "SessionStart": 20,
+            "SessionEnd": 3,
         }
         for event_name, cmd in desired.items():
             entries = hooks_map.get(event_name)
