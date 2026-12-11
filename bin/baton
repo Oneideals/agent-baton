@@ -28,7 +28,7 @@ from baton_core import (
     parse_ts,
     validate_release_note,
 )
-from baton_fleet import FleetManager
+from baton_fleet import FleetManager, SUPPORTED_TASK_TYPES
 import baton_cast as bc
 
 
@@ -681,8 +681,15 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--on", dest="machine", help="run read-only workers on a remote hc machine (hc backend only)")
     x.add_argument("--split", action="store_true", help="split panes in the current Herdr/tmux tab (default in Herdr; the main session counts as a pane)")
     x.add_argument("--bg", action="store_true", help="keep workers in hidden background PTYs without opening visible panes or tabs")
+    x.add_argument("--float", dest="floating", action="store_true", help="keep workers in background and show the first worker in a Herdr floating window (hc backend with running Herdr UI only)")
     x.add_argument("--open", dest="open_window", action="store_true", help="open attach tabs in Terminal.app / iTerm2 on macOS when running outside Herdr/tmux")
     x.add_argument("--scene", default=None, help="structured scene template (plan, critique, implement, review, ask, or user custom)")
+    x.add_argument(
+        "--task-type",
+        choices=list(SUPPORTED_TASK_TYPES),
+        default="auto",
+        help="worker prompt task type (default: auto = independent local per-worker inference)",
+    )
     x.add_argument("--diff", dest="diff_base", default=None, help="attach git diff (HEAD or base ref; review scene attaches uncommitted diff automatically)")
     x.add_argument("--allow-nested", action="store_true", help="bypass BATON_FLEET_WORKER recursion guard (expert use only)")
     x.add_argument("--tool", default="fleet", type=canon_tool_name)
@@ -1644,11 +1651,13 @@ def main(argv: List[str] = None) -> int:
                     machine=args.machine,
                     split=True if args.split else None,
                     bg=args.bg,
+                    floating=args.floating,
                     open_window=args.open_window,
                     tool=args.tool,
                     scene=args.scene,
                     diff_base=args.diff_base,
                     allow_nested=args.allow_nested,
+                    task_type=args.task_type,
                 )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -1656,7 +1665,8 @@ def main(argv: List[str] = None) -> int:
                     print(f"fleet dispatched: {res['run_id']} (backend={res['backend']}, parent={res['parent_terminal']}, brief={res['brief_path']})")
                     for w in res["workers"]:
                         attach_hint = f" attach={w['attach_cmd']}" if w.get("attach_cmd") else ""
-                        print(f"  - {w['name']:<14} [{w['agent']}:{w['mode']}] terminal={w['terminal']} iso={w['isolation']}{attach_hint} -> {w['report_path']}")
+                        tt_hint = f" type={w['task_type']}" if w.get("task_type") else ""
+                        print(f"  - {w['name']:<14} [{w['agent']}:{w['mode']}] terminal={w['terminal']} iso={w['isolation']}{tt_hint}{attach_hint} -> {w['report_path']}")
             elif args.fleet_cmd == "wait":
                 res = fm.wait(proj, args.run_id, any_worker=args.any_worker, timeout=args.timeout)
                 if args.json:

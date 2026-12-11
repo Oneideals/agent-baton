@@ -223,8 +223,16 @@ baton fleet collect --diff fix-pi
 baton fleet send audit "redteam 指出第 88 行先解锁后写状态，请核实" --followup --wait
 baton fleet apply --pick fix-pi       # 应用前预检符号链接越界与冲突，并保留 pre-apply 备份
 baton fleet clean                     # 清理后台进程与沙盒（--purge 连带删除详单）
+# 5. 浮窗实时查询（已知任务类别推荐显式 --task-type）
+baton fleet dispatch --float --backend hc --task-type lookup \
+  --goal "查询今日北京天气" \
+  --worker "wx:codex:ro:查询今天北京天气、实时气温并附来源 URL 与查询时间"
 ```
 
+> **任务类型说明（`--task-type`，默认 `auto`）**：支持 `auto`、`lookup`、`research`、`review`、`implement`、`plan`、`general`。`auto` 为每个 worker 独立走**本地保守规则**（非语义智能、不保证完美）：显式 `--task-type` > 已知 `--scene`（`plan`→`plan`、`review`/`critique`→`review`、`implement`→`implement`；`ask` 与自定义场景继续按任务文本推断）> 明确中英文任务词 > `:rw:` 兜底 `implement`、`:ro:` 兜底 `general`。**已知任务类别时推荐显式传 `--task-type`**，含糊任务使用 `general` 兜底或显式指定；`--task-type` 仅调整提示词与 `brief.md` 自动上下文（全 `lookup` 且无 `--scene` 时跳过 `git_facts` 与项目 `recall`），**不授予读写/执行权限，也不改变 `--scene` 权限与任务合同**。
+>
+> **显示模式说明（`dispatch`）**：默认（或 `--split`）在当前 Herdr / `tmux` 标签页内同页分屏；`--bg` 仅在后台 PTY 运行而不打开可见窗格；`--float` 仅支持本地 `hc` 后端且 Herdr UI 已运行时，在全部 worker 就绪并投递初始任务后仅对首个 worker 调用一次 `terminal.peek` 弹出悬浮窗（不触发分屏，条件不满足或与 `--bg`/`--split`/`--open`/`--on` 冲突时直接报错，不静默降级）。
+>
 > **沙盒可靠性保障**：`_run_sandbox_git_diff` 使用 `git read-tree <baseline_sha>` 构建零 stat-cache 临时索引，彻底避免相同字节长度原地修改在跨整数秒边界触发 Git `racy-git` 静默漏检；`:ro:` 成员在 `collect` 时校验工作区防脏改；`dispatch` 中途任一环节失败自动回滚已启动进程、sandbox 与 worktree。
 
 ---
@@ -399,7 +407,7 @@ baton fleet member <name> <kind> [--model M] [--effort E] [--env-file PATH] [--s
 baton fleet models <member> [--json]
 baton fleet set <scene> [--order A,B] [--member M] [--model MOD] [--effort E] [--json]
 baton fleet ask "<task>" [--project 路径] [--scene <id>] [--to <member>] [--me <member>] [--resume <member:sid>] [--diff <base>] [--model M] [--effort E] [--allow-dirty] [--force] [--allow-nested] [--json]
-baton fleet dispatch [--project 路径] --goal '...' --worker '<cli>:<ro|rw>:<task>' [--context-file path[:lines]] [--note '...'] [--isolation auto|cow|worktree] [--backend auto|hc|tmux|pty] [--on <machine>] [--split] [--bg] [--open] [--scene <scene>] [--diff <base>] [--allow-nested] [--json]
+baton fleet dispatch [--project 路径] --goal '...' --worker '<cli>:<ro|rw>:<task>' [--context-file path[:lines]] [--note '...'] [--isolation auto|cow|worktree] [--backend auto|hc|tmux|pty] [--on <machine>] [--split] [--bg] [--float] [--open] [--scene <scene>] [--task-type auto|lookup|research|review|implement|plan|general] [--diff <base>] [--allow-nested] [--json]
 baton fleet wait [run_id] [--project 路径] [--any] [--timeout 300] [--json]
 baton fleet collect [run_id] [--project 路径] [--full <worker|all>] [--diff <worker|all>] [--json]
 baton fleet send <worker> "<prompt>" [--project 路径] [--run-id <id>] [--wait] [--followup] [--force] [--timeout 180] [--json]

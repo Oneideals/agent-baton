@@ -17,9 +17,19 @@ Run `baton fleet show` first whenever you need the live list of installed CLIs/A
    - Register custom CLI/ACP models via `baton fleet member <name> <kind> [--env-file <path>] -- <cmd...>` and inspect options with `baton fleet models <member>`.
 
 2. **Parallel multi-model fan-out / competing `:rw:` patches (interactive PTY):**
-   - `baton fleet dispatch --goal "<goal>" [--scene <scene>] [--context-file path:lines] --worker "<name>:<cli>:<ro|rw>:<task>" ...`
+   - `baton fleet dispatch --goal "<goal>" [--scene <scene>] [--task-type auto|lookup|research|review|implement|plan|general] [--context-file path:lines] --worker "<name>:<cli>:<ro|rw>:<task>" ...`
+   - **Task types (`--task-type`, default `auto`):**
+     - `auto` classifies each worker independently (supporting mixed fleets) using **local conservative rules** (not semantic AI, not guaranteed perfect): explicit `--task-type` > known `--scene` (`plan`->`plan`, `review`/`critique`->`review`, `implement`->`implement`; `ask` and custom scenes continue to task inference) > explicit CN/EN task cues > `:rw:`->`implement`, `:ro:`->`general`.
+     - **Prefer explicit `--task-type` whenever the task category is known**; leave ambiguous queries to `general` or specify `--task-type` explicitly. `--task-type` only adapts prompt guidance and `brief.md` auto-context (all-`lookup` without `--scene` skips `git_facts` and project `recall`) — it never grants permissions or alters `--scene` contracts.
+     - Weather lookup example: `baton fleet dispatch --float --backend hc --task-type lookup --goal "查询今日北京天气" --worker "wx:codex:ro:查询今天北京天气、实时气温并附来源 URL 与查询时间"`
+   - **Display modes for `dispatch`:**
+     - **Default (same-tab splits):** splits panes in the current Herdr/`tmux` tab (or explicit `--split`).
+     - **Background (`--bg`):** keeps workers in hidden background PTYs without visible panes or tabs.
+     - **Floating window (`--float` / 浮窗 / 悬浮窗口):** when the user asks for 浮窗 or 悬浮窗口, run `baton fleet dispatch --float --backend hc --goal "<goal>" --worker "<name>:<cli>:<ro|rw>:<task>" ...`. It boots all workers in the background and calls `terminal.peek` **once** for the first worker after all bootstrap and initial-task deliveries complete. **Never** run default split `dispatch` followed by `terminal.peek`.
+     - Switch the preview to another worker with `herdr-app do terminal.peek '{"terminal":"<addr>"}'`. Closing the preview leaves its background worker running. Use `herdr-app do terminal.park '{"terminal":"<addr>"}'` only to remove an existing split/tab pane while keeping its worker running; a float-only worker already has no pane.
+     - `--float` only works with local `hc` and an already running Herdr UI (and conflicts with `--bg`, `--split`, `--open`, `--on`). If Herdr UI or another prerequisite is missing, explain the unmet prerequisite to the user — **never** silently degrade to splits or background.
    - Wait without hand-written `sleep` loops: `baton fleet wait --timeout 300`
    - Gather summaries & RO tamper-check report: `baton fleet collect [--full <w>] [--diff <w>]`
    - Follow up / steer warm PTY: `baton fleet send <worker> "<msg>" [--followup] [--wait]`; live attach: `baton fleet attach <worker>`
    - Apply winning `:rw:` patch (never auto-commits): `baton fleet apply --pick <worker>`
-   - Cleanup: keep visible Herdr/`tmux` panes open for user inspection unless asked to close; tear down `--bg` / finished `:rw:` sandboxes with `baton fleet clean`.
+   - Cleanup: preserve visible panes (splits and floating windows) for user inspection; **never** use `pane.close` to clean up running workers (use `terminal.park` to return a worker to background). Tear down `--bg` / finished `:rw:` sandboxes with `baton fleet clean`.

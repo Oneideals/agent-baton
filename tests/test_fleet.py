@@ -28,7 +28,7 @@ def save():
 
 def run_sim_worker(t, msg):
     t["prompt"] = msg
-    m = re.search(r"Write your full detailed report.*?to:\\s*`([^`]+)`", msg, re.S)
+    m = re.search(r"(?:Write the result report(?: .*?)?to|Write your full detailed report.*?to|Report file):\\s*`([^`]+)`", msg, re.S)
     if m:
         rpath = pathlib.Path(m.group(1))
         rpath.parent.mkdir(parents=True, exist_ok=True)
@@ -144,7 +144,7 @@ elif cmd == "send":
     msg = args[-1]
     state["sent"].append({"target": target, "message": msg})
     t = state["terms"].get(target)
-    if t and "Write your full detailed report" in msg:
+    if t and ("Write the result report to:" in msg or "Report file:" in msg or "Write your full detailed report" in msg):
         run_sim_worker(t, msg)
     save()
     print(json.dumps({"ok": True, "terminal": target}))
@@ -944,7 +944,7 @@ def read_prompt_line():
             return "".join(buf)
         buf.append(ch)
         joined = "".join(buf)
-        if "BATON_FOLLOWUP" in joined or ("Write your full detailed report" in joined and ("done.json" in joined or "brief.md" in joined)):
+        if "BATON_FOLLOWUP" in joined or (("Write the result report to:" in joined or "Report file:" in joined or "Write your full detailed report" in joined) and ("done.json" in joined or "brief.md" in joined)):
             # Drain short burst if multi-line
             if ch.endswith("\\n"):
                 if "BATON_FOLLOWUP" in joined or joined.rstrip().endswith("'") or joined.rstrip().endswith('"') or "done" in ch:
@@ -1489,6 +1489,7 @@ while True:
         )
         self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
         mf = json.loads(disp.stdout)
+        self.assertTrue(mf["workers"][0]["first_message"]["sent"], mf["workers"][0]["first_message"])
 
         master_fd, slave_fd = pty.openpty()
         try:
@@ -1513,8 +1514,11 @@ while True:
                             return buf
                 return buf
 
-            screen_out = read_until(b"READY_FOR_ATTACH>")
-            self.assertIn(b"READY_FOR_ATTACH>", screen_out)
+            # The startup banner can scroll out of the retained screen. Wait
+            # for the final prompt line, not any early echo of a partial write.
+            prompt_end = b"ATTACH_ECHO:Always keep your written report and full final response; never bypass sandboxes or permissions."
+            screen_out = read_until(prompt_end)
+            self.assertIn(prompt_end, screen_out)
 
             os.write(master_fd, b"hello_from_user\r")
             echoed = read_until(b"ATTACH_ECHO:hello_from_user")
@@ -1536,6 +1540,60 @@ while True:
         c_res = json.loads(self._cli("fleet", "collect", "--full", "term", "--json").stdout)
         self.assertIn("ATTACH_ECHO:still_alive_after_detach", c_res["workers"][0]["summary"])
         self._cli("fleet", "clean", "--purge", "--json")
+
+    def test_pty_canonical_echo_long_prompt_is_complete_once(self):
+        import re, time
+        omp = self.stub_bin / "omp"
+        omp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stdout.write('\\nREADY_FOR_ATTACH> '); sys.stdout.flush()\n"
+            "for ln in sys.stdin:\n"
+            "    s = ln.strip()\n"
+            "    if s:\n"
+            "        sys.stdout.write(f'LONG_ECHO:{s}\\n'); sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        omp.chmod(0o755)
+        # Many short lines exceed PTY queue capacity without exceeding the
+        # canonical line limit. Default canonical/ECHO termios stay untouched.
+        task_lines = [f"CANONICAL_LINE_{i:03d}:" + "X" * 80 for i in range(50)]
+        task = "\n".join(task_lines)
+        self.assertGreater(len(task.encode("utf-8")), 4096)
+        try:
+            disp = self._cli(
+                "fleet", "dispatch", "--backend", "pty",
+                "--goal", "Complete long canonical input without duplicate delivery",
+                "--worker", f"long:omp:ro:{task}", "--json",
+            )
+            self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+            worker = json.loads(disp.stdout)["workers"][0]
+            self.assertTrue(worker["first_message"]["sent"], worker["first_message"])
+            log_path = pathlib.Path(worker["log_path"])
+
+            def read_echoes_until(expected: str) -> list[str]:
+                deadline = time.monotonic() + 5.0
+                while True:
+                    # Kernel input echo and application output share a stream;
+                    # an application tag can follow a partial kernel echo line.
+                    echoes = re.findall(r"LONG_ECHO:[^\r\n]*", log_path.read_text("utf-8"))
+                    if expected in echoes or time.monotonic() >= deadline:
+                        return echoes
+                    time.sleep(0.02)
+
+            prompt_end = "LONG_ECHO:Always keep your written report and full final response; never bypass sandboxes or permissions."
+            echoes = read_echoes_until(prompt_end)
+            self.assertIn(prompt_end, echoes)
+            self.assertEqual(sum(line.startswith("LONG_ECHO:[Baton Fleet Run ") for line in echoes), 1)
+            self.assertEqual([line for line in echoes if line.startswith("LONG_ECHO:CANONICAL_LINE_")],
+                             ["LONG_ECHO:" + line for line in task_lines])
+
+            sent = self._cli("fleet", "send", "long", "CANONICAL_FOLLOWUP", "--json")
+            self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
+            echoes = read_echoes_until("LONG_ECHO:CANONICAL_FOLLOWUP")
+            self.assertEqual(echoes.count("LONG_ECHO:CANONICAL_FOLLOWUP"), 1)
+        finally:
+            self._cli("fleet", "clean", "--purge", "--json")
 
     def test_pty_blocked_and_mid_dispatch_rollback(self):
         from unittest import mock
@@ -1788,28 +1846,35 @@ while True:
         self.assertTrue(pathlib.Path(mf_home["brief_path"]).is_relative_to(self.home / ".agent-baton" / "non-git-fleets"))
         self._cli("fleet", "clean", "--project", str(self.home), "--purge", "--json")
 
-    def test_herdr_a1_visible_tab_split_by_default_bg_opt_out_and_fallback(self):
-        fake_hc = self.home / "fake_hc_herdr.py"
+    def _make_fake_herdr_harness(self, suffix: str = "herdr"):
+        fake_hc = self.home / f"fake_hc_{suffix}.py"
         fake_hc.write_text(FAKE_HC_SCRIPT, encoding="utf-8")
         fake_hc.chmod(0o755)
-        hc_state_file = self.home / "hc_state_herdr.json"
-        tpl_dir = self.home / "hc_tpl_herdr"
+        hc_state_file = self.home / f"hc_state_{suffix}.json"
+        tpl_dir = self.home / f"hc_tpl_{suffix}"
         tpl_dir.mkdir(exist_ok=True)
-        fake_herdr = self.home / "fake_herdr_app.py"
-        herdr_state = self.home / "herdr_state.json"
+        fake_herdr = self.home / f"fake_herdr_app_{suffix}.py"
+        herdr_state = self.home / f"herdr_state_{suffix}.json"
         fake_herdr.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, pathlib, sys\n"
             "st_path = pathlib.Path(os.environ['FAKE_HERDR_STATE'])\n"
             "hc_path = pathlib.Path(os.environ['FAKE_HC_STATE'])\n"
-            "st = json.loads(st_path.read_text('utf-8')) if st_path.exists() else {'calls': [], 'fail_keep': False, 'active_space': 'sp_main', 'active_tab': 'tb_main'}\n"
+            "st = json.loads(st_path.read_text('utf-8')) if st_path.exists() else {\n"
+            "    'calls': [], 'fail_keep': False, 'fail_status': False, 'fail_peek': False,\n"
+            "    'active_space': 'sp_main', 'active_tab': 'tb_main',\n"
+            "}\n"
             "args = sys.argv[1:]\n"
-            "st['calls'].append(args)\n"
-            "st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
+            "st.setdefault('calls', []).append(args)\n"
             "if args == ['status']:\n"
+            "    st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
+            "    if st.get('fail_status'):\n"
+            "        print(json.dumps({'error': 'herdr ui not running'}))\n"
+            "        sys.exit(1)\n"
             "    print(json.dumps({'space': st['active_space'], 'tab': st['active_tab'], 'focused_pane': 'p_main', 'agent': 't_caller'}))\n"
             "    sys.exit(0)\n"
             "if args == ['ls']:\n"
+            "    st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
             "    hc = json.loads(hc_path.read_text('utf-8')) if hc_path.exists() else {'terms': {}}\n"
             "    tabs = [{'id': st['active_tab'], 'name': '1', 'active': True, 'terminals': [{'terminal': 't_caller', 'pane': 'p_main'}]}]\n"
             "    for addr, info in hc.get('terms', {}).items():\n"
@@ -1818,6 +1883,16 @@ while True:
             "            tabs.append({'id': tb_id, 'name': 'fleet', 'active': False, 'terminals': [{'terminal': addr, 'pane': f'p_{addr}'}]})\n"
             "    print(json.dumps({'spaces': [{'id': st['active_space'], 'name': 'repo', 'folder': os.getcwd(), 'active': True, 'tabs': tabs}]}))\n"
             "    sys.exit(0)\n"
+            "if args[:2] == ['do', 'terminal.peek']:\n"
+            "    hc = json.loads(hc_path.read_text('utf-8')) if hc_path.exists() else {'sent': []}\n"
+            "    st['peek_saw_sent'] = [s.get('target') for s in hc.get('sent', [])]\n"
+            "    st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
+            "    if st.get('fail_peek'):\n"
+            "        print(json.dumps({'error': 'peek unavailable'}))\n"
+            "        sys.exit(1)\n"
+            "    print(json.dumps({'ok': True}))\n"
+            "    sys.exit(0)\n"
+            "st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
             "if args[:2] == ['do', 'terminal.keep'] and st.get('fail_keep'):\n"
             "    print(json.dumps({'error': 'cannot keep headless child'}))\n"
             "    sys.exit(1)\n"
@@ -1832,6 +1907,10 @@ while True:
             "BATON_HERDR_APP_BIN": str(fake_herdr),
             "FAKE_HERDR_STATE": str(herdr_state),
         }
+        return hc_state_file, herdr_state, env_herdr
+
+    def test_herdr_a1_visible_tab_split_by_default_bg_opt_out_and_fallback(self):
+        hc_state_file, herdr_state, env_herdr = self._make_fake_herdr_harness("herdr")
 
         # 1) Default: workers split in the caller's current tab, main conversation pane = cell 0.
         #    No dedicated tab (no tab.rename/tab.select), no herdr.tab label; 3 workers -> 4 cells
@@ -1846,9 +1925,13 @@ while True:
             extra_env=env_herdr,
         )
         self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf_default = json.loads(disp.stdout)
+        self.assertEqual(mf_default["display_mode"], "split")
+        self.assertTrue(mf_default["visible"])
+        self.assertNotIn("peek_terminal", mf_default)
         hc_st = json.loads(hc_state_file.read_text("utf-8"))
         hs_st = json.loads(herdr_state.read_text("utf-8"))
-        t_addrs = [w["terminal"] for w in json.loads(disp.stdout)["workers"]]
+        t_addrs = [w["terminal"] for w in mf_default["workers"]]
         for addr in t_addrs:
             labels = hc_st["terms"][addr].get("labels", {})
             self.assertNotIn("herdr.tab", labels, "must not create a dedicated fleet tab")
@@ -1875,8 +1958,12 @@ while True:
             extra_env=env_herdr,
         )
         self.assertEqual(disp_bg.returncode, 0, disp_bg.stdout + disp_bg.stderr)
+        mf_bg = json.loads(disp_bg.stdout)
+        self.assertEqual(mf_bg["display_mode"], "background")
+        self.assertFalse(mf_bg["visible"])
+        self.assertNotIn("peek_terminal", mf_bg)
         hc_bg = json.loads(hc_state_file.read_text("utf-8"))
-        for w in json.loads(disp_bg.stdout)["workers"]:
+        for w in mf_bg["workers"]:
             labels = hc_bg["terms"][w["terminal"]].get("labels", {})
             self.assertNotIn("herdr.space", labels)
             self.assertNotIn("herdr.tab", labels)
@@ -1897,9 +1984,13 @@ while True:
             extra_env=env_herdr,
         )
         self.assertEqual(disp_sp.returncode, 0, disp_sp.stdout + disp_sp.stderr)
+        mf_sp = json.loads(disp_sp.stdout)
+        self.assertEqual(mf_sp["display_mode"], "split")
+        self.assertTrue(mf_sp["visible"])
+        self.assertNotIn("peek_terminal", mf_sp)
         hc_sp = json.loads(hc_state_file.read_text("utf-8"))
         hs_sp = json.loads(herdr_state.read_text("utf-8"))
-        sp_addrs = [w["terminal"] for w in json.loads(disp_sp.stdout)["workers"]]
+        sp_addrs = [w["terminal"] for w in mf_sp["workers"]]
         self.assertNotIn("herdr.tab", hc_sp["terms"][sp_addrs[0]].get("labels", {}))
         sp_keep = [(c[1], json.loads(c[2])) for c in hs_sp["calls"] if c[:2] == ["do", "terminal.keep"]]
         self.assertEqual(
@@ -1924,6 +2015,259 @@ while True:
         self.assertEqual(hc_fb["terms"][w2_addr]["labels"].get("herdr.space"), "sp_main")
         self.assertTrue(hc_fb["terms"][w2_addr].get("keep"))
         self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+
+    def test_herdr_float_dispatch_peeks_once_after_delivery_and_sets_manifest(self):
+        hc_state_file, herdr_state, env_herdr = self._make_fake_herdr_harness("float_ok")
+        disp = self._cli(
+            "fleet", "dispatch", "--float", "--backend", "hc",
+            "--goal", "Float two workers test",
+            "--worker", "w1:codex:ro:scan 1",
+            "--worker", "w2:agy:ro:scan 2",
+            "--json",
+            extra_env=env_herdr,
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf = json.loads(disp.stdout)
+        self.assertEqual(mf["backend"], "hc")
+        self.assertEqual(mf["display_mode"], "float")
+        self.assertFalse(mf["visible"])
+        self.assertEqual(len(mf["workers"]), 2)
+        w1_addr, w2_addr = mf["workers"][0]["terminal"], mf["workers"][1]["terminal"]
+        self.assertEqual(mf["peek_terminal"], w1_addr)
+        self.assertNotIn("herdr_tab", mf)
+
+        saved_mf = json.loads((self.repo / ".agent-baton" / "fleets" / mf["run_id"] / "manifest.json").read_text("utf-8"))
+        self.assertEqual(saved_mf["display_mode"], "float")
+        self.assertEqual(saved_mf["peek_terminal"], w1_addr)
+        self.assertFalse(saved_mf["visible"])
+
+        hc_st = json.loads(hc_state_file.read_text("utf-8"))
+        for w, addr in zip(mf["workers"], (w1_addr, w2_addr)):
+            self.assertTrue(w["first_message"]["sent"], w["first_message"])
+            self.assertEqual(hc_st["terms"][addr]["state"], "live")
+            self.assertNotIn("keep", hc_st["terms"][addr])
+            labels = hc_st["terms"][addr].get("labels", {})
+            self.assertNotIn("herdr.space", labels)
+            self.assertNotIn("herdr.tab", labels)
+        self.assertEqual([s["target"] for s in hc_st["sent"]], [w1_addr, w2_addr])
+        self.assertFalse(any(c and c[0] in ("keep", "label") for c in hc_st["cmds"]), hc_st["cmds"])
+
+        hs_st = json.loads(herdr_state.read_text("utf-8"))
+        do_calls = [c for c in hs_st["calls"] if c and c[0] == "do"]
+        self.assertEqual(len(do_calls), 1, f"expected exactly one terminal.peek do call: {do_calls}")
+        self.assertEqual(do_calls[0][1], "terminal.peek")
+        self.assertEqual(json.loads(do_calls[0][2]), {"terminal": w1_addr})
+        self.assertEqual(hs_st.get("peek_saw_sent"), [w1_addr, w2_addr])
+        forbidden_ops = {"terminal.keep", "pane.split", "tab.new", "tab.rename", "tab.select", "pane.focus", "pane.resize"}
+        self.assertFalse(any(c[1] in forbidden_ops for c in do_calls), do_calls)
+        self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+
+    def test_herdr_float_delivery_failure_rolls_back_before_peek(self):
+        from unittest import mock
+        hc_state_file, herdr_state, env_herdr = self._make_fake_herdr_harness("float_delivery_fail")
+        def fail_delivery(backend, items):
+            for index, (worker, _) in enumerate(items):
+                worker["first_message"] = ({"sent": True} if index == 0 else
+                                           {"sent": False, "reason": "worker authentication timeout"})
+        with mock.patch.dict(os.environ, dict(self.env, **env_herdr), clear=True), \
+                mock.patch.object(bf.FleetManager, "_bootstrap_and_deliver", side_effect=fail_delivery), \
+                mock.patch.object(bf.HcBackend, "peek_ui") as peek:
+            fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+            with self.assertRaisesRegex(RuntimeError, "initial delivery to every worker"):
+                fm.dispatch(self.repo, backend="hc", floating=True, goal="delivery failure",
+                            worker_specs=["w1:agy:ro:scan", "w2:agy:ro:review"])
+            peek.assert_not_called()
+        self.assertEqual(json.loads(hc_state_file.read_text("utf-8"))["terms"], {})
+        calls = json.loads(herdr_state.read_text("utf-8"))["calls"]
+        self.assertFalse(any(call and call[0] == "do" for call in calls))
+        self.assertEqual(list((self.repo / ".agent-baton/fleets").glob("fl-*")), [])
+
+    def test_herdr_float_rejects_conflicts_and_non_hc_backends_before_startup(self):
+        from unittest import mock
+        hc_state_file, _, env_herdr = self._make_fake_herdr_harness("float_conflicts")
+        fleets_dir = self.repo / ".agent-baton" / "fleets"
+        merged_env = dict(self.env, **env_herdr)
+
+        with mock.patch.dict(os.environ, merged_env, clear=True):
+            fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+            for bad_kwargs in (
+                {"bg": True},
+                {"split": True},
+                {"open_window": True},
+                {"machine": "gpu-box"},
+                {"backend": "tmux"},
+                {"backend": "pty"},
+            ):
+                with self.subTest(bad_kwargs=bad_kwargs):
+                    with self.assertRaises(ValueError):
+                        fm.dispatch(
+                            self.repo,
+                            goal="float conflict check",
+                            worker_specs=["w1:codex:ro:scan"],
+                            floating=True,
+                            **bad_kwargs,
+                        )
+                    self.assertFalse(hc_state_file.exists())
+                    self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+
+        # Auto-resolved non-hc backend must fail explicitly before worker startup
+        no_hc_env = dict(self.env, BATON_HC_BIN="", PATH=f"{self.stub_bin}:/usr/bin:/bin")
+        with mock.patch.dict(os.environ, no_hc_env, clear=True):
+            fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+            with self.assertRaises(ValueError):
+                fm.dispatch(
+                    self.repo,
+                    goal="float auto non-hc check",
+                    worker_specs=["w1:codex:ro:scan"],
+                    floating=True,
+                )
+            self.assertFalse(hc_state_file.exists())
+            self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+
+        for cli_flags in (
+            ["--float", "--bg"],
+            ["--float", "--split"],
+            ["--float", "--open"],
+            ["--float", "--on", "gpu-box"],
+            ["--float", "--backend", "tmux"],
+            ["--float", "--backend", "pty"],
+        ):
+            with self.subTest(cli_flags=cli_flags):
+                res = self._cli(
+                    "fleet", "dispatch", *cli_flags,
+                    "--goal", "cli conflict", "--worker", "w1:codex:ro:scan", "--json",
+                    extra_env=env_herdr,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(hc_state_file.exists())
+                self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+
+    def test_herdr_float_missing_ui_fails_without_leakage(self):
+        hc_state_file, herdr_state, env_herdr = self._make_fake_herdr_harness("float_no_ui")
+        fleets_dir = self.repo / ".agent-baton" / "fleets"
+
+        # 1) Missing herdr-app binary
+        env_no_bin = dict(env_herdr, BATON_HERDR_APP_BIN="")
+        res_nobin = self._cli(
+            "fleet", "dispatch", "--float", "--backend", "hc",
+            "--goal", "missing herdr bin", "--worker", "w1:codex:ro:scan", "--json",
+            extra_env=env_no_bin,
+        )
+        self.assertNotEqual(res_nobin.returncode, 0)
+        self.assertFalse(hc_state_file.exists())
+        self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+        self.assertFalse((fleets_dir / "latest").exists())
+
+        # 2) herdr-app status fails (Herdr UI not running)
+        herdr_state.write_text(json.dumps({
+            "calls": [], "fail_status": True, "active_space": "sp_main", "active_tab": "tb_main",
+        }), "utf-8")
+        res_down = self._cli(
+            "fleet", "dispatch", "--float", "--backend", "hc",
+            "--goal", "herdr status down", "--worker", "w1:codex:ro:scan", "--json",
+            extra_env=env_herdr,
+        )
+        self.assertNotEqual(res_down.returncode, 0)
+        self.assertFalse(hc_state_file.exists())
+        self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+        self.assertFalse((fleets_dir / "latest").exists())
+        hs_st = json.loads(herdr_state.read_text("utf-8"))
+        self.assertEqual([c for c in hs_st["calls"] if c and c[0] == "do"], [])
+
+    def test_herdr_float_peek_error_rolls_back_without_fallback(self):
+        hc_state_file, herdr_state, env_herdr = self._make_fake_herdr_harness("float_peek_fail")
+        fleets_dir = self.repo / ".agent-baton" / "fleets"
+        herdr_state.write_text(json.dumps({
+            "calls": [], "fail_peek": True, "active_space": "sp_main", "active_tab": "tb_main",
+        }), "utf-8")
+
+        res = self._cli(
+            "fleet", "dispatch", "--float", "--backend", "hc",
+            "--goal", "peek fail rollback",
+            "--worker", "w1:codex:ro:scan 1",
+            "--worker", "w2:pi:rw:fix 2",
+            "--json",
+            extra_env=env_herdr,
+        )
+        self.assertNotEqual(res.returncode, 0)
+
+        hc_st = json.loads(hc_state_file.read_text("utf-8"))
+        self.assertEqual(hc_st["terms"], {}, "all started workers and owned coordinator must be rolled back")
+        self.assertFalse(any(c and c[0] in ("keep", "label") for c in hc_st["cmds"]), hc_st["cmds"])
+
+        hs_st = json.loads(herdr_state.read_text("utf-8"))
+        do_calls = [c for c in hs_st["calls"] if c and c[0] == "do"]
+        self.assertEqual(len(do_calls), 1, f"expected single failed terminal.peek without fallback keep/split: {do_calls}")
+        self.assertEqual(do_calls[0][1], "terminal.peek")
+
+        self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+        self.assertFalse((fleets_dir / "latest").exists())
+
+    def test_herdr_float_requires_explicit_peek_success(self):
+        from unittest import mock
+
+        backend = bf.HcBackend()
+        ui_ctx = {"active": True, "herdr_bin": "fake-herdr"}
+        workers = [{"terminal": "t_first"}, {"terminal": "t_second"}]
+        with mock.patch.object(backend, "_herdr_do", return_value=(True, {"ok": True})) as call:
+            self.assertEqual(backend.peek_ui(ui_ctx, workers), "t_first")
+            call.assert_called_once_with("fake-herdr", "terminal.peek", {"terminal": "t_first"})
+
+        for result in (
+            (True, {}),
+            (True, {"raw": "not JSON"}),
+            (True, {"ok": False}),
+            (True, {"ok": True, "error": "peek unavailable"}),
+            (False, {"ok": True}),
+            (True, None),
+            (True, []),
+        ):
+            with self.subTest(result=result):
+                with mock.patch.object(backend, "_herdr_do", return_value=result) as call:
+                    with self.assertRaisesRegex(RuntimeError, "terminal.peek failed"):
+                        backend.peek_ui(ui_ctx, workers)
+                    call.assert_called_once_with("fake-herdr", "terminal.peek", {"terminal": "t_first"})
+
+    def test_cli_dispatch_forwards_floating(self):
+        import contextlib
+        import importlib.machinery
+        import importlib.util
+        import io
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("baton_cli_float_test", str(CLI))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        cli_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli_mod)
+
+        parser = cli_mod.build_parser()
+        parsed_float = parser.parse_args(["fleet", "dispatch", "--goal", "g", "--worker", "w1:codex:ro:t", "--float"])
+        self.assertTrue(parsed_float.floating)
+        parsed_default = parser.parse_args(["fleet", "dispatch", "--goal", "g", "--worker", "w1:codex:ro:t"])
+        self.assertFalse(parsed_default.floating)
+
+        dummy_mf = {
+            "run_id": "fl-cli-test", "backend": "hc", "parent_terminal": "t1",
+            "brief_path": str(self.repo / "brief.md"), "workers": [],
+        }
+        with mock.patch.object(cli_mod, "store", return_value=bf.Store(self.home / ".agent-baton")):
+            with mock.patch.object(cli_mod.FleetManager, "dispatch", return_value=dummy_mf) as m_dispatch:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli_mod.main([
+                        "fleet", "dispatch", "--project", str(self.repo),
+                        "--goal", "cli float forward", "--worker", "w1:codex:ro:scan", "--float", "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertTrue(m_dispatch.call_args.kwargs["floating"])
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc2 = cli_mod.main([
+                        "fleet", "dispatch", "--project", str(self.repo),
+                        "--goal", "cli default forward", "--worker", "w1:codex:ro:scan", "--json",
+                    ])
+                self.assertEqual(rc2, 0)
+                self.assertFalse(m_dispatch.call_args.kwargs["floating"])
 
     def test_tmux_default_visible_in_tmux_and_bg_opt_out(self):
         from unittest import mock
@@ -2177,6 +2521,32 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": str(self.home / "no_such_bin")}):
             self.assertFalse(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4"))
 
+    def test_verify_codex_ro_profile_uses_project_configuration_and_scrubbed_env(self) -> None:
+        from unittest import mock
+        wdir = self.home / "workers"
+        wdir.mkdir()
+        fake_bin = self.home / "project_codex_bin"
+        fake_bin.mkdir()
+        fake = fake_bin / "codex"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys\n"
+            "assert 'CODEX_SANDBOX' not in os.environ\n"
+            "open(sys.argv[-2], 'w').write('PONG')\n"
+            "if pathlib.Path('.codex/config.toml').is_file():\n"
+            "    assert pathlib.Path(sys.argv[-1]).is_relative_to(pathlib.Path.cwd())\n"
+            "    open(sys.argv[-1], 'w').write('X')\n", encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        (self.repo / ".codex").mkdir()
+        (self.repo / ".codex/config.toml").write_text("# project-local permissions\n", "utf-8")
+        before = set(self.repo.iterdir())
+        with mock.patch.dict(os.environ, {"PATH": str(fake_bin), "CODEX_SANDBOX": "inherited"}):
+            self.assertTrue(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4"))
+            self.assertFalse(bf.verify_codex_ro_profile((wdir,), "a1b2c3d4", working_dir=self.repo))
+        self.assertEqual(set(self.repo.iterdir()), before)
+        self.assertEqual(list(wdir.iterdir()), [])
+
     def test_dispatch_codex_ro_report_writable_follows_verification(self) -> None:
         from unittest import mock
 
@@ -2192,6 +2562,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
                 mf = fm.dispatch(self.repo, goal="profile", worker_specs=["a:codex:ro:inspect", "b:agy:ro:review"])
             self.assertEqual(mf["codex_ro_profile"], "enabled")
             self.assertEqual(verified.call_count, 1)
+            self.assertEqual(verified.call_args.kwargs["working_dir"], self.repo)
             workers_dir, token = verified.call_args[0][0][0], verified.call_args[0][1]
             by_name = {w["name"]: w for w in mf["workers"]}
             self.assertTrue(by_name["a"]["report_writable"])
@@ -2573,6 +2944,484 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         changed = bf._diff_workspace_snapshots(retargeted, fm._workspace_snapshot(self.repo, is_git=True))
         self.assertFalse(changed["clean"])
         self.assertIn("link", changed["further_modified"])
+
+
+class FleetTaskTypeTests(unittest.TestCase):
+    """Layered tests for --task-type classification, prompts, briefs, and CLI forwarding."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-task-type-")
+        self.home = pathlib.Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+        self.fake_hc = self.home / "fake_hc.py"
+        self.fake_hc.write_text(FAKE_HC_SCRIPT, encoding="utf-8")
+        self.fake_hc.chmod(0o755)
+        self.hc_state = self.home / "hc_state.json"
+        self.templates_dir = self.home / "hc_templates"
+        self.templates_dir.mkdir(parents=True, exist_ok=True)
+
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            AGENT_BATON_HOME=str(self.home / ".agent-baton"),
+            BATON_HC_BIN=str(self.fake_hc),
+            BATON_HC_TEMPLATES_DIR=str(self.templates_dir),
+            FAKE_HC_STATE=str(self.hc_state),
+            BATON_TEST="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+        )
+        for k in ("BATON_FLEET_WORKER", "AGENT_CAST_ACTIVE", "HC_TERMINAL_ID", "TMUX"):
+            self.env.pop(k, None)
+
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "t@t.t")
+        self._git("config", "user.name", "Tester")
+        (self.repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        (self.repo / ".gitignore").write_text(".agent-baton/\nPROGRESS.md\n", encoding="utf-8")
+        self._git("add", "app.py", ".gitignore")
+        self._git("commit", "-qm", "init")
+        subprocess.run([str(CLI), "init", str(self.repo)], env=self.env, check=True, capture_output=True)
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            env=self.env, check=True, capture_output=True, text=True,
+        )
+
+    def _cli(self, *args: str, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], cwd=self.repo, env=env, capture_output=True, text=True)
+
+    def test_resolve_worker_task_type_rules_boundaries_and_precedence(self) -> None:
+        # 1) Explicit CN/EN cues across all 5 inferable categories
+        cases = [
+            ("查询今天北京天气和气温", "ro", None, "lookup"),
+            ("查一下美元兑人民币汇率", "ro", None, "lookup"),
+            ("查看黄金实时价格", "ro", None, "lookup"),
+            ("Check today's weather in Tokyo", "ro", None, "lookup"),
+            ("Inspect U.S. weather forecast", "ro", None, "lookup"),
+            ("这个问题比较奇怪，天气和气温都看看", "ro", None, "lookup"),
+            ("Get current USD/CNY exchange rate", "ro", None, "lookup"),
+            ("Check live BTC price", "ro", None, "lookup"),
+            ("调研并对比 SQLite 和 DuckDB", "ro", None, "research"),
+            ("比较两种缓存方案的优缺点", "ro", None, "research"),
+            ("Research local vector indexes", "ro", None, "research"),
+            ("Compare React and Vue trade-offs", "ro", None, "research"),
+            ("Compare deployment plans", "ro", None, "research"),
+            ("比较两种设计方案", "ro", None, "research"),
+            ("Write a literature review of memory systems", "ro", None, "research"),
+            ("Please conduct a systematic review of storage engines", "ro", None, "research"),
+            ("请对 auth.py 做代码评审", "ro", None, "review"),
+            ("审阅并审查本次改动", "ro", None, "review"),
+            ("Review app.py for edge cases", "ro", None, "review"),
+            ("Audit fleet permissions", "ro", None, "review"),
+            ("请review这段代码", "ro", None, "review"),
+            ("实现互斥锁并补齐单测", "ro", None, "implement"),
+            ("修复刷新竞态 bug", "ro", None, "implement"),
+            ("重构 prompt 构建器", "ro", None, "implement"),
+            ("Implement cache invalidation", "ro", None, "implement"),
+            ("Fix token parser bug", "ro", None, "implement"),
+            ("Refactor worker helper", "ro", None, "implement"),
+            ("执行实施计划并修复错误", "ro", None, "implement"),
+            ("制定迁移计划和实施步骤", "ro", None, "plan"),
+            ("规划重构路线图", "ro", None, "plan"),
+            ("Plan the database migration steps", "ro", None, "plan"),
+        ]
+        for task, mode, scene, expected in cases:
+            with self.subTest(task=task):
+                self.assertEqual(
+                    bf.resolve_worker_task_type(task, mode=mode, scene=scene),
+                    expected,
+                )
+
+        # 2) Word-boundary & degree-adverb safeguards (no substring false positives or forced coding)
+        boundary_ro = [
+            "preview the UI layout",
+            "discuss dental implant options",
+            "explain why planets orbit",
+            "check prefix matching",
+            "visit the auditorium",
+            "这个问题比较模糊，先看看怎么处理",
+            "随便聊聊这个话题",
+        ]
+        for task in boundary_ro:
+            with self.subTest(boundary_task=task):
+                self.assertEqual(bf.resolve_worker_task_type(task, mode="ro"), "general")
+
+        # 3) RW fallback vs RO fallback for ambiguous tasks
+        self.assertEqual(bf.resolve_worker_task_type("handle module X", mode="rw"), "implement")
+        self.assertEqual(bf.resolve_worker_task_type("handle module X", mode="ro"), "general")
+
+        # 4) Priority: explicit task_type > known scene > task cues > mode fallback
+        self.assertEqual(
+            bf.resolve_worker_task_type("Review app.py", mode="rw", scene="review", task_type="lookup"),
+            "lookup",
+        )
+        self.assertEqual(bf.resolve_worker_task_type("查询天气", mode="ro", scene="plan"), "plan")
+        self.assertEqual(bf.resolve_worker_task_type("查询天气", mode="ro", scene="review"), "review")
+        self.assertEqual(bf.resolve_worker_task_type("查询天气", mode="ro", scene="critique"), "review")
+        self.assertEqual(bf.resolve_worker_task_type("查询天气", mode="ro", scene="implement"), "implement")
+
+        # `ask` and unknown custom scenes continue to task-feature inference
+        self.assertEqual(bf.resolve_worker_task_type("查询今天北京天气", mode="ro", scene="ask"), "lookup")
+        self.assertEqual(bf.resolve_worker_task_type("Compare A and B", mode="ro", scene="my-custom"), "research")
+        self.assertEqual(bf.resolve_worker_task_type("随便看看", mode="ro", scene="my-custom"), "general")
+
+        # Mixed-intent boundaries
+        self.assertEqual(bf.resolve_worker_task_type("Implement weather lookup API", mode="rw"), "implement")
+        self.assertEqual(bf.resolve_worker_task_type("Review the fix in app.py", mode="ro"), "review")
+        self.assertEqual(bf.resolve_worker_task_type("Plan how to implement auth fix", mode="ro"), "plan")
+        self.assertEqual(bf.resolve_worker_task_type("Implement the plan in docs/plan.md", mode="rw"), "implement")
+
+        # Invalid explicit task_type rejected
+        for bad in ("bogus", "", None):
+            with self.assertRaises(ValueError):
+                bf.resolve_worker_task_type("check", task_type=bad)  # type: ignore[arg-type]
+
+    def test_worker_prompt_guidance_ordering_and_contract_retention(self) -> None:
+        brief_p = self.repo / ".agent-baton" / "fleets" / "fl-1" / "brief.md"
+        rep_p = self.repo / ".agent-baton" / "fleets" / "fl-1" / "workers" / "w1.md"
+        done_p = self.repo / ".agent-baton" / "fleets" / "fl-1" / "workers" / "w1.done.json"
+
+        # 1) Lookup prompt omits coding-only expectations and enforces source/date/no-fabrication rules
+        lookup_prompt = bf.FleetManager._build_worker_prompt(
+            run_id="fl-1",
+            worker={"name": "wx", "agent": "codex", "mode": "ro", "task": "查询北京今日天气", "task_type": "lookup"},
+            brief_path=brief_p,
+            report_path=rep_p,
+            done_path=done_p,
+            parent_addr="t99",
+            working_dir=self.repo,
+            backend_name="hc",
+        )
+        for forbidden in ("file:line", "commands/tests", "tests run", "risks", "findings"):
+            self.assertNotIn(forbidden, lookup_prompt.lower())
+        for required in ("Task Type: lookup", "Task Guidance (lookup)", "URL", "timestamp", "timezone", "conflict", "never fabricate"):
+            self.assertIn(required.lower(), lookup_prompt.lower())
+        self.assertIn("If the assignment forbids file access", lookup_prompt)
+        self.assertIn("do not read the brief", lookup_prompt)
+        self.assertIn("note that no report file was written", lookup_prompt)
+
+        # 2) Unique guidance & strict section ordering across all 6 task types
+        expected_cues = {
+            "lookup": ("Task Guidance (lookup)", "URL"),
+            "research": ("Task Guidance (research)", "dimensions", "limitations"),
+            "review": ("Task Guidance (review)", "trigger conditions", "file:line", "severity", "unconditionally run test"),
+            "implement": ("Task Guidance (implement)", "READ-ONLY active", "proposed changes"),
+            "plan": ("Task Guidance (plan)", "dependencies", "risks/mitigations", "do NOT modify workspace files", "delivery exception"),
+            "general": ("Task Guidance (general)", "neutral, direct, concise", "Do not force a coding-specific"),
+        }
+        for ttype, cues in expected_cues.items():
+            for backend in ("hc", "pty"):
+                for writable in (True, False):
+                    prompt = bf.FleetManager._build_worker_prompt(
+                        run_id="fl-1",
+                        worker={"name": "w1", "agent": "codex", "mode": "ro", "task": f"TASK_BODY_{ttype}", "task_type": ttype},
+                        brief_path=brief_p,
+                        report_path=rep_p,
+                        done_path=done_p,
+                        parent_addr="t99",
+                        working_dir=self.repo,
+                        backend_name=backend,
+                        report_writable=writable,
+                    )
+                    idx_task = prompt.index(f"TASK_BODY_{ttype}")
+                    idx_guidance = prompt.index(f"Task Guidance ({ttype})")
+                    idx_proto = prompt.index("Collaboration & Delivery Protocol")
+                    idx_report = prompt.index(f"Write the result report to: `{rep_p}`")
+                    self.assertLess(idx_task, idx_guidance)
+                    self.assertLess(idx_guidance, idx_proto)
+                    self.assertLess(idx_proto, idx_report)
+                    for cue in cues:
+                        self.assertIn(cue, prompt)
+                    self.assertIn("READ-ONLY MODE", prompt)
+                    self.assertIn("complete business result in your final reply", prompt)
+                    if backend == "hc":
+                        self.assertIn("hc send t99", prompt)
+                        self.assertIn("best-effort", prompt)
+                        self.assertIn("NEVER retry by disabling sandboxes or bypassing permissions", prompt)
+                    else:
+                        self.assertIn(str(done_p), prompt)
+                        self.assertIn('"status": "done"', prompt)
+                    if writable:
+                        self.assertNotIn("cannot write files", prompt)
+                    else:
+                        self.assertIn("cannot write files", prompt)
+
+        # 3) RW implement guidance vs scene exec=false restriction
+        rw_impl = bf.FleetManager._build_worker_prompt(
+            run_id="fl-1",
+            worker={"name": "w2", "agent": "pi", "mode": "rw", "task": "Patch app.py", "task_type": "implement"},
+            brief_path=brief_p,
+            report_path=rep_p,
+            done_path=done_p,
+            parent_addr="t99",
+            working_dir=self.repo / "sbox",
+            backend_name="hc",
+        )
+        self.assertIn("concrete changes made", rw_impl)
+        self.assertNotIn("READ-ONLY active", rw_impl)
+
+        sc_impl = bf.FleetManager._build_worker_prompt(
+            run_id="fl-1",
+            worker={"name": "w2", "agent": "pi", "mode": "ro", "task": "Inspect", "task_type": "implement"},
+            brief_path=brief_p,
+            report_path=rep_p,
+            done_path=done_p,
+            parent_addr="t99",
+            working_dir=self.repo,
+            backend_name="hc",
+            scene_spec={"id": "review", "name": "审改动", "access": "read", "exec": False, "body": "SCENE_BODY"},
+        )
+        self.assertIn("Scene Contract Priority (`review`", sc_impl)
+        self.assertIn("exec=false", sc_impl)
+        self.assertIn("Do NOT run project code, scripts, or tests", sc_impl)
+
+    def test_brief_markdown_skips_git_and_recall_only_when_all_lookup_without_scene(self) -> None:
+        from unittest import mock
+
+        store = bf.Store(self.home / ".agent-baton")
+        store.remember("claude", "repo-rule", "decision", "Keep existing API signature", project=self.repo)
+        fm = bf.FleetManager(store)
+
+        # 1) All-lookup without scene -> skips git_facts & recall, keeps explicit notes/context_files/diff/siblings
+        with mock.patch.object(store, "git_facts", side_effect=AssertionError("must not call git_facts")) as m_gf, \
+             mock.patch.object(store, "recall", side_effect=AssertionError("must not call recall")) as m_rc:
+            brief_lookup = fm._build_brief_markdown(
+                self.repo,
+                "fl-lookup",
+                "Check today's Beijing weather",
+                ["docs/source.txt"],
+                ["Use metric units"],
+                [{"name": "wx", "agent": "codex", "mode": "ro", "task": "Query weather", "task_type": "lookup"}],
+                is_git=True,
+                scene_spec=None,
+                diff_block="diff --git a/x b/x",
+            )
+            m_gf.assert_not_called()
+            m_rc.assert_not_called()
+
+        self.assertIn(str(self.repo), brief_lookup)
+        self.assertIn("fl-lookup", brief_lookup)
+        self.assertIn("Created At", brief_lookup)
+        self.assertIn("Check today's Beijing weather", brief_lookup)
+        self.assertIn("docs/source.txt", brief_lookup)
+        self.assertIn("Use metric units", brief_lookup)
+        self.assertIn("diff --git a/x b/x", brief_lookup)
+        self.assertIn("`type=lookup`", brief_lookup)
+        self.assertNotIn("Active Project Memories", brief_lookup)
+        self.assertNotIn("Git Branch / HEAD", brief_lookup)
+
+        # 2) All-lookup WITH scene -> keeps git_facts, recall, and scene body
+        brief_with_scene = fm._build_brief_markdown(
+            self.repo,
+            "fl-sc",
+            "Check with review scene",
+            [],
+            [],
+            [{"name": "wx", "agent": "codex", "mode": "ro", "task": "Query", "task_type": "lookup"}],
+            is_git=True,
+            scene_spec={"id": "review", "name": "审改动", "access": "read", "write": False, "exec": False, "body": "CUSTOM_SCENE_BODY_MARKER"},
+        )
+        self.assertIn("Active Project Memories", brief_with_scene)
+        self.assertIn("Git Branch / HEAD", brief_with_scene)
+        self.assertIn("CUSTOM_SCENE_BODY_MARKER", brief_with_scene)
+
+        # 3) Mixed fleet (lookup + review) -> keeps git_facts, recall, and per-worker sibling types
+        brief_mixed = fm._build_brief_markdown(
+            self.repo,
+            "fl-mix",
+            "Mixed weather and review",
+            [],
+            ["Must cite sources"],
+            [
+                {"name": "wx", "agent": "codex", "mode": "ro", "task": "Query weather", "task_type": "lookup"},
+                {"name": "rev", "agent": "claude", "mode": "ro", "task": "Review app.py", "task_type": "review"},
+            ],
+            is_git=True,
+            scene_spec=None,
+        )
+        self.assertIn("Active Project Memories", brief_mixed)
+        self.assertIn("Git Branch / HEAD", brief_mixed)
+        self.assertIn("Keep existing API signature", brief_mixed)
+        self.assertIn("`type=lookup`", brief_mixed)
+        self.assertIn("`type=review`", brief_mixed)
+
+    def test_fakehc_cli_dispatch_mixed_weather_lookup_and_code_review(self) -> None:
+        r_mem = self._cli(
+            "remember", "--project", str(self.repo), "--tool", "claude",
+            "--key", "auth-rule", "--category", "decision", "--text", "Never drop token_v2 field",
+        )
+        self.assertEqual(r_mem.returncode, 0, r_mem.stderr)
+
+        disp = self._cli(
+            "fleet", "dispatch",
+            "--goal", "Handle weather check and app.py code review",
+            "--context-file", "app.py:1-2",
+            "--note", "Keep output concise",
+            "--worker", "wx:codex:ro:查询今天北京天气和气温",
+            "--worker", "rev:claude:ro:Review app.py for concurrency bugs",
+            "--json",
+            extra_env={"HC_TERMINAL_ID": "t99"},
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        mf = json.loads(disp.stdout)
+        self.assertEqual(mf["task_type"], "auto")
+        by_name = {w["name"]: w for w in mf["workers"]}
+        self.assertEqual(by_name["wx"]["task_type"], "lookup")
+        self.assertEqual(by_name["rev"]["task_type"], "review")
+
+        brief_txt = pathlib.Path(mf["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn("Never drop token_v2 field", brief_txt)
+        self.assertIn("`type=lookup`", brief_txt)
+        self.assertIn("`type=review`", brief_txt)
+
+        hc_data = json.loads(self.hc_state.read_text(encoding="utf-8"))
+        wx_prompt = hc_data["terms"][by_name["wx"]["terminal"]]["prompt"]
+        rev_prompt = hc_data["terms"][by_name["rev"]["terminal"]]["prompt"]
+        self.assertIn("Task Type: lookup", wx_prompt)
+        self.assertIn("Task Guidance (lookup)", wx_prompt)
+        self.assertNotIn("file:line", wx_prompt)
+        self.assertIn("Write the result report to:", wx_prompt)
+        self.assertIn("hc send t99", wx_prompt)
+
+        self.assertIn("Task Type: review", rev_prompt)
+        self.assertIn("Task Guidance (review)", rev_prompt)
+        self.assertIn("file:line", rev_prompt)
+        self.assertIn("Write the result report to:", rev_prompt)
+
+        col = self._cli("fleet", "collect", "--json")
+        self.assertEqual(col.returncode, 0, col.stderr)
+        col_data = json.loads(col.stdout)
+        self.assertTrue(all(w["source"] == "report_file" for w in col_data["workers"]))
+        self._cli("fleet", "clean", "--purge", "--json")
+
+    def test_fakehc_cli_dispatch_all_lookup_override_and_invalid_early_fail(self) -> None:
+        r_mem = self._cli(
+            "remember", "--project", str(self.repo), "--tool", "claude",
+            "--key", "proj-secret-note", "--category", "project", "--text", "Internal module context",
+        )
+        self.assertEqual(r_mem.returncode, 0, r_mem.stderr)
+
+        # 1) Explicit --task-type lookup without scene skips project memory/git_facts in brief
+        disp_lookup = self._cli(
+            "fleet", "dispatch",
+            "--task-type", "lookup",
+            "--goal", "查询今日北京天气",
+            "--context-file", "notes/ref.txt",
+            "--note", "Include source URL and timezone",
+            "--worker", "wx:codex:ro:查询北京今天气温",
+            "--json",
+            extra_env={"HC_TERMINAL_ID": "t99"},
+        )
+        self.assertEqual(disp_lookup.returncode, 0, disp_lookup.stdout + disp_lookup.stderr)
+        mf_lookup = json.loads(disp_lookup.stdout)
+        self.assertEqual(mf_lookup["task_type"], "lookup")
+        self.assertEqual(mf_lookup["workers"][0]["task_type"], "lookup")
+        brief_lookup = pathlib.Path(mf_lookup["brief_path"]).read_text(encoding="utf-8")
+        self.assertNotIn("Internal module context", brief_lookup)
+        self.assertNotIn("Git Branch / HEAD", brief_lookup)
+        self.assertIn("Include source URL and timezone", brief_lookup)
+        self.assertIn("notes/ref.txt", brief_lookup)
+        self._cli("fleet", "clean", "--purge", "--json")
+
+        # 2) Explicit --task-type overrides scene classification while preserving scene contract/body
+        disp_override = self._cli(
+            "fleet", "dispatch",
+            "--scene", "review",
+            "--task-type", "lookup",
+            "--goal", "Override scene type",
+            "--worker", "w1:codex:ro:Review app.py",
+            "--json",
+            extra_env={"HC_TERMINAL_ID": "t99"},
+        )
+        self.assertEqual(disp_override.returncode, 0, disp_override.stdout + disp_override.stderr)
+        mf_ov = json.loads(disp_override.stdout)
+        self.assertEqual(mf_ov["task_type"], "lookup")
+        self.assertEqual(mf_ov["scene"], "review")
+        self.assertEqual(mf_ov["workers"][0]["task_type"], "lookup")
+        ov_brief = pathlib.Path(mf_ov["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn("Scene Contract (`review`", ov_brief)
+        self.assertIn("怎么发生", ov_brief)
+        self._cli("fleet", "clean", "--purge", "--json")
+
+        # 3) Invalid --task-type fails BEFORE creating run directory or spawning hc terminals
+        self.hc_state.unlink(missing_ok=True)
+        fleets_dir = self.repo / ".agent-baton" / "fleets"
+        bad_cli = self._cli(
+            "fleet", "dispatch",
+            "--task-type", "bogus",
+            "--goal", "bad task type",
+            "--worker", "w1:codex:ro:check",
+            "--json",
+        )
+        self.assertNotEqual(bad_cli.returncode, 0)
+        self.assertFalse(self.hc_state.exists())
+        self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+
+        from unittest import mock
+        with mock.patch.dict(os.environ, self.env):
+            fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+            with self.assertRaises(ValueError):
+                fm.dispatch(
+                    self.repo,
+                    goal="bad direct task_type",
+                    worker_specs=["w1:codex:ro:check"],
+                    task_type="bogus",
+                )
+        self.assertFalse(self.hc_state.exists())
+        self.assertEqual(list(fleets_dir.glob("fl-*")), [])
+
+    def test_cli_dispatch_forwards_task_type(self) -> None:
+        import contextlib
+        import importlib.machinery
+        import importlib.util
+        import io
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("baton_cli_task_type_test", str(CLI))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        cli_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli_mod)
+
+        parser = cli_mod.build_parser()
+        parsed_default = parser.parse_args(["fleet", "dispatch", "--goal", "g", "--worker", "w1:codex:ro:t"])
+        self.assertEqual(parsed_default.task_type, "auto")
+        parsed_lookup = parser.parse_args([
+            "fleet", "dispatch", "--goal", "g", "--worker", "w1:codex:ro:t", "--task-type", "lookup",
+        ])
+        self.assertEqual(parsed_lookup.task_type, "lookup")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["fleet", "dispatch", "--goal", "g", "--worker", "w1:codex:ro:t", "--task-type", "invalid"])
+
+        dummy_mf = {
+            "run_id": "fl-cli-tt", "backend": "hc", "parent_terminal": "t1",
+            "brief_path": str(self.repo / "brief.md"), "workers": [],
+        }
+        with mock.patch.object(cli_mod, "store", return_value=bf.Store(self.home / ".agent-baton")):
+            with mock.patch.object(cli_mod.FleetManager, "dispatch", return_value=dummy_mf) as m_dispatch:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli_mod.main([
+                        "fleet", "dispatch", "--project", str(self.repo),
+                        "--goal", "cli research", "--worker", "w1:codex:ro:compare", "--task-type", "research", "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(m_dispatch.call_args.kwargs["task_type"], "research")
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc2 = cli_mod.main([
+                        "fleet", "dispatch", "--project", str(self.repo),
+                        "--goal", "cli default", "--worker", "w1:codex:ro:check", "--json",
+                    ])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(m_dispatch.call_args.kwargs["task_type"], "auto")
 
 
 if __name__ == "__main__":

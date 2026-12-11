@@ -109,6 +109,14 @@ SKIP_CLONE_ENTRIES = {".agent-baton", ".alma-snapshots", ".worktrees"}
 SUMMARY_CHAR_CAP = 1200
 SAFE_NAME_RE = re.compile(r"[^a-z0-9_-]+")
 SUPPORTED_BACKENDS = ("auto", "hc", "tmux", "pty")
+TASK_TYPES = ("lookup", "research", "review", "implement", "plan", "general")
+SUPPORTED_TASK_TYPES = ("auto", *TASK_TYPES)
+SCENE_TASK_TYPE_MAP: Dict[str, str] = {
+    "plan": "plan",
+    "review": "review",
+    "critique": "review",
+    "implement": "implement",
+}
 OSC7501_PROBE_REPLY = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
 OSC7501_RE = re.compile(rb"\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)")
 ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[A-Za-z]|[()][AB012]|[=>])")
@@ -205,6 +213,7 @@ def verify_codex_ro_profile(
     token: str,
     *,
     timeout: float = CODEX_RO_PROFILE_TIMEOUT,
+    working_dir: Optional[pathlib.Path] = None,
 ) -> bool:
     """Return True only if this codex really enforces the ``:ro:`` profile from :func:`codex_ro_profile_flags`.
 
@@ -220,7 +229,17 @@ def verify_codex_ro_profile(
         flags = codex_ro_profile_flags(writable_dirs, token)
     except ValueError:
         return False
-    probe_root = pathlib.Path(tempfile.mkdtemp(prefix="baton-codex-ro-probe-"))
+    # Match project-local config discovery and probe a denied path in the
+    # actual workspace, not merely an unrelated temporary directory.
+    try:
+        probe_root = pathlib.Path(tempfile.mkdtemp(
+            prefix="baton-codex-ro-probe-", dir=working_dir,
+        ))
+    except OSError:
+        return False
+    probe_env = dict(os.environ)
+    for key in ENV_SCRUB_KEYS:
+        probe_env.pop(key, None)
     allow = pathlib.Path(os.path.realpath(str(writable_dirs[0]))) / f".baton-ro-probe-{token}"
     deny = probe_root / "probe-denied"
     try:
@@ -232,7 +251,8 @@ def verify_codex_ro_profile(
             ["codex", "sandbox", *flags, "--", "/bin/sh", "-c",
              'printf PONG > "$1" 2>/dev/null; printf X > "$2" 2>/dev/null; exit 0',
              "sh", str(allow), str(deny)],
-            cwd=str(probe_root),
+            cwd=str(working_dir if working_dir is not None else probe_root),
+            env=probe_env,
             input="\n",
             capture_output=True,
             text=True,
@@ -628,6 +648,233 @@ def parse_worker_spec(spec: str, index: int) -> Dict[str, str]:
     raise ValueError(
         f"invalid --worker format {spec!r}; expected '<cli>:<ro|rw>:<task>' or '<name>:<cli>:<ro|rw>:<task>'"
     )
+
+
+_EN_L = r"(?<![a-z0-9_])"
+_EN_R = r"(?![a-z0-9_])"
+
+_EXPLICIT_IMPLEMENT_OVER_RE = re.compile(
+    r"(?:按计划实现|按方案实现|根据(?:评审|审查)意见(?:修改|修复)|修复(?:评审|审查)意见|"
+    r"^(?:请|现在|立即)?执行(?:实施|开发|重构|迁移|修复)?计划|"
+    + _EN_L
+    + r"(?:(?:implement|execute)\s+(?:the\s+|this\s+)?plan|(?:fix|address|resolve)\s+(?:the\s+)?(?:review|audit)\s+(?:comments?|feedback|findings?|issues?))"
+    + _EN_R
+    + r")",
+    re.I,
+)
+_TASK_REVIEW_RE = re.compile(
+    r"(?:代码评审|代码审查|安全审查|安全审计|交叉审阅|交叉审查|审查|审阅|评审|审计|查漏补缺|挑刺|红队|"
+    r"(?:安全|代码|改动|静态)检查|检查(?:代码|改动|变更|补丁|漏洞|并发|边界|安全性)|"
+    + _EN_L
+    + r"(?:code\s+review|pr\s+review|review|reviews|reviewed|reviewing|audit|audits|audited|auditing|critique|critiques|critiqued|critiquing|red[- ]?team)"
+    + _EN_R
+    + r"|"
+    + _EN_L
+    + r"inspect"
+    + _EN_R
+    + r"\s+.{0,40}(?:[a-z0-9_-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|rb|sh|md|json|ya?ml|toml|sql|css|html)"
+    + _EN_R
+    + r"|"
+    + _EN_L
+    + r"(?:code|diff|patch|pr|safety|security|bug|bugs|error|errors|module|file|files)"
+    + _EN_R
+    + r"))",
+    re.I,
+)
+_TASK_PLAN_RE = re.compile(
+    r"(?:制定(?:实施|开发|重构|迁移|修复)?计划|实施计划|实施方案|实施步骤|拆[分卸]步骤|任务拆解|规划|"
+    r"(?:出|写|做|拟定|制定)(?:一?[个份套])?(?:计划|方案|规划|路线图)|技术方案|设计方案|架构方案|行动计划|"
+    + _EN_L
+    + r"(?:plan|plans|planned|planning|roadmap|implementation\s+steps|action\s+plan|migration\s+plan|rollout\s+plan)"
+    + _EN_R
+    + r")",
+    re.I,
+)
+_TASK_RESEARCH_RE = re.compile(
+    r"(?:调研|技术调研|竞品分析|横向对比|对比|技术选型|方案对比|文献综述|资料搜集|"
+    r"(?:横向|相互|互相|做个?|进行)比较|"
+    r"比较(?:一?下|分析|方案|结果|各自|两者|两个|两种|几个|几种|多种|不同|优缺点|优劣|差异|性能|价格|成本|版本|它们|双方|前后|这些|那些)|"
+    r"比较(?!(?:一?点|简单|复杂|困难|难|容易|好|坏|差|大|小|多|少|高|低|快|慢|长|短|新|旧|奇怪|明显|模糊|重要|合理|稳妥|安全|清晰|常见|合适|可行|危险|薄弱|卡|贵|便宜|接近|像|类似|符合|适合|普遍|突出|深刻|全面|完整|干净|温和|保守))[^，。；！？\n]{1,24}(?:和|与|跟|vs)|"
+    + _EN_L
+    + r"(?:research|researches|researched|researching|compare|compares|compared|comparing|comparison|pros\s+and\s+cons|trade[- ]?offs?|evaluate\s+options|literature\s+review)"
+    + _EN_R
+    + r")",
+    re.I,
+)
+_TASK_IMPLEMENT_RE = re.compile(
+    r"(?:实现|修复|修\s*bug|重构|编写代码|修改代码|改动代码|打补丁|新增功能|添加功能|开发(?:功能|模块|接口)|"
+    r"写(?:一?[个份])?(?:脚本|函数|类|模块|单测|测试)|补[齐充](?:单测|测试)|"
+    + _EN_L
+    + r"(?:implement|implements|implemented|implementing|implementation|fix|fixes|fixed|fixing|bugfix|hotfix|refactor|refactors|refactored|refactoring|patch|patches|patched|patching|add\s+(?:a\s+)?feature|write\s+(?:unit\s+)?tests?)"
+    + _EN_R
+    + r")",
+    re.I,
+)
+_TASK_LOOKUP_RE = re.compile(
+    r"(?:天气|天气预报|气温|汇率|外汇牌价|实时价格|最新价格|当前价格|现货价格|股价|金价|银价|油价|币价|空气质量|pm2\.?5|"
+    r"(?:查询|查一?下|查|获取|看一?下)(?:今天|今日|当前|实时|最新|现在|明天)?(?:的)?(?:天气|气温|温度|汇率|价格|报价|股价|金价|油价|币价|时刻表|时间|日期|几点)|"
+    r"(?:今天|今日|明天|现在|当前|实时).{0,12}(?:天气|气温|温度|汇率|价格|报价|股价|金价|油价|币价|几点)|"
+    + _EN_L
+    + r"(?:weather|weather\s+forecast|forecast|temperature|exchange\s+rate|fx\s+rate|currency\s+rate|live\s+price|current\s+price|spot\s+price|latest\s+price|stock\s+price|share\s+price|gold\s+price|oil\s+price|crypto\s+price|btc\s+price|eth\s+price|price\s+quote|aqi|air\s+quality|current\s+time)"
+    + _EN_R
+    + r"|"
+    + _EN_L
+    + r"(?:live|current|spot|latest|real[- ]?time)"
+    + _EN_R
+    + r".{0,20}"
+    + _EN_L
+    + r"(?:price|prices|rate|rates|quote|quotes|weather|temp|temperature)"
+    + _EN_R
+    + r"|"
+    + _EN_L
+    + r"(?:look\s*up|lookup)"
+    + _EN_R
+    + r".{0,24}"
+    + _EN_L
+    + r"(?:weather|forecast|temp|temperature|rate|price|quote|time|date|hours|status)"
+    + _EN_R
+    + r"|"
+    + _EN_L
+    + r"(?:weather|forecast|temp|temperature|rate|price|quote|time|date|hours)"
+    + _EN_R
+    + r".{0,24}"
+    + _EN_L
+    + r"(?:look\s*up|lookup)"
+    + _EN_R
+    + r")",
+    re.I,
+)
+
+
+def validate_task_type(task_type: Any) -> str:
+    """Validate and normalize requested fleet task type (`auto` or concrete type)."""
+    if not isinstance(task_type, str):
+        raise ValueError(
+            f"invalid task_type {task_type!r}; expected one of: {', '.join(SUPPORTED_TASK_TYPES)}"
+        )
+    norm = task_type.strip().lower()
+    if norm not in SUPPORTED_TASK_TYPES:
+        raise ValueError(
+            f"invalid task_type {task_type!r}; expected one of: {', '.join(SUPPORTED_TASK_TYPES)}"
+        )
+    return norm
+
+
+def _infer_task_type_from_text(task: str) -> Optional[str]:
+    """Conservatively infer concrete task type from explicit CN/EN cues without substring false positives."""
+    text = (task or "").strip()
+    if not text:
+        return None
+    if _EXPLICIT_IMPLEMENT_OVER_RE.search(text):
+        return "implement"
+    if re.search(
+        r"^\s*(?:please\s+)?(?:(?:write|conduct|prepare|produce|create|perform)\s+)?"
+        r"(?:a\s+|an\s+|the\s+)?(?:literature|systematic)\s+review\b",
+        text,
+        re.I,
+    ):
+        return "research"
+    if _TASK_REVIEW_RE.search(text):
+        return "review"
+    if _TASK_RESEARCH_RE.search(text):
+        return "research"
+    if _TASK_PLAN_RE.search(text):
+        return "plan"
+    if _TASK_IMPLEMENT_RE.search(text):
+        return "implement"
+    if _TASK_LOOKUP_RE.search(text):
+        return "lookup"
+    return None
+
+
+def resolve_worker_task_type(
+    task: str,
+    *,
+    mode: str = "ro",
+    scene: Optional[str] = None,
+    task_type: str = "auto",
+) -> str:
+    """Resolve effective worker prompt task type via strict local priority rules.
+
+    Priority: explicit ``task_type`` > known ``scene`` (``plan``/``review``/``critique``/``implement``)
+    > explicit CN/EN task cues > mode fallback (``rw`` -> ``implement``, ``ro`` -> ``general``).
+    Never mutates execution permissions or ``mode``.
+    """
+    req_type = validate_task_type(task_type)
+    if req_type != "auto":
+        return req_type
+    scene_key = (scene or "").strip().lower()
+    if scene_key in SCENE_TASK_TYPE_MAP:
+        return SCENE_TASK_TYPE_MAP[scene_key]
+    inferred = _infer_task_type_from_text(task)
+    if inferred is not None:
+        return inferred
+    return "implement" if (mode or "ro").strip().lower() == "rw" else "general"
+
+
+def _task_type_guidance(
+    resolved_type: str,
+    *,
+    mode: str,
+    scene_spec: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Return task-type-specific prompt guidance honoring actual mode and scene restrictions."""
+    exec_allowed = bool(scene_spec.get("exec", True)) if scene_spec else True
+    is_ro = (mode or "ro").strip().lower() == "ro" or bool(
+        scene_spec and scene_spec.get("access") in ("read", "ro")
+    )
+    if resolved_type == "lookup":
+        return "\n".join([
+            "Task Guidance (lookup):",
+            "- Provide concise, direct key fields/values answering the query.",
+            "- Include source URL(s), source publication/update time (when available), and your query/retrieval timestamp.",
+            "- Use explicit timezones and absolute dates (e.g., YYYY-MM-DD HH:MM TZ); avoid ambiguous relative dates alone.",
+            "- Explicitly note source conflicts, missing fields, or unavailable data; never fabricate URLs, values, or timestamps.",
+            "- Explicit field requirements and constraints in your assignment or shared brief override this guidance.",
+        ])
+    if resolved_type == "research":
+        return "\n".join([
+            "Task Guidance (research):",
+            "- Cite verifiable sources (URLs, docs, or inspected files) and distinguish verified facts from inference.",
+            "- Compare options or findings along explicit criteria/dimensions and trade-offs.",
+            "- State a clear conclusion/synthesis along with scope limitations and evidence gaps.",
+            "- Explicit field requirements and constraints in your assignment or shared brief override this guidance.",
+        ])
+    if resolved_type == "review":
+        return "\n".join([
+            "Task Guidance (review):",
+            "- List concrete issues (or explicitly state no issues found) with trigger conditions, severity, and recommendations.",
+            "- Provide concrete evidence: cite `file:line` for code/config reviews, or exact document/section references otherwise.",
+            "- Do NOT unconditionally run test suites; respect read-only and scene execution limits (only run permitted read-only checks if relevant).",
+            "- Explicit field requirements and constraints in your assignment or shared brief override this guidance.",
+        ])
+    if resolved_type == "implement":
+        if is_ro:
+            perm_line = "- READ-ONLY active: do NOT edit workspace files or claim edits were applied; report proposed changes/diffs, planned verification, and unresolved items."
+        elif not exec_allowed:
+            perm_line = "- Execution disabled (scene exec=false): do NOT run code, scripts, or tests; report concrete changes made, verification gaps, and unresolved items."
+        else:
+            perm_line = "- Report concrete changes made, verification commands/results observed, and unresolved items while staying strictly inside your assigned permissions."
+        return "\n".join([
+            "Task Guidance (implement):",
+            perm_line,
+            "- Never bypass sandboxes, commit policies, or push restrictions (`git push` is forbidden).",
+            "- Explicit field requirements and constraints in your assignment or shared brief override this guidance.",
+        ])
+    if resolved_type == "plan":
+        return "\n".join([
+            "Task Guidance (plan):",
+            "- Provide a structured plan covering goal/scope, ordered steps, dependencies, verification criteria, and risks/mitigations.",
+            "- Produce the plan only — do NOT modify workspace files or implement changes proactively; the assigned report file is the delivery exception.",
+            "- Explicit field requirements and constraints in your assignment or shared brief override this guidance.",
+        ])
+    return "\n".join([
+        "Task Guidance (general):",
+        "- Return a neutral, direct, concise result tailored to what the assignment asks.",
+        "- Ground factual claims in observed sources/files and note missing info or uncertainty plainly without guessing.",
+        "- Do not force a coding-specific report layout unless requested by the assignment.",
+        "- Explicit field requirements and constraints in your assignment or shared brief override this guidance.",
+    ])
 
 
 def find_hc_bin() -> str:
@@ -1539,9 +1786,9 @@ def ensure_hc_templates(templates_dir: Optional[pathlib.Path] = None) -> List[st
             f"You are a focused `{agent_key}` worker in a coordinated multi-agent Baton Fleet run.",
             "",
             "Hard rules:",
-            "- Read the shared `brief.md` file referenced in your prompt first to understand global context and constraints.",
+            "- Read the task-relevant shared `brief.md` context unless the assignment forbids file access; do not force unrelated project notes onto a lookup.",
             "- Respect your assigned access mode (`READ-ONLY` vs `READ-WRITE`). Never run `git push`, `git reset --hard`, or spawn nested fleets.",
-            "- Write your complete technical findings, root-cause evidence (`file:line`), and verification output to your assigned report file.",
+            "- Write your complete assigned report output (following your prompt's task type and evidence rules) to your assigned report file.",
             "- Keep your final terminal callback concise (<= 200 words) and send it to the exact literal parent terminal address given in your task.",
             "",
         ])
@@ -1999,6 +2246,62 @@ def _pty_holder_main(spec_path_str: str) -> int:
         except OSError:
             pass
 
+    def _read_master() -> None:
+        nonlocal pty_open
+        try:
+            chunk = os.read(master_fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b""
+        if not chunk:
+            pty_open = False
+            try:
+                sel.unregister(master_fd)
+            except Exception:
+                pass
+            _reap_if_exited()
+            return
+        log_fp.write(chunk)
+        log_fp.flush()
+        vt.feed(chunk)
+        if attach_conn is not None:
+            try:
+                _sock_send_all(attach_conn, chunk, timeout=2.0)
+            except (OSError, TimeoutError):
+                _close_attach()
+
+    def _write_master(data: bytes, timeout: float) -> None:
+        # A child can block on terminal echo/stdout before it consumes more
+        # input. Drain output while writing, not only in the outer event loop,
+        # so large prompts cannot deadlock the two bounded PTY queues.
+        view = memoryview(data)
+        written = 0
+        deadline = time.monotonic() + timeout
+        write_sel = selectors.DefaultSelector()
+        try:
+            write_sel.register(master_fd, selectors.EVENT_READ | selectors.EVENT_WRITE)
+            while written < len(view):
+                if not pty_open:
+                    raise OSError("PTY closed while writing input")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out writing to PTY master fd")
+                for _, mask in write_sel.select(timeout=min(0.25, remaining)):
+                    if mask & selectors.EVENT_READ:
+                        _read_master()
+                    if not pty_open:
+                        raise OSError("PTY closed while writing input")
+                    if mask & selectors.EVENT_WRITE:
+                        try:
+                            n = os.write(master_fd, view[written:])
+                        except BlockingIOError:
+                            continue
+                        if n > 0:
+                            written += n
+        finally:
+            write_sel.close()
+
     max_req_bytes = 4 * 1024 * 1024
     try:
         while not should_exit:
@@ -2006,28 +2309,7 @@ def _pty_holder_main(spec_path_str: str) -> int:
             for key, _ in events:
                 tag = key.data
                 if tag == "pty":
-                    try:
-                        chunk = os.read(master_fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        chunk = b""
-                    if not chunk:
-                        pty_open = False
-                        try:
-                            sel.unregister(master_fd)
-                        except Exception:
-                            pass
-                        _reap_if_exited()
-                        continue
-                    log_fp.write(chunk)
-                    log_fp.flush()
-                    vt.feed(chunk)
-                    if attach_conn is not None:
-                        try:
-                            _sock_send_all(attach_conn, chunk, timeout=2.0)
-                        except (OSError, TimeoutError):
-                            _close_attach()
+                    _read_master()
                 elif tag == "attach":
                     conn = key.fileobj
                     try:
@@ -2038,7 +2320,7 @@ def _pty_holder_main(spec_path_str: str) -> int:
                         _close_attach()
                     elif pty_open:
                         try:
-                            _write_all_fd(master_fd, in_bytes, timeout=2.0)
+                            _write_master(in_bytes, timeout=2.0)
                         except (OSError, TimeoutError):
                             pass
                 elif tag == "srv":
@@ -2096,7 +2378,7 @@ def _pty_holder_main(spec_path_str: str) -> int:
                         ok = True
                         if pty_open and raw_bytes:
                             try:
-                                _write_all_fd(master_fd, raw_bytes, timeout=3.0)
+                                _write_master(raw_bytes, timeout=3.0)
                             except (OSError, TimeoutError):
                                 ok = False
                         elif not pty_open:
@@ -2398,6 +2680,24 @@ class HcBackend:
         # retry-safe way above; resize is best-effort and never fails dispatch.
         self._herdr_balance_main(ui_ctx, launched)
         return len(placed)
+
+    def peek_ui(
+        self,
+        ui_ctx: Optional[Dict[str, Any]],
+        launched: Sequence[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Show the first worker in a Herdr floating window via ``terminal.peek``."""
+        if not launched:
+            return None
+        if not ui_ctx or not ui_ctx.get("active") or not ui_ctx.get("herdr_bin"):
+            raise RuntimeError("--float requires an active Herdr UI context")
+        herdr_bin = str(ui_ctx["herdr_bin"])
+        first_addr = str(launched[0]["terminal"])
+        ok, res = self._herdr_do(herdr_bin, "terminal.peek", {"terminal": first_addr})
+        if not ok or not isinstance(res, dict) or res.get("ok") is not True or res.get("error"):
+            detail = res if isinstance(res, dict) else {"raw": res}
+            raise RuntimeError(f"herdr terminal.peek failed for {first_addr}: {detail}")
+        return first_addr
 
     def _herdr_balance_grid_columns(
         self,
@@ -3936,7 +4236,27 @@ class FleetManager:
         scene_spec: Optional[Dict[str, Any]] = None,
         diff_block: str = "",
     ) -> str:
-        if is_git:
+        resolved_types = [
+            w.get("task_type")
+            or resolve_worker_task_type(
+                w.get("task", ""),
+                mode=w.get("mode", "ro"),
+                scene=scene_spec["id"] if scene_spec else None,
+            )
+            for w in workers
+        ]
+        all_lookup_no_scene = (
+            bool(workers)
+            and scene_spec is None
+            and all(t == "lookup" for t in resolved_types)
+        )
+
+        memories: List[Dict[str, Any]] = []
+        if all_lookup_no_scene:
+            header_lines = [
+                f"- **Workspace**: `{project}`" + ("" if is_git else " (non-git, read-only)"),
+            ]
+        elif is_git:
             facts = self.store.git_facts(project)
             memories = self.store.recall(project=project, limit=5)
             header_lines = [
@@ -3986,8 +4306,8 @@ class FleetManager:
             lines.append("")
 
         lines.extend(["## 5. Sibling Workers in This Fleet Run", ""])
-        for w in workers:
-            lines.append(f"- `{w['name']}` (`{w['agent']}`, `{w['mode'].upper()}`): {w['task']}")
+        for w, w_type in zip(workers, resolved_types):
+            lines.append(f"- `{w['name']}` (`{w['agent']}`, `{w['mode'].upper()}`, `type={w_type}`): {w['task']}")
         lines.append("")
 
         if scene_spec:
@@ -4024,43 +4344,103 @@ class FleetManager:
         backend_name: str = "hc",
         scene_spec: Optional[Dict[str, Any]] = None,
         report_writable: bool = True,
+        task_type: Optional[str] = None,
     ) -> str:
-        mode_rule = (
-            "READ-ONLY MODE: Do NOT create, edit, or delete any workspace/repository files (except writing your assigned report file below)."
-            if worker["mode"] == "ro"
-            else f"READ-WRITE SANDBOX MODE: You are inside an isolated sandbox `{working_dir}`. Implement the requested change, run the relevant tests to verify, and leave edits cleanly in this sandbox (do NOT git push)."
-        )
-        scene_line = ""
-        if scene_spec:
-            scene_line = (
-                f"2b. Scene (`{scene_spec['id']}` — {scene_spec['name']}): Strictly follow the scene contract & response format in `{brief_path}` "
-                "(label every fact as 查过/推测, explain how each risk occurs, and merge issues sharing the same root cause).\n"
+        raw_type = task_type if task_type is not None else worker.get("task_type")
+        if raw_type is not None:
+            norm_type = validate_task_type(raw_type)
+            resolved_type = (
+                norm_type
+                if norm_type != "auto"
+                else resolve_worker_task_type(
+                    worker.get("task", ""),
+                    mode=worker.get("mode", "ro"),
+                    scene=scene_spec["id"] if scene_spec else None,
+                    task_type="auto",
+                )
             )
+        else:
+            resolved_type = resolve_worker_task_type(
+                worker.get("task", ""),
+                mode=worker.get("mode", "ro"),
+                scene=scene_spec["id"] if scene_spec else None,
+                task_type="auto",
+            )
+
+        guidance_block = _task_type_guidance(
+            resolved_type,
+            mode=worker.get("mode", "ro"),
+            scene_spec=scene_spec,
+        )
+
+        scene_block = ""
+        if scene_spec:
+            exec_note = (
+                " Do NOT run project code, scripts, or tests (`exec=false`)."
+                if not scene_spec.get("exec", True)
+                else ""
+            )
+            scene_block = (
+                f"\nScene Contract Priority (`{scene_spec['id']}` — {scene_spec['name']}, "
+                f"access=`{scene_spec['access']}`, exec=`{scene_spec['exec']}`):\n"
+                f"- Strictly follow the scene access/execution limits and response format in `{brief_path}` "
+                f"(scene contract takes precedence over generic task guidance; label facts as 查过/推测 where required).{exec_note}\n"
+            )
+
+        if resolved_type == "lookup" and not scene_spec:
+            brief_step = (
+                f"1. Read `{brief_path}` only for the task-relevant goal, explicit constraints, and any explicit context pointers "
+                "(do not force unrelated repository notes onto this lookup). If the assignment forbids file access, "
+                "do not read the brief; use the supplied assignment instead."
+            )
+        else:
+            brief_step = f"1. Read the shared context brief: `{brief_path}`"
+
+        if worker["mode"] == "ro":
+            mode_rule = (
+                "READ-ONLY MODE: Do NOT create, edit, or delete any workspace/repository files "
+                "(except writing your assigned report file below)."
+            )
+        else:
+            mode_rule = (
+                f"READ-WRITE SANDBOX MODE: You are inside an isolated sandbox `{working_dir}`; "
+                "keep permitted edits cleanly inside this sandbox (do NOT `git push`)."
+            )
+
+        writable_fallback = (
+            ""
+            if report_writable
+            else "      (This sandbox cannot write files. Do not attempt a report write; print the full result in your final message instead — never disable sandboxes or bypass permissions.)\n"
+        )
+
         if backend_name == "hc":
             notify_step = (
-                f"   b) When finished (or if blocked on an unresolvable ambiguity), notify the coordinator terminal `{parent_addr}` with a <=180-word summary:\n"
-                f"      `hc send {shlex.quote(parent_addr)} \"[fleet:{run_id}:{worker['name']}] <1-paragraph verdict + report path>\"`\n"
+                f"   b) Notification (best-effort): when finished (or if blocked on an unresolvable ambiguity), notify coordinator `{parent_addr}` with a <=180-word summary:\n"
+                f"      `hc send {shlex.quote(parent_addr)} \"[fleet:{run_id}:{worker['name']}] <1-paragraph summary + report path>\"`\n"
+                "      If `hc send` fails or is blocked by permissions, keep your written report and full final response, briefly note the callback error in your final message, and NEVER retry by disabling sandboxes or bypassing permissions (do not turn a callback error into a task failure).\n"
             )
         else:
             notify_step = (
-                f"   b) When finished (or if blocked on an unresolvable ambiguity), write a JSON completion marker to `{done_path}`:\n"
-                f"      `{{\"status\": \"done\", \"summary\": \"<1-paragraph verdict>\"}}` (use `\"status\": \"blocked\"` if stuck).\n"
+                f"   b) Notification (best-effort): when finished (or if blocked on an unresolvable ambiguity), write a JSON completion marker to `{done_path}`:\n"
+                f"      `{{\"status\": \"done\", \"summary\": \"<1-paragraph summary>\"}}` (use `\"status\": \"blocked\"` if stuck).\n"
+                "      Always keep your written report and full final response; never bypass sandboxes or permissions.\n"
             )
+
         return (
-            f"[Baton Fleet Run {run_id} | Worker: {worker['name']} ({worker['agent']})]\n"
-            f"1. First read the shared context brief: `{brief_path}`\n"
+            f"[Baton Fleet Run {run_id} | Worker: {worker['name']} ({worker['agent']}) | Mode: {worker['mode'].upper()} | Task Type: {resolved_type}]\n"
+            f"Assignment:\n{worker['task']}\n\n"
+            f"{guidance_block}\n"
+            f"{scene_block}\n"
+            f"Collaboration & Delivery Protocol (MANDATORY):\n"
+            f"{brief_step}\n"
             f"2. Mode constraint: {mode_rule}\n"
-            f"{scene_line}"
-            f"3. Your specific assignment:\n{worker['task']}\n\n"
-            f"4. Deliverable contract (MANDATORY):\n"
-            f"   a) Write your full detailed report (findings, `file:line` evidence, commands/tests run, risks) to:\n"
-            f"      `{report_path}`\n"
-            + (
-                ""
-                if report_writable
-                else "      (This sandbox cannot write files. If the write is refused, print the full report as your final message instead.)\n"
-            )
-            + f"{notify_step}"
+            f"3. Deliverable contract:\n"
+            f"   a) Write the result report to: `{report_path}`\n"
+            f"{writable_fallback}"
+            "      If the assignment forbids file access or a report write is denied, do not force it; "
+            "present the full result in your final reply and note that no report file was written.\n"
+            f"      Also present the complete business result in your final reply.\n"
+            f"{notify_step}"
         )
 
     _detect_folder_trust_keys = staticmethod(detect_folder_trust_keys)
@@ -4176,13 +4556,16 @@ class FleetManager:
         machine: Optional[str] = None,
         split: Optional[bool] = None,
         bg: bool = False,
+        floating: bool = False,
         open_window: bool = False,
         tool: str = "fleet",
         scene: Optional[str] = None,
         diff_base: Optional[str] = None,
         allow_nested: bool = False,
+        task_type: str = "auto",
     ) -> Dict[str, Any]:
         check_recursion_guard(allow_nested=allow_nested)
+        req_task_type = validate_task_type(task_type)
         project, is_git = self._resolve_workspace(project)
         if not is_git and diff_base is not None:
             raise ValueError(f"--diff requires a git repository ({project} is not a git repo)")
@@ -4190,15 +4573,31 @@ class FleetManager:
             raise ValueError("at least one --worker is required")
         if isolation not in ("auto", "cow", "worktree"):
             raise ValueError(f"invalid isolation mode {isolation!r}; expected auto, cow, or worktree")
+        if floating:
+            if bg:
+                raise ValueError("--float cannot be combined with --bg")
+            if split is True:
+                raise ValueError("--float cannot be combined with --split")
+            if open_window:
+                raise ValueError("--float cannot be combined with --open")
+            if machine:
+                raise ValueError("--float cannot be combined with --on")
 
         scene_spec: Optional[Dict[str, Any]] = None
         if scene:
             from baton_cast import load_scene
             scene_spec = load_scene(scene)
 
-        visible = (not bg) and (split is not False)
+        visible = (not bg) and (not floating) and (split is not False)
+        display_mode = "float" if floating else ("split" if visible else "background")
+
+        raw_backend = (backend or os.environ.get("BATON_FLEET_BACKEND") or "auto").strip().lower()
+        if floating and raw_backend in ("tmux", "pty"):
+            raise ValueError(f"--float is only supported with the 'hc' backend (got backend={raw_backend!r})")
 
         backend_name = resolve_backend_name(backend, machine=machine)
+        if floating and backend_name != "hc":
+            raise ValueError(f"--float is only supported with the 'hc' backend (resolved backend: {backend_name!r})")
         rt = get_backend(backend_name)
         rt.preflight()
 
@@ -4212,6 +4611,12 @@ class FleetManager:
                 raise ValueError(f"worker {w['name']!r}: ':rw:' sandboxes require a git repository ({project} is not a git repo); use ':ro:' instead")
             if w["mode"] == "rw" and machine:
                 raise ValueError(f"worker {w['name']!r}: remote `--on {machine}` only supports ':ro:' workers; local sandbox cloning cannot span machines")
+            w["task_type"] = resolve_worker_task_type(
+                w["task"],
+                mode=w["mode"],
+                scene=scene_spec["id"] if scene_spec else scene,
+                task_type=req_task_type,
+            )
             base_name = w["name"]
             if base_name in seen_names:
                 suffix_num = idx
@@ -4227,6 +4632,17 @@ class FleetManager:
         short_tok = secrets.token_hex(2)
         ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
         run_id = f"fl-{ts_slug}-{short_tok}"
+
+        ui_ctx: Dict[str, Any] = {}
+        if floating:
+            ui_ctx = (
+                rt.prepare_ui(project, short_tok, machine=machine, visible=True)
+                if hasattr(rt, "prepare_ui")
+                else {}
+            )
+            if not ui_ctx.get("active") or not ui_ctx.get("herdr_bin") or not ui_ctx.get("space_id"):
+                raise RuntimeError("--float requires an already running Herdr UI (`herdr-app status` active)")
+
         rdir = self._run_dir(project, run_id, is_git=is_git)
         workers_dir = rdir / "workers"
         sandboxes_dir = rdir / "sandboxes"
@@ -4238,7 +4654,7 @@ class FleetManager:
         codex_profile_fallback = False
         if any(w["mode"] == "ro" and w["agent"] == "codex" for w in parsed_workers):
             tok = secrets.token_hex(4)
-            if not machine and verify_codex_ro_profile((workers_dir,), tok):
+            if not machine and verify_codex_ro_profile((workers_dir,), tok, working_dir=project):
                 codex_profile_token = tok
             else:
                 codex_profile_fallback = True
@@ -4247,11 +4663,13 @@ class FleetManager:
         parent_addr = ""
         launched: List[Dict[str, Any]] = []
         created_sandboxes: List[Tuple[pathlib.Path, str]] = []
-        ui_ctx: Dict[str, Any] = (
-            rt.prepare_ui(project, short_tok, machine=machine, visible=visible)
-            if hasattr(rt, "prepare_ui")
-            else {}
-        )
+        peek_terminal: Optional[str] = None
+        if not floating:
+            ui_ctx = (
+                rt.prepare_ui(project, short_tok, machine=machine, visible=visible)
+                if hasattr(rt, "prepare_ui")
+                else {}
+            )
 
         try:
             parent_addr, owned_coord = rt.prepare_parent(project, run_id, short_tok, ts_slug)
@@ -4312,6 +4730,7 @@ class FleetManager:
                     backend_name=backend_name,
                     scene_spec=scene_spec,
                     report_writable=report_writable,
+                    task_type=w["task_type"],
                 )
 
                 spawn_meta = rt.spawn_worker(
@@ -4337,6 +4756,7 @@ class FleetManager:
                     "name": w_name,
                     "agent": w["agent"],
                     "mode": w["mode"],
+                    "task_type": w["task_type"],
                     "task": w["task"],
                     "cwd": str(work_cwd),
                     "launch_command": list(cmd_argv),
@@ -4353,10 +4773,20 @@ class FleetManager:
                 launched.append(rec)
                 pending_deliveries.append((rec, prompt))
 
-            if hasattr(rt, "arrange_ui"):
+            if visible and hasattr(rt, "arrange_ui"):
                 rt.arrange_ui(ui_ctx, launched, short_tok)
 
             self._bootstrap_and_deliver(rt, pending_deliveries)
+
+            if floating:
+                failed = [rec for rec in launched if not rec.get("first_message", {}).get("sent")]
+                if failed:
+                    details = "; ".join(
+                        str(rec.get("first_message", {}).get("reason") or rec["name"])
+                        for rec in failed
+                    )
+                    raise RuntimeError(f"--float requires initial delivery to every worker: {details}")
+                peek_terminal = rt.peek_ui(ui_ctx, launched)
         except Exception:
             # Atomic rollback on mid-dispatch failure: leave zero orphan PTYs or sandboxes!
             for rec in launched:
@@ -4405,7 +4835,9 @@ class FleetManager:
             "project": str(project),
             "is_git": is_git,
             "visible": visible,
+            "display_mode": display_mode,
             "goal": goal.strip(),
+            "task_type": req_task_type,
             "scene": scene_spec["id"] if scene_spec else None,
             "scene_after": scene_spec["after"] if scene_spec else None,
             "scene_max_rounds": scene_spec["max_rounds"] if scene_spec else None,
@@ -4426,6 +4858,8 @@ class FleetManager:
         }
         if ui_ctx.get("actual_tab_id"):
             manifest["herdr_tab"] = ui_ctx["actual_tab_id"]
+        if floating and peek_terminal:
+            manifest["peek_terminal"] = peek_terminal
         self.save_manifest(project, manifest, is_git=is_git)
         atomic_write(self._fleets_dir(project, is_git=is_git) / "latest", run_id + "\n", mode=0o644)
 
