@@ -50,6 +50,17 @@ class CoreTests(unittest.TestCase):
         xdg.mkdir(exist_ok=True)
         os.environ["XDG_CONFIG_HOME"] = str(xdg)
         self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
+        # doctor_fix() 用 pathlib.Path.home() 定位 ~/.local/bin/baton，不读 Store root。
+        # 不隔离 HOME 时，调用 doctor_fix 的用例会把真实用户的 CLI 软链重指到本仓库，
+        # 2026-12-15 的全量测试就因此把 M6 副本的软链改回了生产实现（静默回退）。
+        # 必须恢复原值而不是 pop：HOME 被删掉会让同进程后续用例与子进程失去 home。
+        prev_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+        self.addCleanup(
+            lambda: os.environ.__setitem__("HOME", prev_home)
+            if prev_home is not None
+            else os.environ.pop("HOME", None)
+        )
         self.home = pathlib.Path(self.tmp.name).resolve()
         self.store = hc.Store(self.home / ".agent-baton")
         self.project = (self.home / "repo").resolve()
@@ -1034,6 +1045,37 @@ class CoreTests(unittest.TestCase):
         hj = json.loads((self.project / ".agent-baton" / "hooks" / "codex" / "hooks.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(hj["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 60)
         self.assertGreaterEqual(hj["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 20)
+
+    def test_doctor_fix_never_rewrites_a_foreign_cli_symlink(self):
+        """回归：doctor_fix 不得把用户已切换的 ~/.local/bin/baton 拽回本仓库。
+
+        2026-12-15 的全量测试把 M6 副本的软链改回了生产实现：该用例的 setUp 只隔离了
+        Store root，而 doctor_fix 用 pathlib.Path.home() 定位软链。这里是那条回归的
+        最小复现——在隔离 HOME 下预先放一条指向别处的软链，doctor_fix 必须把它重指到
+        本次调用的 source_root（测试内的临时仓库），而绝不能落到真实 home 上。
+        """
+        link = pathlib.Path(os.environ["HOME"]) / ".local" / "bin" / "baton"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        foreign = pathlib.Path(self.tmp.name) / "foreign-bin" / "baton"
+        foreign.parent.mkdir(parents=True, exist_ok=True)
+        foreign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        link.symlink_to(foreign)
+        self.assertEqual(os.readlink(link), str(foreign))
+
+        source_root = pathlib.Path(self.tmp.name) / "source-root"
+        (source_root / "bin").mkdir(parents=True)
+        (source_root / "bin" / "baton").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        self.store.doctor_fix(self.project, source_root=source_root)
+
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(pathlib.Path(os.readlink(link)), source_root / "bin" / "baton")
+        # 关键断言：隔离 HOME 生效，真实 home 的软链从未被这次调用触碰。
+        self.assertNotEqual(pathlib.Path(os.readlink(link)), root_repo_bin())
+
+
+def root_repo_bin() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parents[1] / "bin" / "baton"
 
 
 if __name__ == "__main__":
