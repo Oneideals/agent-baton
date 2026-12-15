@@ -5622,17 +5622,61 @@ class Store:
                     break
         return {"issues": issues}
 
-    def doctor_fix(self, project: pathlib.Path, source_root: Optional[pathlib.Path] = None) -> List[str]:
+    def _repair_cli_symlink(
+        self,
+        cli_src: pathlib.Path,
+        cli_target: pathlib.Path,
+        warnings: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        """让 ~/.local/bin/baton 指向 cli_src，但绝不夺取用户已经切换的实现。
+
+        多份 Baton 副本可能同时存在（生产仓库、M6 隔离副本……）。谁执行
+        `doctor --fix`，都不该把用户的 CLI 软链拽回自己那边——2026-12-15 就是
+        这样从生产仓库把已经切到 M6 的软链改了回去，交互式写入静默回落旧存储。
+
+        只在安装确实坏了的时候动手：目标缺失、或是一条悬空软链。目标已指向别的
+        现存 baton 时拒绝覆盖并记入 warnings，由调用方提示用户显式切换。
+
+        返回 "cli_symlink" 表示已建立或修复，None 表示无需改动。
+        """
+        if cli_target.is_symlink():
+            try:
+                current: Optional[pathlib.Path] = cli_target.resolve()
+            except OSError:
+                current = None
+            if current == cli_src.resolve():
+                return None
+            if current is not None and current.exists():
+                if warnings is not None:
+                    warnings.append(
+                        f"cli symlink {cli_target} points to another baton ({current}); "
+                        f"refusing to repoint it to {cli_src} — "
+                        f"run 'baton install --user --force' to switch deliberately"
+                    )
+                return None
+            # 悬空软链：安装确实坏了，直接修。
+            cli_target.unlink()
+        elif cli_target.exists():
+            # 用户自建的普通文件，不碰。
+            return None
+        cli_target.parent.mkdir(parents=True, exist_ok=True)
+        cli_target.symlink_to(cli_src)
+        return "cli_symlink"
+
+    def doctor_fix(
+        self,
+        project: pathlib.Path,
+        source_root: Optional[pathlib.Path] = None,
+        warnings: Optional[List[str]] = None,
+    ) -> List[str]:
         src_root = source_root or pathlib.Path(__file__).resolve().parents[1]
         fixed: List[str] = []
         cli_target = pathlib.Path.home() / ".local" / "bin" / "baton"
         cli_src = src_root / "bin" / "baton"
-        if cli_src.exists() and (not cli_target.exists() or (cli_target.is_symlink() and cli_target.resolve() != cli_src.resolve())):
-            if cli_target.is_symlink():
-                cli_target.unlink()
-            cli_target.parent.mkdir(parents=True, exist_ok=True)
-            cli_target.symlink_to(cli_src)
-            fixed.append("cli_symlink")
+        if cli_src.exists():
+            action = self._repair_cli_symlink(cli_src, cli_target, warnings)
+            if action:
+                fixed.append(action)
         try:
             root = self.project_root(project)
         except (ValueError, FileNotFoundError):

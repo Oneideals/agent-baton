@@ -1730,12 +1730,15 @@ def main(argv: List[str] = None) -> int:
                 return 0
             problems = st.doctor()
             fixed = []
+            warnings = []
             if args.fix:
-                fixed = st.doctor_fix(pathlib.Path("."), source_root=HERE.parent)
+                fixed = st.doctor_fix(pathlib.Path("."), source_root=HERE.parent, warnings=warnings)
                 problems = st.doctor()
             if args.json:
-                print(json.dumps({"problems": problems, "fixed": fixed}, ensure_ascii=False))
+                print(json.dumps({"problems": problems, "fixed": fixed, "warnings": warnings}, ensure_ascii=False))
                 return 0
+            for w in warnings:
+                print(f"WARN {w}", file=sys.stderr)
             if problems:
                 print("\n".join(f"ERROR {x}" for x in problems))
                 return 1

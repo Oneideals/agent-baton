@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from typing import List
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -1050,9 +1051,10 @@ class CoreTests(unittest.TestCase):
         """回归：doctor_fix 不得把用户已切换的 ~/.local/bin/baton 拽回本仓库。
 
         2026-12-15 的全量测试把 M6 副本的软链改回了生产实现：该用例的 setUp 只隔离了
-        Store root，而 doctor_fix 用 pathlib.Path.home() 定位软链。这里是那条回归的
-        最小复现——在隔离 HOME 下预先放一条指向别处的软链，doctor_fix 必须把它重指到
-        本次调用的 source_root（测试内的临时仓库），而绝不能落到真实 home 上。
+        Store root，而 doctor_fix 用 pathlib.Path.home() 定位软链。修好隔离之后还要
+        堵住第二条路——用户主动切换到另一份 Baton 后，任何人从任意副本执行
+        `doctor --fix` 都不许把软链改回去。这里断言的是新契约：目标指向别的现存
+        baton 时原地不动，并记一条 warning 指引用户显式 `install --user --force`。
         """
         link = pathlib.Path(os.environ["HOME"]) / ".local" / "bin" / "baton"
         link.parent.mkdir(parents=True, exist_ok=True)
@@ -1066,12 +1068,37 @@ class CoreTests(unittest.TestCase):
         (source_root / "bin").mkdir(parents=True)
         (source_root / "bin" / "baton").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
-        self.store.doctor_fix(self.project, source_root=source_root)
+        warnings: List[str] = []
+        fixed = self.store.doctor_fix(self.project, source_root=source_root, warnings=warnings)
 
+        # 软链原地不动，仍然指向用户选择的实现。
         self.assertTrue(link.is_symlink())
-        self.assertEqual(pathlib.Path(os.readlink(link)), source_root / "bin" / "baton")
+        self.assertEqual(pathlib.Path(os.readlink(link)), foreign)
+        self.assertNotIn("cli_symlink", fixed)
+        self.assertTrue(warnings, "foreign cli symlink must be reported as a warning")
+        self.assertIn(str(foreign), warnings[0])
+        self.assertIn("install --user --force", warnings[0])
         # 关键断言：隔离 HOME 生效，真实 home 的软链从未被这次调用触碰。
         self.assertNotEqual(pathlib.Path(os.readlink(link)), root_repo_bin())
+
+    def test_doctor_fix_repairs_a_dangling_cli_symlink(self):
+        """悬空软链是真坏的安装，doctor_fix 必须修，而不是当成“用户的选择”放过。"""
+        link = pathlib.Path(os.environ["HOME"]) / ".local" / "bin" / "baton"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        gone = pathlib.Path(self.tmp.name) / "deleted-bin" / "baton"
+        link.symlink_to(gone)
+        self.assertFalse(gone.exists())
+
+        source_root = pathlib.Path(self.tmp.name) / "source-root"
+        (source_root / "bin").mkdir(parents=True)
+        (source_root / "bin" / "baton").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        warnings: List[str] = []
+        fixed = self.store.doctor_fix(self.project, source_root=source_root, warnings=warnings)
+
+        self.assertIn("cli_symlink", fixed)
+        self.assertEqual(pathlib.Path(os.readlink(link)), source_root / "bin" / "baton")
+        self.assertEqual(warnings, [])
 
 
 def root_repo_bin() -> pathlib.Path:
