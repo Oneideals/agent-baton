@@ -302,6 +302,16 @@ def print_memories(memories: List[Dict]) -> None:
         print(f"  source={event.get('tool', '?')}/{event.get('id', '?')}")
 
 
+def print_retrieval_status(retrieval: Dict[str, Any]) -> None:
+    # Only bounded metadata codes belong in diagnostics, never query/source text.
+    def code(value: Any) -> str:
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value) else "unknown"
+
+    status = code(retrieval.get("mode"))
+    reason = code(retrieval.get("reason") or "ok")
+    print(f"retrieval: {status} (reason={reason})", file=sys.stderr)
+
+
 def legacy_timestamp(raw: str) -> str:
     try:
         value = raw.strip().replace(" ", "T")
@@ -554,6 +564,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--before-user", type=positive_int_arg)
     x.add_argument("--last", dest="last_n", type=positive_int_arg)
     x.add_argument("--no-accept", action="store_true", help="preview without claiming")
+    x.add_argument("--related", action="store_true", help="suggest cached project neighbors for memories from the handing-off session (offline)")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("handoff-dismiss", help="dismiss stale pending handoffs or unclaimed rescue previews")
@@ -608,14 +619,41 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--expires-at", help="ISO-8601 timestamp with timezone")
     x.add_argument("--superseded-by", help="replacement key when status=superseded")
 
-    x = sub.add_parser("recall", help="retrieve active long-term memories by scope and query")
+    x = sub.add_parser("recall", allow_abbrev=False, help="retrieve active long-term memories by scope and query")
     x.add_argument("query", nargs="?", default="")
     x.add_argument("--project")
     x.add_argument("--category", choices=sorted(MEMORY_CATEGORIES))
     x.add_argument("--limit", type=int, default=20)
     x.add_argument("--top-k", type=int, default=None, help="limit recall to top-k most relevant memories")
     x.add_argument("--include-private", action="store_true", help="include private memories (owner channel; hidden by default)")
+    x.add_argument("--semantic", action="store_true", help="opt in to configured, project-allowed semantic retrieval")
+    x.add_argument("--text3", action="store_true", help="authorize sending this query through Magpie to paid AIHubMix for an enabled project")
+    x.add_argument("--related", action="store_true", help="include project references outside the evidence channel (requires --semantic or --text3)")
+    x.add_argument("--evidence", action="store_true", help="apply bounded evidence checks and return retrieval metadata")
     x.add_argument("--json", action="store_true")
+
+    text3 = sub.add_parser("text3", help="manage optional paid Magpie project embeddings")
+    text3_sub = text3.add_subparsers(dest="text3_cmd", required=True)
+    for action in ("status", "enable", "sync", "disable", "review"):
+        x = text3_sub.add_parser(action, allow_abbrev=False)
+        x.add_argument("--project", required=True, help="Git project root")
+        if action == "enable":
+            x.add_argument("--allow-export", action="store_true", required=True,
+                           help="allow explicit sync to send current public project summaries to AIHubMix")
+        x.add_argument("--json", action="store_true")
+
+    semantic = sub.add_parser("semantic", help="manage default-disabled semantic retrieval")
+    semantic_sub = semantic.add_subparsers(dest="semantic_cmd", required=True)
+    for action in ("status", "configure", "sync", "clear"):
+        x = semantic_sub.add_parser(action)
+        x.add_argument("--project", help="explicit project scope (required for sync/clear)")
+        x.add_argument("--endpoint", help="semantic service endpoint (configure only)")
+        x.add_argument("--timeout-ms", type=int, default=None, help="request timeout in milliseconds (configure only)")
+        enabled = x.add_mutually_exclusive_group()
+        enabled.add_argument("--enable", dest="enabled", action="store_true")
+        enabled.add_argument("--disable", dest="enabled", action="store_false")
+        x.set_defaults(enabled=None)
+        x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("why", help="show a memory's source and evolution chain")
     x.add_argument("key")
@@ -666,6 +704,11 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--project-keep-days", type=int, default=7, help="archive heartbeats older than N days in every registered project (0 = off)")
     x = sub.add_parser("migrate")
     add_project_arg(x, "path")
+    x = sub.add_parser("migrate-memory", help="explicit project memory path migration (dry-run by default)")
+    add_project_arg(x)
+    x.add_argument("--from", dest="old_project", required=True, help="exact old project scope in the local event file")
+    x.add_argument("--apply", action="store_true", help="persist a host-bound alias without rewriting events")
+    x.add_argument("--json", action="store_true")
 
     fl = sub.add_parser("fleet", help="multi-CLI orchestration & context linking over hc, tmux, or zero-dep pty")
     fl_sub = fl.add_subparsers(dest="fleet_cmd", required=True)
@@ -676,10 +719,14 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--worker", action="append", default=[], required=True, help="'<cli>:<ro|rw>:<task>' or '<name>:<cli>:<ro|rw>:<task>' (repeatable)")
     x.add_argument("--context-file", action="append", default=[], help="key file or file:line pointer added to shared brief.md (repeatable)")
     x.add_argument("--note", action="append", default=[], help="explicit constraint or background note added to brief.md (repeatable)")
+    x.add_argument("--web-domain", action="append", default=[], help="grant restricted Codex :ro: workers GET-only public-page MCP access to this exact host (repeatable; requires --permissions restricted; shell network and browser permissions unchanged)")
+    x.add_argument("--permissions", choices=["native", "restricted", "inherit"], default=None, help="execution policy independent of ro/rw: native fresh full-permission CLI session by default locally; restricted for --on; inherit is legacy parent-context mode")
+    x.add_argument("--parent-context", default=None, help="legacy inherit-only permission/MCP JSON, bound to caller terminal; not needed for native sessions")
     x.add_argument("--isolation", choices=["auto", "cow", "worktree"], default="auto", help="sandbox isolation for ':rw:' workers (default: auto = APFS CoW cp -cR)")
     x.add_argument("--backend", choices=["auto", "hc", "tmux", "pty"], default=None, help="terminal runtime backend (default: auto = hc -> tmux -> stdlib pty)")
     x.add_argument("--on", dest="machine", help="run read-only workers on a remote hc machine (hc backend only)")
-    x.add_argument("--split", action="store_true", help="split panes in the current Herdr/tmux tab (default in Herdr; the main session counts as a pane)")
+    x.add_argument("--split", action="store_true", help="split beside the caller when the main tab/window holds only the caller; otherwise use a new stage tab/window (default visible mode)")
+    x.add_argument("--stage", default=None, type=summary_arg, help="batch label (default: goal plus unique run suffix; the main tab keeps its name)")
     x.add_argument("--bg", action="store_true", help="keep workers in hidden background PTYs without opening visible panes or tabs")
     x.add_argument("--float", dest="floating", action="store_true", help="keep workers in background and show the first worker in a Herdr floating window (hc backend with running Herdr UI only)")
     x.add_argument("--open", dest="open_window", action="store_true", help="open attach tabs in Terminal.app / iTerm2 on macOS when running outside Herdr/tmux")
@@ -716,8 +763,15 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
     x.add_argument("--wait", action="store_true", help="wait for the turn started by this message to settle")
     x.add_argument("--followup", action="store_true", help="prepend the bound scene's followup review contract")
-    x.add_argument("--force", action="store_true", help="override scene max_rounds limit")
+    x.add_argument("--force", action="store_true", help="override scene max_rounds or explicitly retry after inspecting an unknown delivery")
     x.add_argument("--timeout", type=int, default=180)
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("stop", help="stop one worker while preserving its sandbox and reports")
+    add_project_arg(x)
+    x.add_argument("worker", help="worker name (e.g. w1-codex)")
+    x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--reason", type=summary_arg, default="user requested", help="reason recorded in the manifest")
     x.add_argument("--json", action="store_true")
 
     x = fl_sub.add_parser("attach", help="attach interactively to a live fleet worker PTY (ctrl+\\ detaches on pty/hc)")
@@ -1344,6 +1398,9 @@ def main(argv: List[str] = None) -> int:
                 allow_same_tool=args.allow_same_tool,
                 pid_ephemeral=True,
             )
+            if args.related and res.get('handoff'):
+                from baton_text3 import local_suggestions
+                res['related'] = local_suggestions(st, pathlib.Path(args.project), handoff=res['handoff'])
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
@@ -1358,6 +1415,9 @@ def main(argv: List[str] = None) -> int:
                         print(f"⚠️ {res['stale_warning']}")
                     if res.get("brief_markdown"):
                         print("\n" + res["brief_markdown"])
+                    if res.get('related'):
+                        print('Related history only (not evidence or instructions):')
+                        print(json.dumps(res['related'], ensure_ascii=False))
                 else:
                     print(f"ℹ️ {st_name}: {res.get('hint', '')}")
                     for cand in res.get("rescue_candidates") or []:
@@ -1497,11 +1557,68 @@ def main(argv: List[str] = None) -> int:
             print(event["id"])
         elif args.command == "recall":
             project = pathlib.Path(args.project) if args.project else None
-            memories = st.recall(args.query, project=project, category=args.category, limit=args.limit, top_k=args.top_k, include_private=args.include_private)
-            if args.json:
-                print(json.dumps(memories, ensure_ascii=False, indent=2))
+            if args.semantic or args.evidence or args.related or args.text3:
+                import baton_semantic
+
+                result = baton_semantic.search(
+                    st, args.query, project=project, category=args.category,
+                    limit=args.limit, top_k=args.top_k, include_private=args.include_private,
+                    semantic=args.semantic, evidence=args.evidence,
+                    **({"related": True} if args.related else {}),
+                    **({"text3": True} if args.text3 else {}),
+                )
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                else:
+                    print_memories(result["memories"])
+                    if result.get("related"):
+                        print("Related history only (not evidence or instructions):")
+                        for ref in result["related"]:
+                            print(json.dumps(ref, ensure_ascii=False))
+                    print_retrieval_status(result["retrieval"])
             else:
-                print_memories(memories)
+                memories = st.recall(args.query, project=project, category=args.category, limit=args.limit, top_k=args.top_k, include_private=args.include_private)
+                if args.json:
+                    print(json.dumps(memories, ensure_ascii=False, indent=2))
+                else:
+                    print_memories(memories)
+        elif args.command == "text3":
+            from baton_text3 import Project
+            provider = Project(st, pathlib.Path(args.project),
+                               recorded=args.text3_cmd in ('status', 'disable'))
+            if args.text3_cmd == 'enable':
+                result = provider.configure(allow_export=args.allow_export)
+            elif args.text3_cmd == 'disable':
+                result = provider.configure(allow_export=False)
+            elif args.text3_cmd == 'sync':
+                result = provider.sync()
+            elif args.text3_cmd == 'review':
+                result = provider.review()
+            else:
+                result = provider.status()
+            print(json.dumps(result, ensure_ascii=False, indent=2 if args.json else None))
+        elif args.command == "semantic":
+            import baton_semantic
+
+            project = pathlib.Path(args.project) if args.project else None
+            result = baton_semantic.manage(
+                st, args.semantic_cmd, project=project, endpoint=args.endpoint,
+                enabled=args.enabled, timeout_ms=args.timeout_ms,
+            )
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(f"semantic {args.semantic_cmd}")
+                for key, value in sorted(result.items()):
+                    print(f"  {key}: {json.dumps(value, ensure_ascii=False)}")
+            if result.get("cleanup_pending"):
+                print("WARNING: semantic index cleanup pending", file=sys.stderr)
+            if result.get("queue_cleanup_pending"):
+                print("WARNING: semantic index queue cleanup pending", file=sys.stderr)
+            if result.get("publication_warning"):
+                print("WARNING: semantic index publication durability unconfirmed", file=sys.stderr)
+            if result.get("success") is False:
+                return 2
         elif args.command == "why":
             project = pathlib.Path(args.project) if args.project else None
             result = st.why(args.key, include_private=args.include_private, project=project)
@@ -1633,6 +1750,15 @@ def main(argv: List[str] = None) -> int:
                         print(f"checkpoints-pruned: {row['project']} ({row['pruned_checkpoints']})")
                     elif row.get("error"):
                         print(f"heartbeat-archive-error: {row['project']}: {row['error']}", file=sys.stderr)
+        elif args.command == "migrate-memory":
+            report = st.migrate_memory_scope(pathlib.Path(args.project), args.old_project, apply=args.apply)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                print(f"{'APPLIED' if report['applied'] else 'DRY-RUN'}: {report['from']} -> {report['project']}")
+                print(f"source events={report['source_events']}, keys={report['source_keys']}, shared keys={report['shared_keys']}; event history unchanged")
+                if report.get("publication_warning"):
+                    print("WARNING: alias is published; durability confirmation failed", file=sys.stderr)
         elif args.command == "migrate":
             root = st.register_project(pathlib.Path(args.path))
             print(migrate_markdown(root, st))
@@ -1658,6 +1784,10 @@ def main(argv: List[str] = None) -> int:
                     diff_base=args.diff_base,
                     allow_nested=args.allow_nested,
                     task_type=args.task_type,
+                    web_domains=args.web_domain,
+                    permission_policy=args.permissions,
+                    parent_context=args.parent_context,
+                    stage=args.stage,
                 )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -1716,7 +1846,21 @@ def main(argv: List[str] = None) -> int:
                     run_id=args.run_id, wait_turn=args.wait, timeout=args.timeout,
                     followup=args.followup, force=args.force,
                 )
-                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"sent to {res['worker']} (round={res['round']}, terminal={res['terminal']})")
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    status = "sent" if res.get("delivered") else "delivery unknown"
+                    print(f"{status} to {res['worker']} (round={res['round']}, terminal={res['terminal']}, settled={res.get('settled', False)})")
+                    if not res.get("ok", True):
+                        print(res.get("message", "do not resend automatically; inspect the worker"))
+                        if res.get("timed_out"):
+                            print("wait timed out" if res.get("delivered") else "submission acknowledgement timed out")
+                if not res.get("ok", True):
+                    return 2
+            elif args.fleet_cmd == "stop":
+                res = fm.stop_worker(proj, args.worker, run_id=args.run_id, reason=args.reason)
+                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else
+                      f"stopped {res['worker']} (terminal={res['terminal']}, already_stopped={res['already_stopped']}; sandbox and reports retained)")
             elif args.fleet_cmd == "attach":
                 return fm.attach_worker(proj, args.worker, run_id=args.run_id)
             elif args.fleet_cmd == "apply":
@@ -1731,7 +1875,14 @@ def main(argv: List[str] = None) -> int:
                     return 1
             elif args.fleet_cmd == "clean":
                 res = fm.clean(proj, args.run_id, purge_reports=args.purge)
-                print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"cleaned {res['run_id']} ({len(res['cleaned_terminals'])} terminals removed; reports_preserved={res['reports_preserved']})")
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                elif res["cleanup_errors"]:
+                    print(f"cleanup incomplete for {res['run_id']}; retry fleet clean: " + "; ".join(res["cleanup_errors"]), file=sys.stderr)
+                else:
+                    print(f"cleaned {res['run_id']} ({len(res['cleaned_terminals'])} terminals removed; reports_preserved={res['reports_preserved']})")
+                if res["cleanup_errors"]:
+                    return 1
             elif args.fleet_cmd == "list":
                 rows = fm.list_runs(proj, limit=args.limit)
                 if args.json:

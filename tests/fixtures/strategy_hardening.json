@@ -1,0 +1,24 @@
+{
+  "description": "Authored regression counterexamples for nine reviewed strategy defects; not held-out traffic.",
+  "cases": [
+    {"id":"sh-001","issue":"action-object","query":"How should exported data be verified before handoff?","text":"At exported data handoff, we check spelling, and the report lists row counts.","accepted":false},
+    {"id":"sh-002","issue":"action-object","query":"How do we avoid duplicate payments when retrying?","text":"Payment retries log receipts, and the cache reuses the original idempotency key.","accepted":false},
+    {"id":"sh-003","issue":"explicit-id","query":"How do we avoid duplicate payments when retrying for `client_b`?","text":"client_b logs receipts, while client_a payment retries reuse the original idempotency key.","accepted":false},
+    {"id":"sh-004","issue":"explicit-id","query":"How do we avoid duplicate payments when retrying for `client_b`?","text":"client_b payment retries reuse the original idempotency key.","accepted":true},
+    {"id":"sh-005","issue":"different-object","query":"How should launcher shutdown handle child processes?","text":"Launcher shutdown terminates one child and waits for another child to exit.","accepted":false},
+    {"id":"sh-006","issue":"different-object","query":"文件交接时，如何确认接收方拿到的内容没有损坏？","text":"The recipient compares the digest of the received archive with a different archive digest at file handoff.","accepted":false},
+    {"id":"sh-007","issue":"nonfactual","query":"How do we avoid duplicate payments when retrying?","text":"支付重试未复用原幂等键。","accepted":false},
+    {"id":"sh-008","issue":"nonfactual","query":"How do we avoid duplicate payments when retrying?","text":"Payment retries don’t reuse the original idempotency key.","accepted":false},
+    {"id":"sh-009","issue":"nonfactual","query":"How do we avoid duplicate payments when retrying?","text":"假如发生支付重试，复用原幂等键。","accepted":false},
+    {"id":"sh-010","issue":"nonfactual","query":"How do we avoid duplicate payments when retrying?","text":"支付重试打算复用原幂等键。","accepted":false},
+    {"id":"sh-011","issue":"nonfactual","query":"How do we avoid duplicate payments when retrying?","text":"举例说明：支付重试复用原幂等键。","accepted":false},
+    {"id":"sh-012","issue":"alternative-denial","query":"How do we avoid duplicate payments when retrying?","text":"Payment retries reuse the original idempotency key rather than issuing a second charge, but this is not implemented.","accepted":false},
+    {"id":"sh-013","issue":"whitespace","query":" How do we avoid duplicate payments when retrying?","text":"Payment retries log receipts.","accepted":false},
+    {"id":"sh-014","issue":"bilingual-anchor","query":"How should the launcher handle child processes during shutdown?","text":"启动器退出后结束子进程，并等待子进程退出。","accepted":true},
+    {"id":"sh-015","issue":"supported-vocabulary","query":"How should exported data be verified before handoff?","text":"The engineer verifies exported data row counts before handoff.","accepted":true},
+    {"id":"sh-016","issue":"supported-vocabulary","query":"How should launcher shutdown handle child processes?","text":"During launcher shutdown, the runner terminates its subprocesses and waits for them to exit.","accepted":true},
+    {"id":"sh-017","issue":"result-negation","query":"How do we avoid duplicate payments when retrying?","text":"Payment retries reuse the original idempotency key and return no errors.","accepted":true},
+    {"id":"sh-018","issue":"result-negation","query":"How do we avoid duplicate payments when retrying?","text":"Payment retries reuse the original idempotency key without creating duplicate charges.","accepted":true},
+    {"id":"sh-019","issue":"result-negation","query":"How do we avoid duplicate payments when retrying?","text":"Payment retries not only reuse the original idempotency key but also return the first result.","accepted":true}
+  ]
+}

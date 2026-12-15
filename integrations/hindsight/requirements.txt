@@ -1,0 +1,4 @@
+# Optional service environment only. Never install into BATON's runtime.
+hindsight-api-slim[embedded-db,local-onnx]==1.3.2
+FlashRank==0.2.10
+onnxruntime==1.32.0

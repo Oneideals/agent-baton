@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "description": "Additional verification queries authored after the calibration-only margin choice was frozen. Not used for selecting or retuning thresholds.",
+  "cases": [
+    {"id": "verify-git", "group": "positive", "project": "alpha", "query": "git read-tree 为什么要构建新的临时索引再做 diff", "relevant": ["racy-git"]},
+    {"id": "verify-auth", "group": "positive", "project": "alpha", "query": "How can refresh_token writes be protected by a session mutex?", "relevant": ["refresh-lock"]},
+    {"id": "verify-db", "group": "positive", "project": "alpha", "query": "SQLite mode=ro and snapshots for locked session databases", "relevant": ["sqlite-readonly"]},
+    {"id": "verify-links", "group": "positive", "project": "alpha", "query": "应用修改前必须检查符号链接真实路径是否指向外部", "relevant": ["sandbox-symlink"]},
+    {"id": "verify-handoff", "group": "positive", "project": "alpha", "query": "SHA-256 如何保护跨工具交接附件的完整性", "relevant": ["handoff-integrity"]},
+    {"id": "verify-process", "group": "positive", "project": "alpha", "query": "无头任务超时后为什么要终止整个进程组", "relevant": ["process-timeout"]},
+    {"id": "verify-retry", "group": "positive", "project": "alpha", "query": "Retry-After", "relevant": ["retry-policy"]},
+    {"id": "verify-secrets", "group": "positive", "project": "global", "query": "保存日志之前清除 API Key 和 Bearer Token 的原则", "relevant": ["secret-redaction"]},
+    {"id": "verify-no-geology", "group": "unrelated", "project": "alpha", "query": "玄武岩在什么温度下开始熔化", "relevant": []},
+    {"id": "verify-no-bird", "group": "unrelated", "project": "global", "query": "Which birds migrate across the Sahara?", "relevant": []},
+    {"id": "verify-no-gpu", "group": "near_topic", "project": "alpha", "query": "CUDA 显存分配器的碎片问题如何调优", "relevant": []},
+    {"id": "verify-no-cache", "group": "near_topic", "project": "alpha", "query": "Redis 缓存淘汰算法应该选择 LRU 还是 LFU", "relevant": []},
+    {"id": "verify-no-beta", "group": "wrong_scope", "project": "global", "query": "Beta 数据库独立连接池的规则是什么", "relevant": []},
+    {"id": "verify-no-alpha", "group": "wrong_scope", "project": "beta", "query": "Alpha 项目会话级令牌刷新互斥锁的约定", "relevant": []},
+    {"id": "verify-no-algorithm", "group": "missing_detail", "project": "alpha", "query": "refresh_token 的 JWT 公钥轮换使用什么算法", "relevant": []},
+    {"id": "verify-no-storage", "group": "missing_detail", "project": "alpha", "query": "交接附件的 SHA-256 哈希具体保存在哪个文件中", "relevant": []}
+  ]
+}

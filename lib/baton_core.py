@@ -16,6 +16,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -613,8 +614,8 @@ class Store:
             return atomic_write(current_path, current_content)
         return current_path
 
-    def read_jsonl(self, path: pathlib.Path) -> List[Dict[str, Any]]:
-        if not path.exists():
+    def read_jsonl(self, path: pathlib.Path, *, strict: bool = False, dir_fd: Optional[int] = None) -> List[Dict[str, Any]]:
+        if not strict and not path.exists():
             return []
         result = []
         # `.split("\n")` NOT `.splitlines()`: the latter also breaks on U+0085 /
@@ -622,15 +623,26 @@ class Store:
         # inside JSONL string values. One valid record containing a pasted U+2028 was
         # torn into two `_malformed` sentinels, which then blocked `archive` and
         # `prune_project_heartbeats` for the whole store.
-        for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").split("\n"), 1):
+        if dir_fd is not None:
+            from baton_memory_migration import _read
+            text = _read(dir_fd, path.name, errors="strict" if strict else "replace")
+        else:
+            text = path.read_text(encoding="utf-8", errors="strict" if strict else "replace")
+        for n, line in enumerate(text.split("\n"), 1):
             if not line.strip():
                 continue
             try:
                 obj = json.loads(line)
                 if isinstance(obj, dict):
                     result.append(obj)
+                elif strict:
+                    raise ValueError("invalid JSONL event")
             except json.JSONDecodeError:
+                if strict:
+                    raise
                 result.append({"_malformed": n})
+        if strict and not result:
+            raise ValueError("empty memory source")
         return result
 
     def project_root(self, project: pathlib.Path) -> pathlib.Path:
@@ -652,10 +664,20 @@ class Store:
             atomic_write(self.projects_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         return project
 
-    def registered_projects(self) -> List[pathlib.Path]:
+    def registered_projects(self, *, strict: bool = False) -> List[pathlib.Path]:
         try:
             data = json.loads(self.projects_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            if strict:
+                if not isinstance(data, dict):
+                    raise ValueError("invalid project registry")
+                projects = [pathlib.Path(x) for x in data]
+                for project in projects:
+                    if not project.is_absolute() or not stat.S_ISDIR(project.stat().st_mode):
+                        raise ValueError("unavailable registered project")
+                return projects
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError("memory_source_unavailable") from exc
             return []
         return [pathlib.Path(x) for x in data if pathlib.Path(x).is_dir()]
 
@@ -4302,9 +4324,21 @@ class Store:
             return self.append_event(data)
         root = self.register_project(project)
         data["files"] = self.normalize_files(root, files or [])
-        return self.append_project_event(root, data)
+        event = self.append_project_event(root, data)
+        # Truth is committed first. Optional indexing only coalesces local work;
+        # it never calls a service or makes a memory write depend on that service.
+        try:
+            if (self.root / "semantic").is_dir():
+                from baton_semantic import queue_index
+                queue_index(self, root, event.get("id", ""))
+        except Exception:
+            pass  # Fingerprint validation still rejects stale derived indexes.
+        return event
 
-    def all_events(self, include_private: bool = False) -> List[Dict[str, Any]]:
+    def all_events(self, include_private: bool = False, *, strict: bool = False) -> List[Dict[str, Any]]:
+        if strict:
+            return [e for e in self._memory_source_events(None, True, strict=True)
+                    if include_private or not e.get("private")]
         events = []
         archive_dir = self.root / "archive"
         if archive_dir.is_dir():
@@ -4330,40 +4364,70 @@ class Store:
             key=lambda e: ts_sort_key(e.get("ts", "")),
         )
 
+    def migrate_memory_scope(self, project: pathlib.Path, old_project: str, apply: bool = False) -> Dict[str, Any]:
+        """Dry-run by default; explicit aliases never rewrite event truth."""
+        from baton_memory_migration import migrate
+        return migrate(self, project, old_project, apply=apply)
+
+    def _memory_source_events(self, project_path: Optional[str], all_scopes: bool, *,
+                              strict: bool = False) -> List[Dict[str, Any]]:
+        from baton_memory_migration import project_events
+        events = []
+        try:
+            # glob/exists can silently swallow permission and enumeration errors.
+            # Missing initial state is normal; missing archived or live revisions
+            # after rotation must never turn a partial history into a snapshot.
+            archive = self.root / "archive"
+            try:
+                archive.lstat()
+            except FileNotFoundError:
+                paths = []
+            else:
+                if archive.is_symlink():
+                    raise ValueError("unsafe memory archive")
+                paths = sorted(p for p in archive.iterdir() if p.match("workbench-*.jsonl"))
+            try:
+                self.workbench_path.lstat()
+            except FileNotFoundError:
+                if paths:
+                    raise
+            else:
+                paths.append(self.workbench_path)
+            for path in paths:
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("unsafe memory source")
+                events.extend(self.read_jsonl(path, strict=True) if strict else self.read_jsonl(path))
+            projects = (self.registered_projects(strict=True) if strict else self.registered_projects()) if all_scopes else ([pathlib.Path(project_path)] if project_path else [])
+            for project in projects:
+                events.extend(project_events(self, project.resolve(), strict=strict))
+            for event in events:
+                memory = event.get("kind") == "memory"
+                if "_malformed" in event or ((strict or memory) and validate_event(event)):
+                    raise ValueError("malformed memory source")
+                if not memory:
+                    continue
+                scope = event.get("project")
+                if (not event.get("summary") or (scope is not None and not isinstance(scope, str))
+                        or ("expires_at" in event and parse_ts(event["expires_at"]) is None)):
+                    raise ValueError("invalid memory source")
+            return sorted(events, key=lambda e: ts_sort_key(e.get("ts", "")))
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            if strict:
+                raise ValueError("memory_source_unavailable") from exc
+            return []  # Partial histories can resurrect an older public revision.
+
     def active_memories(
         self,
         project: Optional[pathlib.Path] = None,
         category: Optional[str] = None,
         all_scopes: bool = False,
         include_private: bool = False,
+        *, strict: bool = False,
     ) -> List[Dict[str, Any]]:
         if category is not None and category not in MEMORY_CATEGORIES:
             raise ValueError(f"invalid memory category: {category}")
         project_path = str(self.project_root(project)) if project is not None else None
-        if project_path is None and all_scopes:
-            source_events = self.all_events(include_private=True)
-        else:
-            source_events = []
-            archive_dir = self.root / "archive"
-            if archive_dir.is_dir():
-                for apath in sorted(archive_dir.glob("workbench-*.jsonl")):
-                    try:
-                        source_events.extend(self.read_jsonl(apath))
-                    except OSError:
-                        continue
-            try:
-                source_events.extend(self.read_jsonl(self.workbench_path))
-            except OSError:
-                pass
-            if project_path is not None:
-                try:
-                    source_events.extend(self.read_jsonl(pathlib.Path(project_path) / ".agent-baton" / "events.jsonl"))
-                except OSError:
-                    pass
-            source_events = sorted(
-                (e for e in source_events if "_malformed" not in e),
-                key=lambda e: ts_sort_key(e.get("ts", "")),
-            )
+        source_events = self._memory_source_events(project_path, project_path is None and all_scopes, strict=strict)
         latest = {}
         for event in source_events:
             if event.get("kind") != "memory":
@@ -4397,8 +4461,9 @@ class Store:
             raise ValueError("memory key must not be empty")
         proj_str = str(self.project_root(project)) if project is not None else None
         chain = [
-            event for event in self.all_events(include_private=include_private)
+            event for event in self._memory_source_events(proj_str, proj_str is None)
             if event.get("kind") == "memory" and event.get("memory_key") == key
+            and (include_private or not event.get("private"))
             and (proj_str is None or event.get("project") in (proj_str, None))
         ]
         chain.sort(key=lambda event: ts_sort_key(event.get("ts", "")))
@@ -4443,13 +4508,15 @@ class Store:
         limit: int = 20,
         top_k: Optional[int] = None,
         include_private: bool = False,
+        *, strict: bool = False,
     ) -> List[Dict[str, Any]]:
         effective_limit = top_k if top_k is not None else limit
         if effective_limit <= 0:
             raise ValueError("limit must be a positive integer")
         segments = self._split_query_segments(query)
         scored_matches = []
-        for event in self.active_memories(project=project, category=category, include_private=include_private):
+        for event in self.active_memories(project=project, category=category, include_private=include_private,
+                                          strict=strict):
             key = str(event.get("memory_key", "")).casefold()
             cat = str(event.get("category", "")).casefold()
             summary = str(event.get("summary", "")).casefold()
@@ -4516,9 +4583,9 @@ class Store:
     def _md_inline(value: Any) -> str:
         return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
 
-    def render_daily_review(self, day: dt.date, zone: ZoneInfo) -> tuple[str, int]:
+    def render_daily_review(self, day: dt.date, zone: ZoneInfo, *, strict: bool = False) -> tuple[str, int]:
         rows = []
-        for event in self.all_events():
+        for event in self.all_events(strict=strict):
             timestamp = parse_ts(event.get("ts", ""))
             if timestamp is None or timestamp.astimezone(zone).date() != day:
                 continue
@@ -4588,10 +4655,10 @@ class Store:
             lines.append("")
         return "\n".join(lines), len(rows)
 
-    def _latest_memories(self) -> Dict[str, Dict[str, Any]]:
+    def _latest_memories(self, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
         latest_by_scope_key: Dict[tuple[str, str], Dict[str, Any]] = {}
         key_scopes: Dict[str, set[str]] = {}
-        for event in self.active_memories(all_scopes=True):
+        for event in self.active_memories(all_scopes=True, strict=strict):
             key = event.get("memory_key")
             if not key:
                 continue
@@ -4654,8 +4721,8 @@ class Store:
             lines.append("")
         return "\n".join(lines) + "\n"
 
-    def render_memory_index(self, generated_at: str) -> Dict[str, str]:
-        latest_by_key = self._latest_memories()
+    def render_memory_index(self, generated_at: str, *, strict: bool = False) -> Dict[str, str]:
+        latest_by_key = self._latest_memories(strict=strict)
         lines = [
             "---",
             "tags:",
@@ -5377,6 +5444,13 @@ class Store:
     def security_report(self) -> Dict[str, Any]:
         issues: List[str] = []
         paths = [self.workbench_path, self.projects_path, self.root / "index.sqlite3"]
+        semantic_dir = self.root / "semantic"
+        paths.append(semantic_dir)
+        if semantic_dir.is_dir() and not semantic_dir.is_symlink():
+            try:
+                paths.extend(semantic_dir.iterdir())
+            except OSError:
+                issues.append(f"cannot inspect semantic state directory: {semantic_dir}")
         secret_scan_paths: List[pathlib.Path] = [self.workbench_path]
         hook_paths: List[tuple[pathlib.Path, bool]] = []  # (path, require_exec)
 
@@ -5781,9 +5855,11 @@ class Store:
         except Exception as exc:
             problems.append(f"malformed projects.json: {exc}")
 
+        from baton_memory_migration import problems as memory_scope_problems
         for project in self.registered_projects():
             p = project / ".agent-baton" / "events.jsonl"
             problems.extend(self._doctor_path(p))
+            problems.extend(memory_scope_problems(self, project.resolve()))
             pa = project / ".agent-baton" / "archive.jsonl"
             if pa.exists():
                 problems.extend(self._doctor_path(pa))

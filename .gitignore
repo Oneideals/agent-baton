@@ -8,6 +8,7 @@ LAST-RENAME-BACKUP
 backups/
 views/
 memory/
+/semantic/
 archive/
 
 # Python 缓存
@@ -25,3 +26,7 @@ PROGRESS.md
 .agent-baton.md
 .alma-snapshots
 non-git-fleets/
+# 本地索引与生成物
+index.sqlite3
+.index.lock
+.archify/

@@ -139,6 +139,25 @@ baton recall npm
 baton why npm-prefix-collision
 ```
 
+### 可选语义记忆检索（默认关闭）
+
+默认 `baton recall` 仍是离线词法检索，JSON 仍返回记忆列表，不访问模型服务。CLI 与 MCP 的显式增强查询共用来源校验和门禁：
+
+```bash
+baton semantic status --json
+baton recall "random_seed 的具体值是多少？" --project . --evidence --json
+# 只有服务已启用、项目已授权且索引有效时，才会访问本地语义服务
+baton recall "如何处理数据库锁竞争？" --project . --semantic --top-k 5 --json
+```
+
+`--evidence` / `--semantic` 的 JSON 返回 `memories` 与 `retrieval` 元数据对象；具体值和路径检查是有限语法，不是通用问答。语义索引仅同步明确授权项目的当前公开记忆，私有、过期、被替换的来源不能通过增强或降级复活。记忆写入先提交 BATON，再记录本地待同步标记；Hooks 和 Fleet 不等待语义服务。
+
+部署、开关、同步与删除边界见 [语义检索集成指南](docs/runbooks/semantic-retrieval.md)。可选服务的第三方依赖仅在 [独立 Hindsight 环境](integrations/hindsight/README.md)，不进入 BATON runtime。
+
+在 `--semantic` 查询上加 `--related` 可另看相关经验。`related` 仅供核对，不能使 `answer_sufficient` 成立。MCP 对应 `semantic=true, related=true`。
+
+[可选 Text-3 与记忆整理](docs/runbooks/text3.md) 使用独立授权和缓存，默认关闭。`baton text3 status --project . --json` 可离线查看状态。显式同步会通过 Magpie 将公开项目摘要发送至 AIHubMix，`recall --text3` 授权本次查询外发并可能计费。启动、交接和每日复盘的可选推荐均只读本地结果。
+
 ---
 
 ## 3. 核心机制：租约防踩踏与漂移检测
@@ -199,7 +218,7 @@ baton fleet ask "按第 2 条建议收敛后再复核" --scene critique --resume
 适合"多个异构模型同时独立改代码赛马 + 只读红队并行审计 + 存活终端随时交互追问"场景，支持 **`hc`、`tmux` 与零依赖 `pty`** 三后端：
 
 ```bash
-# 1. 扇出异构成员：:ro: 共享主目录只读，:rw: 自动获得 APFS CoW / git worktree 隔离沙盒
+# 1. 原生新会话扇出：:ro: 共享目录但任务禁止修改；:rw: 获得 APFS CoW / git worktree 隔离沙盒
 baton fleet dispatch \
   --goal "定位并发刷新令牌偶发 401 的根因并产出最小修复方案" \
   --context-file src/auth.py:40-130 \
@@ -231,9 +250,22 @@ baton fleet dispatch --float --backend hc --task-type lookup \
 
 > **任务类型说明（`--task-type`，默认 `auto`）**：支持 `auto`、`lookup`、`research`、`review`、`implement`、`plan`、`general`。`auto` 为每个 worker 独立走**本地保守规则**（非语义智能、不保证完美）：显式 `--task-type` > 已知 `--scene`（`plan`→`plan`、`review`/`critique`→`review`、`implement`→`implement`；`ask` 与自定义场景继续按任务文本推断）> 明确中英文任务词 > `:rw:` 兜底 `implement`、`:ro:` 兜底 `general`。**已知任务类别时推荐显式传 `--task-type`**，含糊任务使用 `general` 兜底或显式指定；`--task-type` 仅调整提示词与 `brief.md` 自动上下文（全 `lookup` 且无 `--scene` 时跳过 `git_facts` 与项目 `recall`），**不授予读写/执行权限，也不改变 `--scene` 权限与任务合同**。
 >
-> **显示模式说明（`dispatch`）**：默认（或 `--split`）在当前 Herdr / `tmux` 标签页内同页分屏；`--bg` 仅在后台 PTY 运行而不打开可见窗格；`--float` 仅支持本地 `hc` 后端且 Herdr UI 已运行时，在全部 worker 就绪并投递初始任务后仅对首个 worker 调用一次 `terminal.peek` 弹出悬浮窗（不触发分屏，条件不满足或与 `--bg`/`--split`/`--open`/`--on` 冲突时直接报错，不静默降级）。
+> **显示模式说明（`dispatch`）**：显式 `--split` 需要本机已启动的 Herdr UI 或调用方所在的 `tmux` 会话，不能与 `--bg`、远程 `--on` 或 `pty` 后端组合。直接调用 CLI 且未指定显示方式时，远程、独立 tmux 会话和 PTY 会按 `background` 记录。可见分屏时实时检查主 Agent 的 Herdr tab / `tmux` window。只有主 Agent 自己时，本批 worker 与主 Agent 在同一 tab/window 分屏；只要还有任何其他窗格（哪怕其中的 CLI 已退出），本批就新建只包含本批 worker 的阶段 tab/window，不再挤压主 tab 或重排旧阶段。判断依据是主 tab 的实际窗格，不依赖当前焦点或全局历史；首批窗格全部关闭或移走后，下一批会再次在主 tab 分屏；`--stage <名称>` 可指定阶段标签，省略时使用任务名称＋批次短 ID；`--bg` 仅在后台 PTY 运行而不打开可见窗格；`--float` 仅支持本地 `hc` 后端且 Herdr UI 已运行时，在全部 worker 就绪并投递初始任务后仅对首个 worker 调用一次 `terminal.peek` 弹出悬浮窗（不触发分屏，条件不满足或与 `--bg`/`--split`/`--open`/`--on` 冲突时直接报错，不静默降级）。
 >
-> **沙盒可靠性保障**：`_run_sandbox_git_diff` 使用 `git read-tree <baseline_sha>` 构建零 stat-cache 临时索引，彻底避免相同字节长度原地修改在跨整数秒边界触发 Git `racy-git` 静默漏检；`:ro:` 成员在 `collect` 时校验工作区防脏改；`dispatch` 中途任一环节失败自动回滚已启动进程、sandbox 与 worktree。
+> **自然语言派单路由**：技能先选择显示方式，再选择任务场景：**未指定时使用 `dispatch --split` 并显式选择 `hc` / `tmux`，明确浮窗用 `dispatch --float --backend hc`，明确无头才用 `fleet ask` 或 `dispatch --bg`**。单 worker、询问、调研、审查以及 `--scene ask` 不改变默认分屏；可见后端不可用时报告前提，不静默退到无头。可选 Claude Code 路由 Hook 的本人终端安装、验证与覆盖边界见[显示路由固化](docs/runbooks/fleet-display-routing.md)。
+>
+> **原生新会话权限（本地默认）**：`dispatch` 默认 `--permissions native`，为六种交互 CLI（Claude Code、Codex、Antigravity、Grok、pi、omp）启动加载自身账号、配置、MCP、skills/plugins 的新会话，并请求已授权的全权限执行模式；不需要父权限 JSON，不修改全局配置，也不因 `:ro:` 自动禁用 shell 网络或报告写入。`:ro:` 是禁止修改工作区的任务约束，不是强制只读沙箱；`:rw:` 隔离与 scene 合同不变。显式受限需求使用 `--permissions restricted`；远程 `--on` 默认仍受限。旧 `inherit + parent-context` 仅保留兼容。不同 CLI 的工具、父会话临时设置不会自动复制，实际认证、工具可用性、显式 deny/ask、Hook 与系统/组织策略仍适用，详见[原生会话与兼容权限模式](docs/runbooks/fleet-permission-inheritance.md)。`fleet ask` 是另一执行链，本次不改变。
+
+> **受限模式公开网页读取（显式授权）**：本地 Codex `:ro:` worker 可通过 `--permissions restricted` 和重复 `--web-domain <精确域名>` 获得 GET-only `fetch_public_page` MCP 工具，例如 `--web-domain www.weather.com.cn`。此模式保留 shell 的 `network.enabled=false`，只预批准这一受控工具，不放开浏览器 / CDP，也不修改全局配置。原生模式使用 CLI 自身可用且已授权的网络/MCP 工具，不组合 `--web-domain`。能力合同、边界和历史三种 CLI 实测见[网络与 MCP 权限排查](docs/runbooks/fleet-network-permissions.md)。
+>
+> **沙盒可靠性保障**：`_run_sandbox_git_diff` 使用 `git read-tree <baseline_sha>` 构建零 stat-cache 临时索引，彻底避免相同字节长度原地修改在跨整数秒边界触发 Git `racy-git` 静默漏检；`:ro:` 成员在 `collect` 时校验工作区防脏改；`dispatch` 中途失败会尝试回滚。若无法确认终端已停止，保留沙箱与报告。清理失败时记录 `cleanup_failed`，可用 `baton fleet clean <run-id>` 重试。`clean` 失败返回退出码 `1`，即使指定 `--purge` 也会保留运行记录。
+> 已确认终端 `missing` 视为已停止，hc 的 worker／自建父终端重复清理跳过已确认缺失的对象。通信失败、超时、非零退出或畸形状态不是消失证明，仍保留现场；当前 hc 缺失识别要求成功返回显式 `state=missing`，真实版本的 not-found 回执尚未实测核对。
+>
+> **应用与回合证据**：`apply` 在提取补丁前检查目标 worker。预检后会重新核对 worker、回合和补丁，并在项目事件锁内检查补丁涉及的路径。与活跃租约重叠时拒绝合并。仅接受已收敛且非工作中的 `done` / `idle` / `exited` 状态；工作中、阻塞、失败或状态不可确认时拒绝应用，先使用对应 run 的 `wait` / `attach` 处理。`collect --json` 新增 `round`、`report_exists`、`report_fresh`、`stale_report`；陈旧报告在摘要中标为 `[STALE]`，仍保留原始报告供查阅，不代表当前回合结论。新鲜度沿用报告时间戳基线，不等于报告质量验收；应用门禁也不是进程冻结或沙盒不可变保证。
+
+> **单成员停止与发送超时**：`baton fleet stop <worker> --run-id <id> --reason "<原因>"` 只停止指定 worker，保留沙盒、报告与可获取的终端文本快照；重复调用幂等，不影响其他成员。停止后 `wait` / `collect` 显示 `stopped`，不能再 `send` 或应用取消中的补丁，最终仍用 `clean` 清场。`send --wait --json` 区分 `delivered`、`settled`、`timed_out`：已投递但等待超时返回退出码 `2`，立即保存的回合不会丢失，**不要重复发送**，改用对应 run 的 `wait` / `attach`。提交确认丢失时 `delivered=null`，不推进回合，保存 `last_delivery_unknown=true` 。此时报告和完成标记不能确认本轮已完成，`apply` 和普通重发都会被拒绝。先用 `attach` 核实终端，仅在确认需要重试后使用 `send --force`。该选项也能覆盖场景轮数限制，不能复活已停止成员。
+
+编排路线、开源工具对照、证据限制与后续优化见[多智能体编排调研与优化](docs/runbooks/fleet-orchestration-comparison.md)。
 
 ---
 
@@ -329,6 +361,7 @@ baton rollback --file src/auth.py                  # 仅回滚单个文件，保
 
 - **6 大记忆分类**：`decision`、`lesson`、`plan`、`project`、`progress`、`preference`，支持 `--scope`、`--source-session`、`--confidence low|medium|high`、`--expires-at <ISO-8601>`、`--superseded-by <replacement-key>`。
 - **`baton recall` & `baton why <key>`**：按权重要素排序并自动对中文执行 Bigram 部分匹配；作废历史保留可追溯演进链。
+- **项目搬迁后的记忆恢复**：`baton migrate-memory --project /path/to/current --from /path/to/old` 默认只预览，显式 `--apply` 写入当前项目的路径映射，不改写事件；`doctor` 检测未映射身份。见 [项目记忆路径迁移](docs/runbooks/memory-path-migration.md)。
 - **`baton review`**：渲染每日复盘与分类永久记忆索引到 Obsidian Vault（或环境变量 `BATON_MEMORY_VAULT`，默认 `~/.agent-baton/memory`）。
 
 ### 本地 Stdio MCP 服务（[`bin/baton-mcp`](bin/baton-mcp)）
@@ -407,10 +440,11 @@ baton fleet member <name> <kind> [--model M] [--effort E] [--env-file PATH] [--s
 baton fleet models <member> [--json]
 baton fleet set <scene> [--order A,B] [--member M] [--model MOD] [--effort E] [--json]
 baton fleet ask "<task>" [--project 路径] [--scene <id>] [--to <member>] [--me <member>] [--resume <member:sid>] [--diff <base>] [--model M] [--effort E] [--allow-dirty] [--force] [--allow-nested] [--json]
-baton fleet dispatch [--project 路径] --goal '...' --worker '<cli>:<ro|rw>:<task>' [--context-file path[:lines]] [--note '...'] [--isolation auto|cow|worktree] [--backend auto|hc|tmux|pty] [--on <machine>] [--split] [--bg] [--float] [--open] [--scene <scene>] [--task-type auto|lookup|research|review|implement|plan|general] [--diff <base>] [--allow-nested] [--json]
+baton fleet dispatch [--project 路径] --goal '...' --worker '<cli>:<ro|rw>:<task>' [--context-file path[:lines]] [--note '...'] [--isolation auto|cow|worktree] [--backend auto|hc|tmux|pty] [--on <machine>] [--split] [--stage <阶段名称>] [--bg] [--float] [--open] [--scene <scene>] [--task-type auto|lookup|research|review|implement|plan|general] [--web-domain <精确域名>] [--permissions native|restricted|inherit] [--parent-context <私有JSON路径>] [--diff <base>] [--allow-nested] [--json]
 baton fleet wait [run_id] [--project 路径] [--any] [--timeout 300] [--json]
 baton fleet collect [run_id] [--project 路径] [--full <worker|all>] [--diff <worker|all>] [--json]
 baton fleet send <worker> "<prompt>" [--project 路径] [--run-id <id>] [--wait] [--followup] [--force] [--timeout 180] [--json]
+baton fleet stop <worker> [--project 路径] [--run-id <id>] [--reason "<原因>"] [--json]
 baton fleet attach <worker> [--project 路径] [--run-id <id>]
 baton fleet apply [run_id] --pick <worker> [--project 路径] [--tool T] [--json]
 baton fleet clean [run_id] [--project 路径] [--purge] [--json]

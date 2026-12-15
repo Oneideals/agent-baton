@@ -22,6 +22,9 @@ import json, os, pathlib, re, sys
 
 state_file = pathlib.Path(os.environ["FAKE_HC_STATE"])
 state = json.loads(state_file.read_text("utf-8")) if state_file.exists() else {"seq": 0, "terms": {}, "sent": [], "cmds": []}
+if os.environ.get("FAKE_HERDR_STATE") and os.environ.get("HC_TERMINAL_ID"):
+    caller = os.environ["HC_TERMINAL_ID"]
+    state["terms"].setdefault(caller, {"address": caller, "name": "caller", "labels": {}, "state": "live"})
 
 def save():
     state_file.write_text(json.dumps(state, indent=2), "utf-8")
@@ -127,7 +130,8 @@ elif cmd == "get":
             if v["name"] == target:
                 t = v; break
     if not t:
-        sys.exit(1)
+        print(json.dumps({"state": "missing"}))
+        sys.exit(0)
     print(json.dumps(t))
 elif cmd == "read":
     target = args[-1]
@@ -144,6 +148,9 @@ elif cmd == "send":
     msg = args[-1]
     state["sent"].append({"target": target, "message": msg})
     t = state["terms"].get(target)
+    if t:
+        t["turn"] = int(t.get("turn", 0)) + 1
+        t["status"] = {"state": "done"}
     if t and ("Write the result report to:" in msg or "Report file:" in msg or "Write your full detailed report" in msg):
         run_sim_worker(t, msg)
     save()
@@ -266,129 +273,130 @@ class HerdrTilePlanTests(unittest.TestCase):
 
 
 class HerdrBalanceGeometryTests(unittest.TestCase):
-    """Regression tests with a geometry simulator, not a call-only mock.
+    """Exercise arrange_ui against half-splits, cell rounding and targeted resizing."""
 
-    The simulator models Herdr's live behaviour: a resize changes the focused
-    pane and its adjacent neighbour by an integer number of columns derived
-    from the requested pixels and a (possibly wrong) assumed px/col factor.
-    """
-
-    class _Sim:
-        def __init__(self, widths, px_per_col):
-            self.widths = list(widths)
-            self.px_per_col = px_per_col
-            self.focused = 0
-            self.calls = []
-
-        def focus(self, idx):
-            self.focused = idx
-            self.calls.append(("focus", idx))
-
-        def resize(self, direction, px):
-            i = self.focused
-            delta = max(1, int(round(px / self.px_per_col)))
-            self.calls.append(("resize", i, direction, px, delta))
-            if direction == "left":
-                # Verified live Herdr: focus i + resize left widens i, narrows i-1.
-                self.widths[i] += delta
-                if i > 0:
-                    self.widths[i - 1] -= delta
-            elif direction == "right":
-                # Verified live Herdr: focus i + resize right widens i, narrows i+1.
-                self.widths[i] += delta
-                if i + 1 < len(self.widths):
-                    self.widths[i + 1] -= delta
-
-    def _balance(self, widths, *, px_per_col, actual_px_per_col=8.45, n_workers=3):
+    def _arrange(self, count, *, px_per_col=8, cols=240, rows=72, geometry=True,
+                 ignore_resize=False, shared=True, gap=1, stale=False):
         from unittest import mock
 
-        sim = self._Sim(widths, actual_px_per_col)
-        backend = bf.HcBackend.__new__(bf.HcBackend)
+        backend = bf.HcBackend()
+        context = dict(active=True, herdr_bin='app', space_id='s', caller_tab='main',
+                       caller_pane='p0', caller_terminal='w0', prev_pane='unrelated')
+        spaces = [{'id': 's', 'tabs': [{'id': 'main', 'terminals': [
+            {'terminal': 'w0', 'pane': 'p0'}]}]}]
+        if not shared:
+            spaces[0]['tabs'][0]['terminals'].append({'terminal': 'old', 'pane': 'old-pane'})
+        status = {'tab': 'main', 'focused_pane': 'p0'}
+        rects = {'p0': [0, 0, cols, rows]}
+        calls = []
+        pair = None
+        pending_sizes = {}
 
-        def cols_of(_addr):
-            return sim.widths[0]
-
-        # The method builds addrs/panes/cols_of internally; model a fresh state
-        # object around the simulator by patching its collaborators.
-        def _query_herdr_spaces(_bin, timeout=3):
-            return [{
-                "tabs": [{
-                    "terminals": [
-                        {"terminal": f"w{j}", "pane": f"p{j}"}
-                        for j in range(len(sim.widths))
-                    ]
-                }]
-            }]
-
-        ui_ctx = {
-            "active": True,
-            "herdr_bin": "/fake/herdr-app",
-            "prev_pane": "p0",
-            "space_id": "sp",
-        }
-        launched = [{"terminal": f"w{j}"} for j in range(1, len(sim.widths))]
-        panes = [f"p{j}" for j in range(len(sim.widths))]
-
-        def fake_herdr_do(_bin, cmd, payload=None, timeout=5):
-            if cmd == "pane.focus":
-                pane = payload.get("pane")
-                idx = panes.index(pane) if pane in panes else 0
-                sim.focus(idx)
-            elif cmd == "pane.resize":
-                sim.resize(payload["direction"], payload["px"])
+        def do(_bin, cmd, payload):
+            nonlocal pair
+            calls.append((cmd, payload))
+            if cmd == 'pane.focus':
+                status['focused_pane'] = payload['pane']
+            elif cmd == 'terminal.keep':
+                anchor = status['focused_pane']
+                pane = 'p' + payload['terminal'][1:]
+                status['focused_pane'] = pane
+                if 'place' not in payload:
+                    status['tab'] = 'stage'
+                    rects[pane] = [0, 0, cols, rows]
+                else:
+                    axis = 0 if payload['place'] == 'right' else 1
+                    pair = (anchor, pane, axis)
+                    left = rects[anchor]
+                    right = rects[pane] = left.copy()
+                    if stale:
+                        pending_sizes[anchor] = left.copy()
+                        pending_sizes[pane] = [0, 0, 200, 120]  # PTY before the UI redraw
+                    left[axis + 2] = (left[axis + 2] - gap) // 2
+                    right[axis + 2] -= left[axis + 2] + gap
+                    right[axis] += left[axis + 2] + gap
+            elif cmd == 'pane.resize':
+                anchor, pane, axis = pair
+                grow_left = payload['pane'] == anchor
+                self.assertEqual(payload['pane'], anchor if grow_left else pane)
+                self.assertEqual(payload['direction'], (('right', 'down') if grow_left else ('left', 'up'))[axis])
+                if not ignore_resize:
+                    delta = round(payload['px'] / (px_per_col if axis == 0 else 16))
+                    if not grow_left:
+                        delta = -delta
+                    rects[anchor][axis + 2] += delta
+                    rects[pane][axis] += delta
+                    rects[pane][axis + 2] -= delta
+            else:
+                self.assertEqual(cmd, 'tab.rename')
             return True, {}
 
-        def fake_hc_json(args, timeout=8, check=False):
-            if args and args[0] == "get":
-                addr = args[1]
-                idx = 0 if addr == "w0" else int(addr[1:])
-                return {"cols": sim.widths[idx]}
-            return {}
+        def hc(args, **kwargs):
+            calls.append(('get', args[1]))
+            if not geometry:
+                return {}
+            pane = 'p' + args[1][1:]
+            rect = pending_sizes.pop(pane, rects[pane])
+            return {'cols': rect[2], 'rows': rect[3]}
 
-        # Use env main address "w0" so cols_of maps to the simulator.
-        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "w0"}), \
-             mock.patch.object(bf, "_query_herdr_spaces", _query_herdr_spaces), \
-             mock.patch.object(backend, "_hc_json", fake_hc_json), \
-             mock.patch.object(backend, "_herdr_do", fake_herdr_do), \
-             mock.patch.object(bf.time, "sleep", lambda _s: None):
-            backend._herdr_balance_main(ui_ctx, launched)
-        return sim
+        def locate(_bin, addr, tab_id=None):
+            pane = 'p' + addr[1:]
+            self.assertIn(pane, rects)
+            return status['tab'], pane, 's'
 
-    def test_four_equal_columns_converge_with_empirical_calibration(self):
-        # Three workers now target four equal full-height columns. Old code
-        # stopped at 53/51/49/49; the feedback solver must converge.
-        sim = self._balance([53, 51, 49, 49], px_per_col=8.45, actual_px_per_col=8.45, n_workers=3)
-        self.assertLessEqual(max(sim.widths) - min(sim.widths), 1, sim.widths)
-        self.assertTrue(any(c[0] == "resize" and c[3] >= 1 for c in sim.calls))
+        workers = [{'terminal': f'w{i}'} for i in range(1, count + 1)]
+        with mock.patch.object(bf, '_herdr_stage_lock'), \
+             mock.patch.object(bf, '_query_herdr_spaces', return_value=spaces), \
+             mock.patch.object(bf, '_query_herdr_status', return_value=status), \
+             mock.patch.object(backend, '_wait_stage_terminal', side_effect=locate), \
+             mock.patch.object(backend, '_herdr_do', side_effect=do), \
+             mock.patch.object(backend, '_hc_json', side_effect=hc), \
+             mock.patch.object(bf.time, 'sleep'):
+            self.assertEqual(backend.arrange_ui(context, workers, 'a1'), count)
+        self.assertEqual(context['stage_in_main_tab'], shared)
+        if shared:
+            self.assertEqual(status['focused_pane'], 'p0')
+        else:
+            self.assertEqual(status['tab'], 'stage')
+            self.assertEqual(rects['p0'], [0, 0, cols, rows])
+        return rects, calls
 
-    def test_four_equal_columns_converge_when_px_per_col_is_wrong(self):
-        # Calibration must survive a font/zoom where the old fixed guess was bad.
-        sim = self._balance([56, 49, 48, 49], px_per_col=8.45, actual_px_per_col=12.0, n_workers=3)
-        self.assertLessEqual(max(sim.widths) - min(sim.widths), 1, sim.widths)
+    def test_three_columns_size_outer_divider_before_second_keep(self):
+        rects, calls = self._arrange(2, cols=209, rows=54)
+        self.assertEqual(calls[0], ('get', 'w0'))
+        self.assertEqual([cmd for cmd, _ in calls if cmd != 'get'],
+                         ['terminal.keep', 'pane.resize', 'terminal.keep', 'pane.focus'])
+        self.assertEqual([r[3] for r in rects.values()], [54] * 3)
+        for rect, target in zip(rects.values(), [83, 62, 62]):
+            self.assertAlmostEqual(rect[2], target, delta=1)
 
-    def test_balance_uses_max_error_not_flat_mean_for_grid(self):
-        # 6 workers -> a 2x3 worker grid. The main split must be measured against
-        # the top visual row only: 80 + 30 + 30 = 140, target main = 35. The old
-        # sum-of-all-panes denominator produced 50 and under-corrected by 30.
-        sim = self._balance([80, 30, 30, 20, 20, 20, 20], px_per_col=8.45,
-                            actual_px_per_col=8.45, n_workers=6)
-        resizes = [c for c in sim.calls if c[0] == "resize"]
-        self.assertTrue(resizes)
-        # Error is -45 cols (clamped to a 240 px resize step). The old flat-mean
-        # error was only 30 cols and capped at 240 too, so assert the *sequence*
-        # must make multiple proportional corrections to reach the row target.
-        self.assertGreaterEqual(len(resizes), 3)
+    def test_geometry_matches_design_at_different_font_sizes(self):
+        for px in (8.45, 12, 7):
+            for count in range(1, 13):
+                with self.subTest(count=count, px=px):
+                    rects, calls = self._arrange(count, px_per_col=px)
+                    targets = bf._herdr_layout_tree(count + 1).target_rects(240, 72)
+                    for cell, target in targets.items():
+                        for actual, expected in zip(rects[f'p{cell}'], target):
+                            self.assertAlmostEqual(actual, expected, delta=3, msg=str(rects))
+                    self.assertLessEqual(sum(c == 'pane.resize' for c, _ in calls), 2 * (count - 1))
 
-    def test_four_worker_grid_balances_to_main_quarter(self):
-        # 4 workers -> main | (w1/w3) | (w2/w4). The three top-level columns
-        # must land at 25 / 37.5 / 37.5, not stay at the placement default.
-        sim = self._balance([50, 40, 30, 25, 25], px_per_col=8.45,
-                            actual_px_per_col=8.45, n_workers=4)
-        total = float(sum(sim.widths[:3]))
-        self.assertAlmostEqual(sim.widths[0], total * 0.25, delta=2)
-        self.assertAlmostEqual(sim.widths[1], total * 0.375, delta=2)
-        self.assertAlmostEqual(sim.widths[2], total * 0.375, delta=2)
-        self.assertTrue(any(c[0] == "resize" for c in sim.calls))
+    def test_reserve_later_dividers_and_ignore_pre_redraw_pty_sizes(self):
+        rects, calls = self._arrange(3, cols=209, rows=54, gap=3, stale=True)
+        self.assertEqual([r[2] for r in rects.values()], [50, 50, 50, 50])
+        self.assertEqual(sum(c == 'pane.resize' for c, _ in calls), 2)
+
+    def test_worker_only_stage_uses_whole_tab(self):
+        rects, calls = self._arrange(3, shared=False)
+        self.assertEqual([p.get('place') for c, p in calls if c == 'terminal.keep'], [None, 'right', 'right'])
+        for i in (1, 2, 3):
+            self.assertAlmostEqual(rects[f'p{i}'][2], 80, delta=1)
+
+    def test_missing_geometry_or_unresponsive_resize_never_changes_topology(self):
+        for geometry in (True, False):
+            rects, calls = self._arrange(2, geometry=geometry, ignore_resize=True)
+            self.assertEqual([r[3] for r in rects.values()], [72] * 3)
+            self.assertEqual(sum(c == 'pane.resize' for c, _ in calls), int(geometry))
 
 
 class BatonFleetTests(unittest.TestCase):
@@ -438,6 +446,36 @@ class BatonFleetTests(unittest.TestCase):
             env.update(extra_env)
         return subprocess.run([str(CLI), *args], cwd=self.repo, env=env, capture_output=True, text=True)
 
+    def test_web_domain_cli_forwarding_manifest_and_prompt_are_scoped(self):
+        # Fake HC and Codex: no real CLI agents, network, approval or billing.
+        fake_bin = self.home / "fake_bin"
+        fake_bin.mkdir()
+        codex = fake_bin / "codex"
+        codex.write_text("#!/bin/sh\nexit 1\n")
+        codex.chmod(0o755)
+        disp = self._cli(
+            "fleet", "dispatch", "--permissions", "restricted", "--backend", "hc", "--bg", "--task-type", "lookup",
+            "--goal", "public lookup", "--web-domain", "WWW.EXAMPLE.COM",
+            "--web-domain", "www.example.com", "--worker", "web:codex:ro:lookup",
+            "--worker", "native:agy:ro:lookup", "--json",
+            extra_env={"PATH": str(fake_bin) + os.pathsep + self.env.get("PATH", "")},
+        )
+        self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+        manifest = json.loads(disp.stdout)
+        web_worker, native_worker = manifest["workers"]
+        self.assertEqual(web_worker["web_domains"], ["www.example.com"])
+        self.assertRegex(web_worker["web_reader_name"], r"^baton_web_[0-9a-f]+$")
+        self.assertIn(web_worker["web_reader_name"], " ".join(web_worker["launch_command"]))
+        self.assertEqual(native_worker["web_domains"], [])
+        self.assertIsNone(native_worker["web_reader_name"])
+        state = json.loads(self.hc_state.read_text())
+        web_prompt = state["terms"][web_worker["terminal"]]["prompt"]
+        self.assertIn(web_worker["web_reader_name"] + ".fetch_public_page", web_prompt)
+        self.assertIn("www.example.com", web_prompt)
+        native_prompt = state["terms"][native_worker["terminal"]]["prompt"]
+        self.assertNotIn(web_worker["web_reader_name"], native_prompt)
+        self.assertIn("native search_web", native_prompt)
+
     def test_template_self_send_bug_repair_and_six_cli_templates(self):
         buggy = self.templates_dir / "reviewer.md"
         buggy.write_text('name: reviewer\nReport:\n`hc send $HC_TERMINAL_ID "<your report>"`\n', encoding="utf-8")
@@ -463,7 +501,7 @@ class BatonFleetTests(unittest.TestCase):
 
         # Simulate calling from inside Herdr pane `t99`
         disp = self._cli(
-            "fleet", "dispatch",
+            "fleet", "dispatch", "--bg",
             "--goal", "Compare two greeting fixes and audit safety",
             "--context-file", "app.py:1-2",
             "--note", "Keep function signature unchanged",
@@ -486,10 +524,12 @@ class BatonFleetTests(unittest.TestCase):
         self.assertIn("Keep function signature unchanged", brief_text)
         self.assertIn("Never drop token_v2 field", brief_text)
 
-        # Verify literal parent terminal `t99` was injected into worker prompts (not $HC_TERMINAL_ID)
+        # Native workers deliver reports/final replies without a worker-side callback.
+        self.assertEqual(manifest["permissions"]["policy"], "native")
         hc_data = json.loads(self.hc_state.read_text(encoding="utf-8"))
         for term in hc_data["terms"].values():
-            self.assertIn("hc send t99", term["prompt"])
+            self.assertIn("Native Session Contract", term["prompt"])
+            self.assertNotIn("hc send t99", term["prompt"])
             self.assertNotIn("$HC_TERMINAL_ID", term["prompt"])
 
         # Verify untracked .env survived into APFS CoW sandboxes AND main repo was NOT mutated by rw workers
@@ -543,7 +583,7 @@ class BatonFleetTests(unittest.TestCase):
         ).stdout.strip()
 
         disp = subprocess.run(
-            [str(CLI), "fleet", "dispatch", "--project", str(linked_wt),
+            [str(CLI), "fleet", "dispatch", "--bg", "--project", str(linked_wt),
              "--goal", "Patch inside linked worktree safely",
              "--worker", "wt-fix:pi:rw:Update greet in linked worktree", "--json"],
             cwd=linked_wt, env=dict(self.env, HC_TERMINAL_ID="t88"),
@@ -598,7 +638,7 @@ class BatonFleetTests(unittest.TestCase):
         self._git("commit", "-qm", "add obsolete")
 
         disp = self._cli(
-            "fleet", "dispatch", "--goal", "Remove obsolete file",
+            "fleet", "dispatch", "--bg", "--goal", "Remove obsolete file",
             "--worker", "cleaner:pi:rw:Delete obsolete", "--json",
             extra_env={"HC_TERMINAL_ID": "t77"},
         )
@@ -631,7 +671,7 @@ class BatonFleetTests(unittest.TestCase):
         )
         fail_hc.chmod(0o755)
         res = self._cli(
-            "fleet", "dispatch", "--goal", "boom test",
+            "fleet", "dispatch", "--bg", "--goal", "boom test",
             "--worker", "w1:codex:ro:ok", "--worker", "w2:grok:rw:boom",
             extra_env={"BATON_HC_BIN": str(fail_hc)},
         )
@@ -886,7 +926,8 @@ class TmuxRealBackendTests(unittest.TestCase):
         # Create stub executable CLIs in self.home/bin (each launches a small interactive Python worker)
         self.stub_bin = self.home / "bin"
         self.stub_bin.mkdir()
-        self._write_stub_cli("codex", trust_prompt=True, use_osc=True)
+        # Normal native sessions model a workspace already trusted by the user.
+        self._write_stub_cli("codex", trust_prompt=False, use_osc=True)
         self._write_stub_cli("pi", trust_prompt=False, use_osc=False)
 
         self.env = dict(
@@ -1079,6 +1120,7 @@ while True:
         self.assertEqual((self.repo / "app.py").read_text("utf-8"), "def greet():\n    return 'tmux-pi-patched'\n")
 
         cl = json.loads(self._cli("fleet", "clean", "--json").stdout)
+        self.assertFalse(cl["cleanup_errors"], cl)
         self.assertEqual(len(cl["cleaned_terminals"]), 2)
         self.assertTrue(pathlib.Path(fix_w["report_path"]).is_file())
         ls_tmux = subprocess.run([self.tmux_bin, "-L", self.sock, "ls"], capture_output=True, text=True)
@@ -1093,6 +1135,8 @@ while True:
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         _, parent_pane = parent_out.split("|")
+        parent_geometry = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", parent_pane,
+            "#{window_id}|#{pane_width}|#{pane_height}"], capture_output=True, text=True, check=True).stdout
 
         disp = self._cli(
             "fleet", "dispatch",
@@ -1108,9 +1152,61 @@ while True:
         w = manifest["workers"][0]
         self.assertEqual(w["tmux_kind"], "pane")
         self.assertNotEqual(w["terminal"], parent_pane)
+        self.assertEqual(manifest["stage_tab"], w["tmux_window"])
+        self.assertEqual(w["tmux_window"], parent_geometry.split("|")[0])
+        self.assertTrue(manifest["stage_in_main_tab"])
+        first_geometry = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", parent_pane,
+            "#{window_id}|#{pane_width}|#{pane_height}"], capture_output=True, text=True, check=True).stdout
+        self.assertNotEqual(first_geometry, parent_geometry)
+        first_layout = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", parent_pane,
+            "#{window_layout}"], capture_output=True, text=True, check=True).stdout
+        second = self._cli("fleet", "dispatch", "--backend", "tmux", "--split", "--stage", "phase two",
+            "--goal", "another stage", "--worker", "later:pi:ro:Inspect app.py", "--json",
+            extra_env={"TMUX": f"/tmp/tmux-{os.getuid()}/{self.sock},1,0", "TMUX_PANE": parent_pane})
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        second_manifest = json.loads(second.stdout)
+        self.assertNotEqual(second_manifest["stage_tab"], manifest["stage_tab"])
+        after_geometry = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", parent_pane,
+            "#{window_id}|#{pane_width}|#{pane_height}"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(after_geometry, first_geometry)
+        after_layout = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", parent_pane,
+            "#{window_layout}"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(after_layout, first_layout)
+        self.assertFalse(second_manifest["stage_in_main_tab"])
+        first_alive = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", w["terminal"], "#{window_id}"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(first_alive, manifest["stage_tab"])
 
+        # An exited CLI whose pane is still there does not free the main window.
+        subprocess.run([self.tmux_bin, "-L", self.sock, "respawn-pane", "-k", "-t", w["terminal"], "false"], check=True)
+        pane_dead = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", w["terminal"], "#{pane_dead}"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(pane_dead, "1")
+        third = self._cli("fleet", "dispatch", "--backend", "tmux", "--split", "--stage", "phase three",
+            "--goal", "dead pane still present", "--worker", "later2:pi:ro:Inspect app.py", "--json",
+            extra_env={"TMUX": f"/tmp/tmux-{os.getuid()}/{self.sock},1,0", "TMUX_PANE": parent_pane})
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+        third_manifest = json.loads(third.stdout)
+        self.assertFalse(third_manifest["stage_in_main_tab"])
+        self.assertNotEqual(third_manifest["stage_tab"], manifest["stage_tab"])
+
+        # Closing the pane for real leaves the main window alone again.
+        subprocess.run([self.tmux_bin, "-L", self.sock, "kill-pane", "-t", w["terminal"]], check=True)
+        main_geometry = subprocess.run([self.tmux_bin, "-L", self.sock, "display-message", "-p", "-t", parent_pane,
+            "#{window_id}|#{pane_width}|#{pane_height}"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(main_geometry, parent_geometry)
+        fourth = self._cli("fleet", "dispatch", "--backend", "tmux", "--split", "--stage", "phase four",
+            "--goal", "main alone again", "--worker", "again:pi:ro:Inspect app.py", "--json",
+            extra_env={"TMUX": f"/tmp/tmux-{os.getuid()}/{self.sock},1,0", "TMUX_PANE": parent_pane})
+        self.assertEqual(fourth.returncode, 0, fourth.stdout + fourth.stderr)
+        fourth_manifest = json.loads(fourth.stdout)
+        self.assertTrue(fourth_manifest["stage_in_main_tab"])
+        self.assertEqual(fourth_manifest["stage_tab"], manifest["stage_tab"])
+        self.assertEqual(fourth_manifest["workers"][0]["tmux_window"], manifest["stage_tab"])
         self._cli("fleet", "wait", "--timeout", "20", "--json")
-        self._cli("fleet", "clean", "--json")
+        for run in (manifest, second_manifest, third_manifest, fourth_manifest):
+            cleaned = self._cli("fleet", "clean", run["run_id"], "--json")
+            self.assertEqual(cleaned.returncode, 0, cleaned.stdout + cleaned.stderr)
 
         # Parent session & pane MUST still be alive after `clean`!
         panes = subprocess.run(
@@ -1269,7 +1365,8 @@ class PtyRealBackendTests(unittest.TestCase):
         os.chmod(self.sock_dir, 0o700)
         self.stub_bin = self.home / "bin"
         self.stub_bin.mkdir()
-        self._write_stub_cli("codex", trust_prompt=True, probe_osc=True)
+        # Trust dialogs are tested separately; native must not auto-confirm them.
+        self._write_stub_cli("codex", trust_prompt=False, probe_osc=True)
         self._write_stub_cli("pi", trust_prompt=False, probe_osc=False)
 
         py_dir = str(pathlib.Path(sys.executable).resolve().parent)
@@ -1415,6 +1512,52 @@ while True:
         p.write_text(script, encoding="utf-8")
         p.chmod(0o755)
 
+    def test_pty_send_timeout_then_single_stop_preserves_sibling(self):
+        stub = self.stub_bin / "pi"
+        stub.write_text(stub.read_text(encoding="utf-8").replace(
+            '    if cleaned:\n        emit_osc("working")',
+            '    if cleaned:\n        emit_osc("working")\n        if cleaned == "slow":\n            import time\n            time.sleep(30)',
+        ), encoding="utf-8")
+        dispatched = self._cli("fleet", "dispatch", "--backend", "pty", "--goal", "timeout then stop",
+                               "--worker", "fix:pi:rw:patch app", "--worker", "audit:codex:ro:inspect app", "--json")
+        self.assertEqual(dispatched.returncode, 0, dispatched.stdout + dispatched.stderr)
+        manifest = json.loads(dispatched.stdout)
+        self.addCleanup(lambda: self._cli("fleet", "clean", manifest["run_id"], "--purge", "--json"))
+        initial = self._cli("fleet", "wait", manifest["run_id"], "--timeout", "15", "--json")
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        self.assertTrue(json.loads(initial.stdout)["all_settled"])
+        fix, audit = manifest["workers"]
+        report = pathlib.Path(fix["report_path"])
+        original = report.read_text(encoding="utf-8")
+        sent = self._cli("fleet", "send", "fix", "slow", "--run-id", manifest["run_id"],
+                         "--wait", "--timeout", "1", "--json")
+        self.assertEqual(sent.returncode, 2, sent.stdout + sent.stderr)
+        result = json.loads(sent.stdout)
+        self.assertTrue(result["delivered"])
+        self.assertTrue(result["timed_out"])
+        self.assertFalse(result["settled"])
+        self.assertEqual(result["round"], 2)
+        rdir = self.repo / ".agent-baton" / "fleets" / manifest["run_id"]
+        saved = json.loads((rdir / "manifest.json").read_text(encoding="utf-8"))["workers"][0]
+        self.assertEqual(saved["round"], 2)
+        self.assertTrue(saved["last_wait_timeout"])
+        self.assertTrue(saved["last_delivered_at"])
+        collected = json.loads(self._cli("fleet", "collect", manifest["run_id"], "--json").stdout)
+        self.assertTrue(collected["workers"][0]["stale_report"])
+        stopped = self._cli("fleet", "stop", "fix", "--run-id", manifest["run_id"], "--json")
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertTrue(json.loads(stopped.stdout)["stopped"])
+        self.assertTrue(pathlib.Path(fix["sandbox"]).is_dir())
+        self.assertEqual(report.read_text(encoding="utf-8"), original)
+        self.assertTrue(pathlib.Path(audit["sock_path"]).exists())
+        still_usable = self._cli("fleet", "send", "audit", "check sibling", "--run-id", manifest["run_id"],
+                                 "--wait", "--timeout", "10", "--json")
+        self.assertEqual(still_usable.returncode, 0, still_usable.stdout + still_usable.stderr)
+        self.assertTrue(json.loads(still_usable.stdout)["delivered"])
+        waited = json.loads(self._cli("fleet", "wait", manifest["run_id"], "--timeout", "10", "--json").stdout)
+        self.assertIn("fix", waited["stopped_workers"])
+        self.assertTrue(waited["all_settled"])
+
     def test_pty_full_lifecycle_auto_fallback_without_hc_or_tmux(self):
         # Neither hc nor tmux available -> `auto` selects `pty`!
         disp = self._cli(
@@ -1540,6 +1683,30 @@ while True:
         c_res = json.loads(self._cli("fleet", "collect", "--full", "term", "--json").stdout)
         self.assertIn("ATTACH_ECHO:still_alive_after_detach", c_res["workers"][0]["summary"])
         self._cli("fleet", "clean", "--purge", "--json")
+
+    def test_pty_native_trust_blocks_without_automatic_confirmation(self):
+        # A real PTY runs only the local stub CLI, never a model or MCP server.
+        self._write_stub_cli("codex", trust_prompt=True, probe_osc=True)
+        for policy in ("native", "restricted"):
+            with self.subTest(policy=policy):
+                disp = self._cli(
+                    "fleet", "dispatch", "--backend", "pty", "--bg",
+                    "--permissions", policy, "--goal", "Test workspace trust",
+                    "--worker", "audit:codex:ro:Inspect app.py", "--json",
+                )
+                self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
+                manifest = json.loads(disp.stdout)
+                try:
+                    first = manifest["workers"][0]["first_message"]
+                    if policy == "native":
+                        self.assertFalse(first["sent"])
+                        self.assertIn("user workspace trust confirmation", first["reason"])
+                        self.assertFalse(pathlib.Path(manifest["workers"][0]["report_path"]).exists())
+                    else:
+                        self.assertTrue(first["sent"], first)
+                finally:
+                    cleaned = self._cli("fleet", "clean", manifest["run_id"], "--purge", "--json")
+                    self.assertEqual(cleaned.returncode, 0, cleaned.stdout + cleaned.stderr)
 
     def test_pty_canonical_echo_long_prompt_is_complete_once(self):
         import re, time
@@ -1726,10 +1893,12 @@ while True:
         (sbox / "escape_link.txt").write_text("modified\n", encoding="utf-8")
         manifest = {
             "run_id": "run-sym", "status": "running", "isolation": "worktree",
-            "workers": [{"name": "w1", "agent": "codex", "mode": "rw", "sandbox": str(sbox), "baseline_sha": base_sha, "terminal": "t1"}],
+            "workers": [{"name": "w1", "agent": "codex", "mode": "rw", "sandbox": str(sbox), "baseline_sha": base_sha, "terminal": "t1", "report_path": str(rdir / "w1.md")}],
         }
         bf.atomic_write(rdir / "manifest.json", json.dumps(manifest))
-        with self.assertRaises(RuntimeError):
+        with mock.patch.object(bf.HcBackend, "inspect_worker", return_value={
+            "live_status": "done", "working": False, "settled": True,
+        }), self.assertRaisesRegex(RuntimeError, "git apply check failed"):
             orch.apply_worker(self.repo, run_id="run-sym", worker_name="w1")
         backup_file = rdir / "pre-apply-backup-w1" / "escape_link.txt"
         # Either not backed up as regular file from outside target, or symlink itself copied without dereferencing outside target
@@ -1856,47 +2025,7 @@ while True:
         fake_herdr = self.home / f"fake_herdr_app_{suffix}.py"
         herdr_state = self.home / f"herdr_state_{suffix}.json"
         fake_herdr.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, sys\n"
-            "st_path = pathlib.Path(os.environ['FAKE_HERDR_STATE'])\n"
-            "hc_path = pathlib.Path(os.environ['FAKE_HC_STATE'])\n"
-            "st = json.loads(st_path.read_text('utf-8')) if st_path.exists() else {\n"
-            "    'calls': [], 'fail_keep': False, 'fail_status': False, 'fail_peek': False,\n"
-            "    'active_space': 'sp_main', 'active_tab': 'tb_main',\n"
-            "}\n"
-            "args = sys.argv[1:]\n"
-            "st.setdefault('calls', []).append(args)\n"
-            "if args == ['status']:\n"
-            "    st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
-            "    if st.get('fail_status'):\n"
-            "        print(json.dumps({'error': 'herdr ui not running'}))\n"
-            "        sys.exit(1)\n"
-            "    print(json.dumps({'space': st['active_space'], 'tab': st['active_tab'], 'focused_pane': 'p_main', 'agent': 't_caller'}))\n"
-            "    sys.exit(0)\n"
-            "if args == ['ls']:\n"
-            "    st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
-            "    hc = json.loads(hc_path.read_text('utf-8')) if hc_path.exists() else {'terms': {}}\n"
-            "    tabs = [{'id': st['active_tab'], 'name': '1', 'active': True, 'terminals': [{'terminal': 't_caller', 'pane': 'p_main'}]}]\n"
-            "    for addr, info in hc.get('terms', {}).items():\n"
-            "        tb_id = (info.get('labels') or {}).get('herdr.tab')\n"
-            "        if (info.get('labels') or {}).get('herdr.space') == st['active_space'] and tb_id:\n"
-            "            tabs.append({'id': tb_id, 'name': 'fleet', 'active': False, 'terminals': [{'terminal': addr, 'pane': f'p_{addr}'}]})\n"
-            "    print(json.dumps({'spaces': [{'id': st['active_space'], 'name': 'repo', 'folder': os.getcwd(), 'active': True, 'tabs': tabs}]}))\n"
-            "    sys.exit(0)\n"
-            "if args[:2] == ['do', 'terminal.peek']:\n"
-            "    hc = json.loads(hc_path.read_text('utf-8')) if hc_path.exists() else {'sent': []}\n"
-            "    st['peek_saw_sent'] = [s.get('target') for s in hc.get('sent', [])]\n"
-            "    st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
-            "    if st.get('fail_peek'):\n"
-            "        print(json.dumps({'error': 'peek unavailable'}))\n"
-            "        sys.exit(1)\n"
-            "    print(json.dumps({'ok': True}))\n"
-            "    sys.exit(0)\n"
-            "st_path.write_text(json.dumps(st, indent=2), 'utf-8')\n"
-            "if args[:2] == ['do', 'terminal.keep'] and st.get('fail_keep'):\n"
-            "    print(json.dumps({'error': 'cannot keep headless child'}))\n"
-            "    sys.exit(1)\n"
-            "print(json.dumps({'ok': True}))\n",
+            (ROOT / "tests" / "fleet_herdr_stub.py").read_text("utf-8"),
             encoding="utf-8",
         )
         fake_herdr.chmod(0o755)
@@ -1906,15 +2035,14 @@ while True:
             "BATON_HC_TEMPLATES_DIR": str(tpl_dir),
             "BATON_HERDR_APP_BIN": str(fake_herdr),
             "FAKE_HERDR_STATE": str(herdr_state),
+            "HC_TERMINAL_ID": "t_caller",
         }
         return hc_state_file, herdr_state, env_herdr
 
-    def test_herdr_a1_visible_tab_split_by_default_bg_opt_out_and_fallback(self):
+    def test_herdr_stage_tabs_by_default_bg_opt_out_and_no_fallback(self):
         hc_state_file, herdr_state, env_herdr = self._make_fake_herdr_harness("herdr")
 
-        # 1) Default: workers split in the caller's current tab, main conversation pane = cell 0.
-        #    No dedicated tab (no tab.rename/tab.select), no herdr.tab label; 3 workers -> 4 cells
-        #    (2x2 grid): w1 right of main, w2 down from main, w3 right of w2.
+        # 1) First batch shares the caller tab; later batches get worker-only tabs.
         disp = self._cli(
             "fleet", "dispatch",
             "--goal", "Visible A1 fleet test",
@@ -1932,20 +2060,36 @@ while True:
         hc_st = json.loads(hc_state_file.read_text("utf-8"))
         hs_st = json.loads(herdr_state.read_text("utf-8"))
         t_addrs = [w["terminal"] for w in mf_default["workers"]]
-        for addr in t_addrs:
-            labels = hc_st["terms"][addr].get("labels", {})
-            self.assertNotIn("herdr.tab", labels, "must not create a dedicated fleet tab")
-            self.assertNotIn("herdr.space", labels, "current-tab splits need no space label")
+        self.assertEqual(mf_default["herdr_tab"], mf_default["stage_tab"])
+        self.assertEqual(mf_default["stage_tab"], "tb_main")
+        self.assertTrue(mf_default["stage_in_main_tab"])
+        stage_tab = next(t for t in hs_st["tabs"] if t["id"] == mf_default["stage_tab"])
+        self.assertEqual([t["terminal"] for t in stage_tab["terminals"]], ["t_caller", *t_addrs])
+        self.assertEqual(stage_tab["name"], "main")
 
         do_calls = [c for c in hs_st["calls"] if c and c[0] == "do"]
         self.assertFalse(any(c[1] == "pane.split" for c in do_calls), f"broken pane.split must never be called: {do_calls}")
-        self.assertFalse(any(c[1] in ("tab.rename", "tab.select") for c in do_calls), f"no dedicated tab expected: {do_calls}")
+        self.assertEqual(sum(c[1] == "tab.rename" for c in do_calls), 0)
         keep_calls = [(c[1], json.loads(c[2])) for c in do_calls if c[1] == "terminal.keep"]
         self.assertEqual(
-            [(p["terminal"], p["place"]) for _, p in keep_calls],
-            [(t_addrs[0], "right"), (t_addrs[1], "right"), (t_addrs[2], "right")],
+            [(p["terminal"], p.get("place")) for _, p in keep_calls],
+            [(addr, "right") for addr in t_addrs],
         )
-        self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+        # A second phase must leave the first phase's tab/terminals intact.
+        first_tab_snapshot = dict(stage_tab)
+        second = self._cli("fleet", "dispatch", "--stage", "phase two", "--goal", "next",
+            "--worker", "later:codex:ro:lookup", "--json", extra_env=env_herdr)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        mf_second = json.loads(second.stdout)
+        self.assertNotEqual(mf_second["stage_tab"], mf_default["stage_tab"])
+        self.assertTrue(mf_second["stage_name"].startswith("phase two · "))
+        new_state = json.loads(herdr_state.read_text("utf-8"))
+        self.assertEqual(next(t for t in new_state["tabs"] if t["id"] == mf_default["stage_tab"]), first_tab_snapshot)
+        self.assertFalse(mf_second["stage_in_main_tab"])
+        self.assertEqual(new_state["tabs"][0], first_tab_snapshot)
+        self.assertEqual(sum(c[:2] == ["do", "tab.rename"] for c in new_state["calls"]), 1)
+        self._cli("fleet", "clean", mf_default["run_id"], "--purge", "--json", extra_env=env_herdr)
+        self._cli("fleet", "clean", mf_second["run_id"], "--purge", "--json", extra_env=env_herdr)
 
         # 2) `--bg` suppresses ALL Herdr GUI actions & space/tab labels
         herdr_state.unlink()
@@ -1972,8 +2116,7 @@ while True:
             self.assertEqual([c for c in hs_bg["calls"] if c and c[0] == "do"], [])
         self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
 
-        # 3) Explicit `--split` is now equivalent to the default: split in the current tab,
-        #    main session counted as a cell. 2 workers -> 3 cells: w1 right of main, w2 down from main.
+        # 3) Explicit --split also places the first batch in the main tab.
         herdr_state.unlink(missing_ok=True)
         hc_state_file.unlink(missing_ok=True)
         disp_sp = self._cli(
@@ -1991,15 +2134,16 @@ while True:
         hc_sp = json.loads(hc_state_file.read_text("utf-8"))
         hs_sp = json.loads(herdr_state.read_text("utf-8"))
         sp_addrs = [w["terminal"] for w in mf_sp["workers"]]
-        self.assertNotIn("herdr.tab", hc_sp["terms"][sp_addrs[0]].get("labels", {}))
+        self.assertEqual(mf_sp["stage_tab"], "tb_main")
+        self.assertTrue(mf_sp["stage_in_main_tab"])
         sp_keep = [(c[1], json.loads(c[2])) for c in hs_sp["calls"] if c[:2] == ["do", "terminal.keep"]]
         self.assertEqual(
-            [(p["terminal"], p["place"]) for _, p in sp_keep],
-            [(sp_addrs[0], "right"), (sp_addrs[1], "right")],
+            [(p["terminal"], p.get("place")) for _, p in sp_keep],
+            [(addr, "right") for addr in sp_addrs],
         )
         self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
 
-        # 4) Fallback when `terminal.keep` fails: labels remaining worker with `herdr.space` + `hc keep`
+        # 4) Placement failure must not fall back to the old tab or headless mode.
         herdr_state.write_text(json.dumps({"calls": [], "fail_keep": True, "active_space": "sp_main", "active_tab": "tb_main"}), "utf-8")
         hc_state_file.unlink()
         disp_fb = self._cli(
@@ -2009,12 +2153,11 @@ while True:
             "--json",
             extra_env=env_herdr,
         )
-        self.assertEqual(disp_fb.returncode, 0, disp_fb.stdout + disp_fb.stderr)
-        hc_fb = json.loads(hc_state_file.read_text("utf-8"))
-        w2_addr = json.loads(disp_fb.stdout)["workers"][1]["terminal"]
-        self.assertEqual(hc_fb["terms"][w2_addr]["labels"].get("herdr.space"), "sp_main")
-        self.assertTrue(hc_fb["terms"][w2_addr].get("keep"))
-        self._cli("fleet", "clean", "--purge", "--json", extra_env=env_herdr)
+        self.assertNotEqual(disp_fb.returncode, 0)
+        self.assertIn("no current-tab fallback", disp_fb.stderr)
+        failed_state = json.loads(herdr_state.read_text("utf-8"))
+        self.assertEqual(failed_state["tabs"][0]["terminals"], [{"terminal": "t_caller", "pane": "p_main"}])
+        self.assertEqual(sum(c[:2] == ["do", "terminal.keep"] for c in failed_state["calls"]), 1)
 
     def test_herdr_float_dispatch_peeks_once_after_delivery_and_sets_manifest(self):
         hc_state_file, herdr_state, env_herdr = self._make_fake_herdr_harness("float_ok")
@@ -2077,7 +2220,8 @@ while True:
                 fm.dispatch(self.repo, backend="hc", floating=True, goal="delivery failure",
                             worker_specs=["w1:agy:ro:scan", "w2:agy:ro:review"])
             peek.assert_not_called()
-        self.assertEqual(json.loads(hc_state_file.read_text("utf-8"))["terms"], {})
+        remaining = json.loads(hc_state_file.read_text("utf-8"))["terms"]
+        self.assertEqual(set(remaining), {"t_caller"}, "rollback must preserve the caller")
         calls = json.loads(herdr_state.read_text("utf-8"))["calls"]
         self.assertFalse(any(call and call[0] == "do" for call in calls))
         self.assertEqual(list((self.repo / ".agent-baton/fleets").glob("fl-*")), [])
@@ -2192,7 +2336,7 @@ while True:
         self.assertNotEqual(res.returncode, 0)
 
         hc_st = json.loads(hc_state_file.read_text("utf-8"))
-        self.assertEqual(hc_st["terms"], {}, "all started workers and owned coordinator must be rolled back")
+        self.assertEqual(set(hc_st["terms"]), {"t_caller"}, "roll back workers, not the caller")
         self.assertFalse(any(c and c[0] in ("keep", "label") for c in hc_st["cmds"]), hc_st["cmds"])
 
         hs_st = json.loads(herdr_state.read_text("utf-8"))
@@ -2291,12 +2435,22 @@ while True:
             p.write_text(
                 f"#!/usr/bin/env python3\n"
                 f"import sys, time\n"
+                # This visibility fixture does not implement the sandbox probe.
+                # Reject it before the interactive worker's keep-alive sleep.
+                f"if sys.argv[1:2] == ['sandbox']: sys.exit(1)\n"
                 f"sys.stdout.write('\\x1b]7501;state=idle:app={nm}\\x1b\\\\\\n❯ '); sys.stdout.flush()\n"
                 f"time.sleep(20)\n",
                 encoding="utf-8",
             )
             p.chmod(0o755)
         env["PATH"] = f"{stub}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        probe = subprocess.run(
+            [sys.executable, str(stub / "codex"), "sandbox"],
+            env=env, capture_output=True, text=True, timeout=2,
+        )
+        self.assertEqual(probe.returncode, 1)
+        self.assertEqual(probe.stdout, "")
+        self.assertEqual(probe.stderr, "")
 
         try:
             parent_out = subprocess.run(
@@ -2399,7 +2553,99 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
             env.update(extra_env)
         return subprocess.run([str(CLI), *args], cwd=cwd or self.repo, env=env, capture_output=True, text=True)
 
-    def test_ro_mode_uses_sandboxed_commands_never_dangerous_bypass(self) -> None:
+    def test_cli_stop_preserves_target_artifacts_and_other_workers(self) -> None:
+        dispatched = self._cli("fleet", "dispatch", "--bg", "--backend", "hc", "--goal", "single stop",
+                               "--worker", "fix:pi:rw:patch app", "--worker", "audit:pi:ro:inspect app", "--json")
+        self.assertEqual(dispatched.returncode, 0, dispatched.stdout + dispatched.stderr)
+        manifest = json.loads(dispatched.stdout)
+        self.addCleanup(lambda: self._cli("fleet", "clean", manifest["run_id"], "--purge", "--json"))
+        fix, audit = manifest["workers"]
+        report = pathlib.Path(fix["report_path"])
+        original = report.read_text(encoding="utf-8")
+        sandbox = pathlib.Path(fix["sandbox"])
+        stopped = self._cli("fleet", "stop", "fix", "--run-id", manifest["run_id"], "--reason", "manual halt", "--json")
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        result = json.loads(stopped.stdout)
+        self.assertTrue(result["stopped"])
+        self.assertFalse(result["already_stopped"])
+        self.assertEqual(result["reason"], "manual halt")
+        self.assertTrue(pathlib.Path(result["stop_screen_path"]).is_file())
+        self.assertTrue(sandbox.is_dir())
+        self.assertEqual(report.read_text(encoding="utf-8"), original)
+        state = json.loads(self.hc_state.read_text(encoding="utf-8"))
+        self.assertNotIn(fix["terminal"], state["terms"])
+        self.assertEqual(state["terms"][audit["terminal"]]["state"], "live")
+        again = self._cli("fleet", "stop", "fix", "--run-id", manifest["run_id"], "--json")
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertTrue(json.loads(again.stdout)["already_stopped"])
+        state_after = json.loads(self.hc_state.read_text(encoding="utf-8"))
+        kill_calls = [c for c in state_after["cmds"] if c[:2] == ["kill", fix["terminal"]]]
+        self.assertEqual(len(kill_calls), 1)
+        collected = json.loads(self._cli("fleet", "collect", manifest["run_id"], "--json").stdout)
+        self.assertEqual(collected["workers"][0]["status"], "stopped")
+        self.assertFalse(collected["workers"][0]["working"])
+        rejected = self._cli("fleet", "send", "fix", "wake up", "--run-id", manifest["run_id"], "--force")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("stopped", rejected.stderr)
+        applied = self._cli("fleet", "apply", manifest["run_id"], "--pick", "fix")
+        self.assertNotEqual(applied.returncode, 0)
+        self.assertIn("stopped", applied.stderr)
+        cleaned = self._cli("fleet", "clean", manifest["run_id"], "--json")
+        self.assertEqual(cleaned.returncode, 0, cleaned.stdout + cleaned.stderr)
+        self.assertFalse(json.loads(cleaned.stdout)["cleanup_errors"])
+        self.assertFalse(sandbox.exists())
+        self.assertTrue(report.is_file())
+
+    def test_cli_apply_refuses_working_worker_then_accepts_settled(self) -> None:
+        dispatched = self._cli("fleet", "dispatch", "--bg", "--backend", "hc", "--goal", "apply gate",
+                               "--worker", "fix:pi:rw:patch app", "--json")
+        self.assertEqual(dispatched.returncode, 0, dispatched.stdout + dispatched.stderr)
+        manifest = json.loads(dispatched.stdout)
+        worker = manifest["workers"][0]
+        state = json.loads(self.hc_state.read_text(encoding="utf-8"))
+        state["terms"][worker["terminal"]]["status"] = {"state": "working"}
+        self.hc_state.write_text(json.dumps(state), encoding="utf-8")
+        original = (self.repo / "app.py").read_text(encoding="utf-8")
+        head = self._git("rev-parse", "HEAD").stdout
+        refused = self._cli("fleet", "apply", manifest["run_id"], "--pick", "fix", "--json")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("not ready", refused.stdout + refused.stderr)
+        self.assertEqual((self.repo / "app.py").read_text(encoding="utf-8"), original)
+        rdir = self.repo / ".agent-baton" / "fleets" / manifest["run_id"]
+        self.assertFalse((rdir / "apply-fix.patch").exists())
+        self.assertFalse((rdir / "pre-apply-backup-fix").exists())
+        state["terms"][worker["terminal"]]["status"] = {"state": "done"}
+        self.hc_state.write_text(json.dumps(state), encoding="utf-8")
+        applied = self._cli("fleet", "apply", manifest["run_id"], "--pick", "fix", "--json")
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self.assertTrue(json.loads(applied.stdout)["applied"])
+        self.assertIn("fix-patched", (self.repo / "app.py").read_text(encoding="utf-8"))
+        self.assertEqual(self._git("rev-parse", "HEAD").stdout, head)
+
+    def test_cli_collect_exposes_stale_report_in_json_and_text(self) -> None:
+        dispatched = self._cli("fleet", "dispatch", "--bg", "--backend", "hc", "--goal", "report gate",
+                               "--worker", "audit:pi:ro:inspect app", "--json")
+        self.assertEqual(dispatched.returncode, 0, dispatched.stdout + dispatched.stderr)
+        manifest = json.loads(dispatched.stdout)
+        worker = manifest["workers"][0]
+        report = pathlib.Path(worker["report_path"])
+        original = report.read_text(encoding="utf-8")
+        worker["round"] = 2
+        worker["boot_report_mtime_ns"] = report.stat().st_mtime_ns
+        rdir = self.repo / ".agent-baton" / "fleets" / manifest["run_id"]
+        (rdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        collected = self._cli("fleet", "collect", manifest["run_id"], "--json")
+        self.assertEqual(collected.returncode, 0, collected.stdout + collected.stderr)
+        result = json.loads(collected.stdout)["workers"][0]
+        self.assertTrue(result["stale_report"])
+        self.assertFalse(result["report_fresh"])
+        self.assertEqual(result["round"], 2)
+        text = self._cli("fleet", "collect", manifest["run_id"], "--full", "audit")
+        self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
+        self.assertIn("[STALE: report predates round 2", text.stdout)
+        self.assertEqual(report.read_text(encoding="utf-8"), original)
+
+    def test_restricted_ro_mode_uses_sandboxed_commands_never_dangerous_bypass(self) -> None:
         forbidden = {
             "--dangerously-skip-permissions",
             "--dangerously-bypass-approvals-and-sandbox",
@@ -2408,11 +2654,11 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         }
         wdir = self.home / "workers"
         for agent in bf.SUPPORTED_AGENTS:
-            ro_argv = bf.resolve_agent_command(agent, "ro", writable_dirs=(wdir,))
+            ro_argv = bf.resolve_agent_command(agent, "ro", writable_dirs=(wdir,), permission_policy="restricted")
             for bad in forbidden:
                 self.assertNotIn(bad, ro_argv, f"{agent}:ro must never pass {bad}")
 
-        codex_ro = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,))
+        codex_ro = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,), permission_policy="restricted")
         self.assertIn("-s", codex_ro)
         self.assertIn("read-only", codex_ro)
         # codex `-s read-only` rejects `--add-dir` (no additional writable roots) and exits 1
@@ -2420,18 +2666,18 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         self.assertNotIn("--add-dir", codex_ro)
         self.assertNotIn(str(wdir), codex_ro)
 
-        agy_ro = bf.resolve_agent_command("agy", "ro", writable_dirs=(wdir,))
+        agy_ro = bf.resolve_agent_command("agy", "ro", writable_dirs=(wdir,), permission_policy="restricted")
         self.assertIn("--add-dir", agy_ro)
         self.assertIn(str(wdir), agy_ro)
 
-        claude_ro = bf.resolve_agent_command("claude", "ro")
+        claude_ro = bf.resolve_agent_command("claude", "ro", permission_policy="restricted")
         if os.name != "nt":
             self.assertIn("--settings", claude_ro)
             self.assertTrue(any("sandbox" in a for a in claude_ro))
 
         # :rw: keeps full sandbox command
-        self.assertIn("--dangerously-skip-permissions", bf.resolve_agent_command("claude", "rw"))
-        self.assertIn("--dangerously-bypass-approvals-and-sandbox", bf.resolve_agent_command("codex", "rw"))
+        self.assertIn("--dangerously-skip-permissions", bf.resolve_agent_command("claude", "rw", permission_policy="restricted"))
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", bf.resolve_agent_command("codex", "rw", permission_policy="restricted"))
 
     def test_codex_ro_profile_flags_are_read_only_plus_report_dir(self) -> None:
         import tomllib
@@ -2466,12 +2712,12 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
 
     def test_codex_ro_argv_uses_profile_only_after_verification(self) -> None:
         wdir = self.home / "workers"
-        legacy = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,))
+        legacy = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,), permission_policy="restricted")
         self.assertIn("-s", legacy)
         self.assertIn("read-only", legacy)
         self.assertNotIn("-c", legacy)
 
-        prof = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,), codex_profile_token="a1b2c3d4")
+        prof = bf.resolve_agent_command("codex", "ro", writable_dirs=(wdir,), codex_profile_token="a1b2c3d4", permission_policy="restricted")
         self.assertEqual(prof[:3], ["codex", "--no-daemon", "-a"])
         self.assertNotIn("-s", prof)
         self.assertNotIn("--add-dir", prof)
@@ -2479,8 +2725,8 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         self.assertIn('default_permissions="baton_fleet_ro_a1b2c3d4"', prof)
 
         self.assertEqual(
-            bf.resolve_agent_command("codex", "rw"),
-            bf.resolve_agent_command("codex", "rw", writable_dirs=(wdir,), codex_profile_token="a1b2c3d4"),
+            bf.resolve_agent_command("codex", "rw", permission_policy="restricted"),
+            bf.resolve_agent_command("codex", "rw", writable_dirs=(wdir,), codex_profile_token="a1b2c3d4", permission_policy="restricted"),
         )
 
     def test_verify_codex_ro_profile_accepts_only_report_dir_writable(self) -> None:
@@ -2559,7 +2805,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
         with mock.patch.dict(os.environ, self.env):
             with mock.patch.object(bf, "verify_codex_ro_profile", return_value=True) as verified:
-                mf = fm.dispatch(self.repo, goal="profile", worker_specs=["a:codex:ro:inspect", "b:agy:ro:review"])
+                mf = fm.dispatch(self.repo, goal="profile", worker_specs=["a:codex:ro:inspect", "b:agy:ro:review"], bg=True, permission_policy="restricted")
             self.assertEqual(mf["codex_ro_profile"], "enabled")
             self.assertEqual(verified.call_count, 1)
             self.assertEqual(verified.call_args.kwargs["working_dir"], self.repo)
@@ -2577,7 +2823,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
             self.assertNotIn("cannot write files", prompt_for(mf, by_name["a"]))
 
             with mock.patch.object(bf, "verify_codex_ro_profile", return_value=False):
-                mf2 = fm.dispatch(self.repo, goal="fallback", worker_specs=["a:codex:ro:inspect", "b:agy:ro:review"])
+                mf2 = fm.dispatch(self.repo, goal="fallback", worker_specs=["a:codex:ro:inspect", "b:agy:ro:review"], bg=True, permission_policy="restricted")
             self.assertEqual(mf2["codex_ro_profile"], "fallback")
             by2 = {w["name"]: w for w in mf2["workers"]}
             self.assertFalse(by2["a"]["report_writable"])
@@ -2588,7 +2834,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
             self.assertNotIn("cannot write files", prompt_for(mf2, by2["b"]))
 
             with mock.patch.object(bf, "verify_codex_ro_profile", side_effect=AssertionError("must not probe")):
-                mf3 = fm.dispatch(self.repo, goal="no codex", worker_specs=["b:agy:ro:review"])
+                mf3 = fm.dispatch(self.repo, goal="no codex", worker_specs=["b:agy:ro:review"], bg=True, permission_policy="restricted")
             self.assertIsNone(mf3["codex_ro_profile"])
             self.assertTrue(mf3["workers"][0]["report_writable"])
 
@@ -2596,7 +2842,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         # 1. Both BATON_FLEET_WORKER and AGENT_CAST_ACTIVE must block dispatch
         for env_key, val in (("BATON_FLEET_WORKER", "fl-1:w1"), ("AGENT_CAST_ACTIVE", "1")):
             r = self._cli(
-                "fleet", "dispatch", "--goal", "nested", "--worker", "a:codex:ro:check",
+                "fleet", "dispatch", "--bg", "--goal", "nested", "--worker", "a:codex:ro:check",
                 extra_env={env_key: val},
             )
             self.assertNotEqual(r.returncode, 0, f"{env_key} failed to block nested dispatch")
@@ -2612,7 +2858,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
 
         # 3. HcBackend wraps worker launch with env -u <scrub> BATON_FLEET_WORKER=<run>:<w>
         disp = self._cli(
-            "fleet", "dispatch", "--goal", "check hc env", "--worker", "audit:codex:ro:inspect", "--json",
+            "fleet", "dispatch", "--bg", "--goal", "check hc env", "--worker", "audit:codex:ro:inspect", "--json",
         )
         self.assertEqual(disp.returncode, 0, disp.stdout + disp.stderr)
         hc_data = json.loads(self.hc_state.read_text(encoding="utf-8"))
@@ -2622,9 +2868,10 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         self.assertIn("BATON_FLEET_WORKER=", joined_hc)
         self.assertIn("-u ANTIGRAVITY_AGENT", joined_hc)
         self.assertIn("-u CODEX_THREAD_ID", joined_hc)
-        # RO codex launch must use read-only sandbox, not dangerous bypass
-        self.assertIn("read-only", joined_hc)
-        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", joined_hc)
+        # Default native execution is independent of the RO assignment.
+        self.assertNotIn("read-only", joined_hc)
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", joined_hc)
+        self.assertNotIn("--dangerously-bypass-hook-trust", joined_hc)
 
         # 4. PtyBackend spec.json injects BATON_FLEET_WORKER into extra_env
         from unittest import mock
@@ -2673,7 +2920,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
     def test_ro_tamper_detects_commit_revert_and_non_git_mutation(self) -> None:
         # Case A: pre-existing dirty file gets silently reverted by RO worker
         (self.repo / "app.py").write_text("def greet():\n    return 'user-wip'\n", encoding="utf-8")
-        disp_a = self._cli("fleet", "dispatch", "--goal", "ro audit A", "--worker", "a:codex:ro:read", "--json")
+        disp_a = self._cli("fleet", "dispatch", "--bg", "--goal", "ro audit A", "--worker", "a:codex:ro:read", "--json")
         self.assertEqual(disp_a.returncode, 0, disp_a.stderr)
         run_a = json.loads(disp_a.stdout)["run_id"]
         # Simulate RO worker silently reverting user's dirty file!
@@ -2683,7 +2930,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         self.assertIn("app.py", col_a["ro_reverted_or_deleted"])
 
         # Case B: RO worker commits and advances HEAD!
-        disp_b = self._cli("fleet", "dispatch", "--goal", "ro audit B", "--worker", "b:codex:ro:read", "--json")
+        disp_b = self._cli("fleet", "dispatch", "--bg", "--goal", "ro audit B", "--worker", "b:codex:ro:read", "--json")
         self.assertEqual(disp_b.returncode, 0, disp_b.stderr)
         run_b = json.loads(disp_b.stdout)["run_id"]
         (self.repo / "app.py").write_text("def greet():\n    return 'sneaky-commit'\n", encoding="utf-8")
@@ -2699,7 +2946,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         plain_dir = self.home / "plain_notes"
         plain_dir.mkdir()
         (plain_dir / "keep.txt").write_text("original\n", encoding="utf-8")
-        disp_c = self._cli("fleet", "dispatch", "--goal", "non-git audit", "--worker", "c:codex:ro:read", "--json", cwd=plain_dir)
+        disp_c = self._cli("fleet", "dispatch", "--bg", "--goal", "non-git audit", "--worker", "c:codex:ro:read", "--json", cwd=plain_dir)
         self.assertEqual(disp_c.returncode, 0, disp_c.stderr)
         run_c = json.loads(disp_c.stdout)["run_id"]
         (plain_dir / "keep.txt").unlink()
@@ -2714,7 +2961,7 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         (self.repo / "brand_new.py").write_text("VALUE = 42\n", encoding="utf-8")
 
         disp = self._cli(
-            "fleet", "dispatch",
+            "fleet", "dispatch", "--bg",
             "--scene", "review",
             "--goal", "Review auth and greeting refactor",
             "--worker", "rev:codex:ro:Audit uncommitted changes",
@@ -2760,20 +3007,20 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
 
         # 1. claude:ro & grok:ro enforce dontAsk + scoped allowedTools instead of acceptEdits/auto
         wdir = self.home / "w_scope"
-        cc_ro = bf.resolve_agent_command("claude", "ro", writable_dirs=(wdir,))
+        cc_ro = bf.resolve_agent_command("claude", "ro", writable_dirs=(wdir,), permission_policy="restricted")
         if os.name != "nt":
             self.assertIn("dontAsk", cc_ro)
             self.assertNotIn("acceptEdits", cc_ro)
             self.assertIn("--allowedTools", cc_ro)
             self.assertIn("--disallowedTools", cc_ro)
-        gk_ro = bf.resolve_agent_command("grok", "ro", writable_dirs=(wdir,))
+        gk_ro = bf.resolve_agent_command("grok", "ro", writable_dirs=(wdir,), permission_policy="restricted")
         self.assertIn("dontAsk", gk_ro)
         self.assertIn("--allowedTools", gk_ro)
 
         # 2. HcBackend preserves HC_TERMINAL_ID locally while scrubbing other ENV_SCRUB_KEYS,
         #    and applies scrubbing on remote `--on` spawns
         hc = bf.HcBackend()
-        disp = self._cli("fleet", "dispatch", "--goal", "check hc scrub", "--worker", "a:codex:ro:inspect", "--json")
+        disp = self._cli("fleet", "dispatch", "--bg", "--goal", "check hc scrub", "--worker", "a:codex:ro:inspect", "--json")
         self.assertEqual(disp.returncode, 0, disp.stderr)
         hc_data = json.loads(self.hc_state.read_text(encoding="utf-8"))
         local_run = [c for c in hc_data["cmds"] if c and c[0] == "run" and "--label" in c][-1]
@@ -2844,13 +3091,13 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         self.assertEqual(proc_st, "exited")
 
         # 7. dispatch rejects :rw: worker under ro scene and --diff on non-git workspace
-        r_ro_rw = self._cli("fleet", "dispatch", "--scene", "review", "--goal", "bad", "--worker", "w:codex:rw:edit")
+        r_ro_rw = self._cli("fleet", "dispatch", "--bg", "--scene", "review", "--goal", "bad", "--worker", "w:codex:rw:edit")
         self.assertNotEqual(r_ro_rw.returncode, 0)
         plain = self.home / "plain_ws"
         plain.mkdir()
         (plain / "x.txt").write_text("hi\n", encoding="utf-8")
         with self.assertRaises(ValueError):
-            orch.dispatch(plain, goal="diff non-git", worker_specs=["a:codex:ro:check"], diff_base="HEAD", backend="pty")
+            orch.dispatch(plain, goal="diff non-git", worker_specs=["a:codex:ro:check"], diff_base="HEAD", backend="pty", bg=True)
 
         # 8. apply_worker backs up original path across `git mv` (--no-renames) & second apply preserves backup
         import shutil
@@ -2874,7 +3121,10 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         }
         rdir.mkdir(parents=True, exist_ok=True)
         (rdir / "manifest.json").write_text(json.dumps(mf_ren), encoding="utf-8")
-        app_res = orch.apply_worker(self.repo, "ren", run_id="run-rename")
+        with mock.patch.object(bf.HcBackend, "inspect_worker", return_value={
+            "live_status": "done", "working": False, "settled": True,
+        }):
+            app_res = orch.apply_worker(self.repo, "ren", run_id="run-rename")
         self.assertTrue(app_res["applied"])
         self.assertIn("old_src.py", app_res["files"])
         self.assertTrue((rdir / "pre-apply-backup-ren" / "old_src.py").is_file())
@@ -2944,6 +3194,140 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         changed = bf._diff_workspace_snapshots(retargeted, fm._workspace_snapshot(self.repo, is_git=True))
         self.assertFalse(changed["clean"])
         self.assertIn("link", changed["further_modified"])
+
+
+class FleetOrchestrationContractTests(unittest.TestCase):
+    """Fail-closed patch application and current-round report provenance."""
+
+    def setUp(self) -> None:
+        from unittest import mock
+
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-fleet-contract-")
+        self.addCleanup(self.tmp.cleanup)
+        self.project = pathlib.Path(self.tmp.name).resolve()
+        self.sandbox = self.project / "sandbox"
+        self.sandbox.mkdir()
+        self.report = self.project / "report.md"
+        self.worker = {
+            "name": "fix", "agent": "codex", "mode": "rw", "task": "fix",
+            "terminal": "t-fix", "round": 2, "sandbox": str(self.sandbox),
+            "baseline_sha": "baseline", "report_path": str(self.report),
+        }
+        self.manifest = {
+            "run_id": "run-contract", "backend": "hc", "goal": "contract",
+            "brief_path": str(self.project / "brief.md"), "workers": [self.worker],
+        }
+        self.manager = bf.FleetManager(bf.Store(self.project / "store"))
+        self.backend = mock.Mock(name="backend")
+        self.backend.name = "hc"
+        self.backend.read_screen.return_value = "partial terminal output"
+        self.backend.inspect_worker.return_value = {
+            "state": "live", "live_status": "done", "turn": 2,
+            "working": False, "settled": True, "report_exists": False,
+            "delivery_failed": False,
+        }
+        for name, result in (
+            ("_resolve_workspace", (self.project, True)),
+            ("load_manifest", self.manifest),
+            ("_backend_for_manifest", self.backend),
+            ("_sandbox_diff", ""),
+            ("_porcelain_snapshot", []),
+            ("_porcelain_dirty_stats", {}),
+        ):
+            patcher = mock.patch.object(self.manager, name, return_value=result)
+            setattr(self, name + "_mock", patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def test_apply_refuses_unsafe_worker_before_extracting_patch(self) -> None:
+        states = [
+            {"live_status": "working", "working": True, "settled": False},
+            {"live_status": "done", "working": True, "settled": True},
+            {"live_status": "idle", "working": False, "settled": False},
+            {"live_status": "blocked", "working": False, "settled": True},
+            {"live_status": "error", "working": False, "settled": True},
+            {"live_status": "unknown", "working": False, "settled": True},
+            {"live_status": "missing", "working": False, "settled": True},
+            {"live_status": "done", "working": False, "settled": True,
+             "delivery_failed": True},
+            {},
+        ]
+        for state in states:
+            with self.subTest(state=state):
+                self.backend.inspect_worker.return_value = state
+                with self.assertRaisesRegex(RuntimeError, "not ready.*wait.*attach"):
+                    self.manager.apply_worker(self.project, "fix")
+                self._sandbox_diff_mock.assert_not_called()
+                self.assertFalse((self.project / ".agent-baton").exists())
+        self.assertTrue(all(call.args == (self.worker,)
+                            for call in self.backend.inspect_worker.call_args_list))
+
+    def test_apply_allows_settled_worker_noop(self) -> None:
+        for status in ("done", "idle", "exited"):
+            with self.subTest(status=status):
+                self.backend.inspect_worker.return_value["live_status"] = status
+                result = self.manager.apply_worker(self.project, "fix")
+                self.assertFalse(result["applied"])
+                self.assertIn("no changes", result["message"])
+
+    def test_apply_rechecks_worker_before_main_workspace_mutation(self) -> None:
+        from unittest import mock
+
+        self._sandbox_diff_mock.return_value = "patch"
+        self.backend.inspect_worker.side_effect = [
+            self.backend.inspect_worker.return_value,
+            {"live_status": "working", "working": True, "settled": False},
+        ]
+        with mock.patch.object(self.manager, "_run_dir", return_value=self.project), \
+             mock.patch.object(self.manager.store, "append_project_event") as event, \
+             mock.patch.object(self.manager, "_git", return_value=subprocess.CompletedProcess([], 0, "", "")) as git:
+            with self.assertRaisesRegex(RuntimeError, "not ready"):
+                self.manager.apply_worker(self.project, "fix")
+        self.assertEqual(git.call_count, 1)
+        self.assertIn("--check", git.call_args.args)
+        event.assert_not_called()
+        self.assertFalse((self.project / "pre-apply-backup-fix").exists())
+
+    def test_collect_marks_stale_report_without_rewriting_evidence(self) -> None:
+        old = "round one findings"
+        self.report.write_text(old, encoding="utf-8")
+        self.worker["boot_report_mtime_ns"] = self.report.stat().st_mtime_ns
+        self.backend.inspect_worker.return_value.update(working=True, settled=False,
+                                                        live_status="working")
+        result = self.manager.collect(self.project, full_worker="fix")["workers"][0]
+        self.assertEqual(result["round"], 2)
+        self.assertTrue(result["report_exists"])
+        self.assertFalse(result["report_fresh"])
+        self.assertTrue(result["stale_report"])
+        self.assertEqual(result["source"], "report_file")
+        self.assertIn("[STALE", result["summary"])
+        self.assertIn(old, result["summary"])
+        self.assertEqual(self.report.read_text(encoding="utf-8"), old)
+
+    def test_collect_fresh_report_has_no_stale_warning(self) -> None:
+        self.report.write_text("current findings", encoding="utf-8")
+        self.worker["boot_report_mtime_ns"] = self.report.stat().st_mtime_ns - 1
+        result = self.manager.collect(self.project)["workers"][0]
+        self.assertTrue(result["report_exists"])
+        self.assertTrue(result["report_fresh"])
+        self.assertFalse(result["stale_report"])
+        self.assertEqual(result["summary"], "current findings")
+
+    def test_collect_missing_report_uses_terminal_without_claiming_fresh_report(self) -> None:
+        result = self.manager.collect(self.project)["workers"][0]
+        self.assertFalse(result["report_exists"])
+        self.assertFalse(result["report_fresh"])
+        self.assertFalse(result["stale_report"])
+        self.assertEqual(result["source"], "terminal_screen_fallback")
+        self.assertEqual(result["summary"], "partial terminal output")
+
+    def test_collect_legacy_manifest_without_baseline_remains_compatible(self) -> None:
+        self.worker.pop("round")
+        self.report.write_text("legacy findings", encoding="utf-8")
+        result = self.manager.collect(self.project)["workers"][0]
+        self.assertEqual(result["round"], 1)
+        self.assertTrue(result["report_fresh"])
+        self.assertFalse(result["stale_report"])
+        self.assertEqual(result["summary"], "legacy findings")
 
 
 class FleetTaskTypeTests(unittest.TestCase):
@@ -3261,7 +3645,7 @@ class FleetTaskTypeTests(unittest.TestCase):
         self.assertEqual(r_mem.returncode, 0, r_mem.stderr)
 
         disp = self._cli(
-            "fleet", "dispatch",
+            "fleet", "dispatch", "--bg",
             "--goal", "Handle weather check and app.py code review",
             "--context-file", "app.py:1-2",
             "--note", "Keep output concise",
@@ -3289,7 +3673,9 @@ class FleetTaskTypeTests(unittest.TestCase):
         self.assertIn("Task Guidance (lookup)", wx_prompt)
         self.assertNotIn("file:line", wx_prompt)
         self.assertIn("Write the result report to:", wx_prompt)
-        self.assertIn("hc send t99", wx_prompt)
+        self.assertIn("Native Session Contract", wx_prompt)
+        self.assertNotIn("hc send t99", wx_prompt)
+        self.assertNotIn("The Codex read-only shell network is disabled", wx_prompt)
 
         self.assertIn("Task Type: review", rev_prompt)
         self.assertIn("Task Guidance (review)", rev_prompt)
@@ -3311,7 +3697,7 @@ class FleetTaskTypeTests(unittest.TestCase):
 
         # 1) Explicit --task-type lookup without scene skips project memory/git_facts in brief
         disp_lookup = self._cli(
-            "fleet", "dispatch",
+            "fleet", "dispatch", "--bg",
             "--task-type", "lookup",
             "--goal", "查询今日北京天气",
             "--context-file", "notes/ref.txt",
@@ -3333,7 +3719,7 @@ class FleetTaskTypeTests(unittest.TestCase):
 
         # 2) Explicit --task-type overrides scene classification while preserving scene contract/body
         disp_override = self._cli(
-            "fleet", "dispatch",
+            "fleet", "dispatch", "--bg",
             "--scene", "review",
             "--task-type", "lookup",
             "--goal", "Override scene type",
@@ -3355,7 +3741,7 @@ class FleetTaskTypeTests(unittest.TestCase):
         self.hc_state.unlink(missing_ok=True)
         fleets_dir = self.repo / ".agent-baton" / "fleets"
         bad_cli = self._cli(
-            "fleet", "dispatch",
+            "fleet", "dispatch", "--bg",
             "--task-type", "bogus",
             "--goal", "bad task type",
             "--worker", "w1:codex:ro:check",
@@ -3373,7 +3759,7 @@ class FleetTaskTypeTests(unittest.TestCase):
                     self.repo,
                     goal="bad direct task_type",
                     worker_specs=["w1:codex:ro:check"],
-                    task_type="bogus",
+                    task_type="bogus", bg=True,
                 )
         self.assertFalse(self.hc_state.exists())
         self.assertEqual(list(fleets_dir.glob("fl-*")), [])

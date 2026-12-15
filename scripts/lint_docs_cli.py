@@ -61,11 +61,13 @@ def extract_cli_schema(bin_baton: pathlib.Path) -> Tuple[Dict[str, Set[str]], Di
         if isinstance(act, argparse._SubParsersAction):
             for name, subp in act.choices.items():
                 top_flags[name] = _collect_flags(subp)
-                if name == "fleet":
-                    for fact in subp._actions:
-                        if isinstance(fact, argparse._SubParsersAction):
-                            for fname, fsubp in fact.choices.items():
+                for fact in subp._actions:
+                    if isinstance(fact, argparse._SubParsersAction):
+                        for fname, fsubp in fact.choices.items():
+                            if name == "fleet":
                                 fleet_flags[fname] = _collect_flags(fsubp)
+                            else:
+                                top_flags[f"{name} {fname}"] = _collect_flags(subp) | _collect_flags(fsubp)
     return top_flags, fleet_flags
 
 
@@ -262,6 +264,16 @@ def check_docs_cli(
                     allowed = fleet_flags[fsub]
                     cmd_label = f"baton fleet {fsub}"
                     idx = 3
+                elif any(key.startswith(subcmd + " ") for key in top_flags) and len(tokens) >= 3:
+                    nested = tokens[2]
+                    if not nested.startswith(("-", "<")):
+                        key = f"{subcmd} {nested}"
+                        if key not in top_flags:
+                            errors.append(f"{rel}:{lineno}: unknown subcommand `baton {key}`")
+                            continue
+                        allowed = top_flags[key]
+                        cmd_label = f"baton {key}"
+                        idx = 3
 
                 for tok in tokens[idx:]:
                     if tok == "--":

@@ -1,0 +1,530 @@
+{
+  "schema_version": 1,
+  "provenance": "independently authored synthetic verification, not observed traffic/not blinded production benchmark",
+  "design_limits": [
+    "Authored solely from general software-engineering knowledge; no existing fixtures, implementation, changes, or historical evaluation results were consulted.",
+    "A finite local bilingual relevance check, not a representative sample of production queries and not an estimate of production accuracy.",
+    "Positive cases test direct topical relevance under ordinary Chinese/English paraphrases; a relevant source need not provide a complete general-purpose answer.",
+    "Missing identifiers are negative only when the source also lacks the requested technical fact or scoped relationship; natural-language equivalents are not excluded merely for omitting a literal token.",
+    "Cross-source negatives request an explicit relationship concerning the same object or event; separate facts about different objects or events must not be assembled into that relationship.",
+    "Source identifiers and memory keys are synthetic bookkeeping, not evidence of relevance; judgments are based on query and summary meaning.",
+    "No model, network, service, or retrieval evaluation was run during authoring. This file does not establish that an implementation passes the gate."
+  ],
+  "counts": {
+    "positive": 12,
+    "negative": 18,
+    "total": 30
+  },
+  "cases": [
+    {
+      "id": "gqi-001",
+      "query": "启动器退出时，怎样避免它启动的子进程留在后台继续运行？",
+      "sources": [
+        {
+          "id": "gqi-001-s1",
+          "summary": "Launcher shutdown sends a termination signal to its child process group and waits for the children to exit, rather than leaving them running after the parent stops.",
+          "memory_key": "process/launcher/shutdown"
+        },
+        {
+          "id": "gqi-001-s2",
+          "summary": "The launcher remembers the last selected working directory so the next interactive session opens in the same folder.",
+          "memory_key": "interface/launcher/directory"
+        }
+      ],
+      "relevant_ids": ["gqi-001-s1"]
+    },
+    {
+      "id": "gqi-002",
+      "query": "How should the parent collect completed child processes so they do not remain zombies?",
+      "sources": [
+        {
+          "id": "gqi-002-s1",
+          "summary": "父进程在收到子进程退出通知后调用 waitpid 收集退出状态，并处理一次通知中有多个子进程结束的情况，避免僵尸进程累积。",
+          "memory_key": "process/parent/reaping"
+        },
+        {
+          "id": "gqi-002-s2",
+          "summary": "线程池完成任务后将线程放回空闲队列，供后续任务复用。",
+          "memory_key": "concurrency/thread-pool/reuse"
+        }
+      ],
+      "relevant_ids": ["gqi-002-s1"]
+    },
+    {
+      "id": "gqi-003",
+      "query": "外部命令执行超时后，怎样终止它并完成子进程清理？",
+      "sources": [
+        {
+          "id": "gqi-003-s1",
+          "summary": "On command timeout, the runner first requests graceful termination. If the child is still alive after a short grace period, it kills the child and waits to collect its exit status.",
+          "memory_key": "process/runner/timeout-cleanup"
+        },
+        {
+          "id": "gqi-003-s2",
+          "summary": "The command help screen groups examples by task and displays a shorter description for each option.",
+          "memory_key": "interface/command/help-layout"
+        }
+      ],
+      "relevant_ids": ["gqi-003-s1"]
+    },
+    {
+      "id": "gqi-004",
+      "query": "What should we check in an exported dataset before handing it to the next engineer?",
+      "sources": [
+        {
+          "id": "gqi-004-s1",
+          "summary": "导出数据交接前，将实际记录数与预期记录数核对，并在交接说明中注明不一致的结果。",
+          "memory_key": "data/export/row-count-check"
+        },
+        {
+          "id": "gqi-004-s2",
+          "summary": "开发者会议改为每周一次，会议邀请中附带本周议题。",
+          "memory_key": "team/meeting/cadence"
+        }
+      ],
+      "relevant_ids": ["gqi-004-s1"]
+    },
+    {
+      "id": "gqi-005",
+      "query": "文件交接时，如何确认接收方拿到的内容没有损坏？",
+      "sources": [
+        {
+          "id": "gqi-005-s1",
+          "summary": "The sender includes the archive's SHA-256 digest in the handoff. The recipient computes the digest of the downloaded archive and compares it before accepting the transfer.",
+          "memory_key": "data/handoff/archive-integrity"
+        },
+        {
+          "id": "gqi-005-s2",
+          "summary": "The archive is compressed at a lower compression level to reduce packaging time. No transfer-integrity check is recorded.",
+          "memory_key": "data/archive/compression-speed"
+        }
+      ],
+      "relevant_ids": ["gqi-005-s1"]
+    },
+    {
+      "id": "gqi-006",
+      "query": "How can a client retry temporary network failures without immediately overwhelming the server?",
+      "sources": [
+        {
+          "id": "gqi-006-s1",
+          "summary": "客户端遇到暂时性连接失败时采用指数退避，在等待时间中加入随机抖动，并设置重试次数上限，避免大量客户端同时再次请求。",
+          "memory_key": "network/client/retry-backoff"
+        },
+        {
+          "id": "gqi-006-s2",
+          "summary": "服务端首页新增帮助链接，用户可以在页脚找到常见问题。",
+          "memory_key": "interface/home/help-link"
+        }
+      ],
+      "relevant_ids": ["gqi-006-s1"]
+    },
+    {
+      "id": "gqi-007",
+      "query": "请求超时后再次提交，怎样避免同一笔扣款执行两次？",
+      "sources": [
+        {
+          "id": "gqi-007-s1",
+          "summary": "Payment retries reuse the original idempotency key. The service returns the result of the first accepted operation instead of creating a second charge when the client resends after a timeout.",
+          "memory_key": "network/payment/retry-idempotency"
+        },
+        {
+          "id": "gqi-007-s2",
+          "summary": "The payment receipt now shows the merchant's display name above the transaction date.",
+          "memory_key": "interface/payment/receipt-layout"
+        }
+      ],
+      "relevant_ids": ["gqi-007-s1"]
+    },
+    {
+      "id": "gqi-008",
+      "query": "How should retries respond when the server tells us to wait after rate limiting?",
+      "sources": [
+        {
+          "id": "gqi-008-s1",
+          "summary": "收到 HTTP 429 响应时，客户端按 Retry-After 指定的等待时间安排下一次尝试，而不是立刻循环发送请求。",
+          "memory_key": "network/client/rate-limit-delay"
+        },
+        {
+          "id": "gqi-008-s2",
+          "summary": "请求统计页增加每日访问量汇总，用于观察总体使用趋势。",
+          "memory_key": "observability/requests/daily-volume"
+        }
+      ],
+      "relevant_ids": ["gqi-008-s1"]
+    },
+    {
+      "id": "gqi-009",
+      "query": "把诊断日志交给别人之前，怎样避免泄露认证信息？",
+      "sources": [
+        {
+          "id": "gqi-009-s1",
+          "summary": "Before exporting a support bundle, the log scrubber removes Authorization header values and session cookies. The bundle retains non-sensitive request metadata for troubleshooting.",
+          "memory_key": "security/support-bundle/credential-redaction"
+        },
+        {
+          "id": "gqi-009-s2",
+          "summary": "Support bundles use a date-based archive name so technicians can distinguish files from separate support requests.",
+          "memory_key": "support/bundle/naming"
+        }
+      ],
+      "relevant_ids": ["gqi-009-s1"]
+    },
+    {
+      "id": "gqi-010",
+      "query": "What should we do after an API secret accidentally appears in shared logs?",
+      "sources": [
+        {
+          "id": "gqi-010-s1",
+          "summary": "共享日志中发现 API 密钥后，先撤销并轮换该密钥，再清除可访问日志中的泄露值，同时修正日志脱敏规则以防再次输出。",
+          "memory_key": "security/incident/logged-api-secret"
+        },
+        {
+          "id": "gqi-010-s2",
+          "summary": "日志查询界面的时间选择器增加最近一小时选项。",
+          "memory_key": "interface/log-viewer/time-filter"
+        }
+      ],
+      "relevant_ids": ["gqi-010-s1"]
+    },
+    {
+      "id": "gqi-011",
+      "query": "生产发布前，需要由谁批准，批准记录放在哪里？",
+      "sources": [
+        {
+          "id": "gqi-011-s1",
+          "summary": "The designated release owner signs off before production deployment. The release ticket records the approver, the approved version, and the approval time.",
+          "memory_key": "release/production/approval-record"
+        },
+        {
+          "id": "gqi-011-s2",
+          "summary": "The staging environment is rebuilt nightly to keep its test data fresh.",
+          "memory_key": "environment/staging/nightly-refresh"
+        }
+      ],
+      "relevant_ids": ["gqi-011-s1"]
+    },
+    {
+      "id": "gqi-012",
+      "query": "Does a passing test pipeline by itself authorize a production deployment?",
+      "sources": [
+        {
+          "id": "gqi-012-s1",
+          "summary": "测试流水线成功只说明自动检查通过，不代表获得生产发布权限；生产部署仍需指定审批人在发布单上明确批准。",
+          "memory_key": "release/production/manual-gate"
+        },
+        {
+          "id": "gqi-012-s2",
+          "summary": "单元测试按执行时间分组，以减少流水线总耗时。",
+          "memory_key": "testing/pipeline/test-sharding"
+        }
+      ],
+      "relevant_ids": ["gqi-012-s1"]
+    },
+    {
+      "id": "gqi-013",
+      "query": "哪条记录说明父进程使用 waitpid 回收已退出的子进程？",
+      "sources": [
+        {
+          "id": "gqi-013-s1",
+          "summary": "The operations dashboard now displays worker health more clearly. The note gives no child-exit handling details or process-reaping mechanism.",
+          "memory_key": "observability/worker/health-display"
+        },
+        {
+          "id": "gqi-013-s2",
+          "summary": "Completed threads return to the thread pool's idle queue. This concerns thread reuse, not operating-system child processes.",
+          "memory_key": "concurrency/thread-pool/completion"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-014",
+      "query": "Which note explains closing inherited stdout pipe descriptors so a subprocess reader can observe EOF during shutdown?",
+      "sources": [
+        {
+          "id": "gqi-014-s1",
+          "summary": "标准输出的日志前缀增加任务名称，便于区分并行任务的消息；记录未涉及管道文件描述符或关闭行为。",
+          "memory_key": "logging/stdout/task-prefix"
+        },
+        {
+          "id": "gqi-014-s2",
+          "summary": "命令输出缓冲区容量增加，用于显示更长的历史输出；记录未涉及子进程退出或 EOF。",
+          "memory_key": "interface/output/history-buffer"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-015",
+      "query": "交接记录中哪一项明确写了用 SHA-256 比对接收文件的内容完整性？",
+      "sources": [
+        {
+          "id": "gqi-015-s1",
+          "summary": "The handoff lists the export filename, owner, and creation time. It contains no content digest or comparison result.",
+          "memory_key": "data/handoff/file-list"
+        },
+        {
+          "id": "gqi-015-s2",
+          "summary": "The exported file was renamed to follow the team's date convention. No integrity verification is described.",
+          "memory_key": "data/export/filename-convention"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-016",
+      "query": "Which record says the recipient accepted a dataset after checking that its row count matched the expected count?",
+      "sources": [
+        {
+          "id": "gqi-016-s1",
+          "summary": "接收方获得了数据目录的读取权限，权限申请单没有记录数据行数检查或数据验收结论。",
+          "memory_key": "access/data-directory/read-permission"
+        },
+        {
+          "id": "gqi-016-s2",
+          "summary": "文件投递工具显示传输完成，回执只确认文件已送达，没有接收方的数据校验或验收信息。",
+          "memory_key": "transfer/delivery/receipt"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-017",
+      "query": "哪条技术记录明确说明收到 HTTP 429 后按 Retry-After 等待再重试？",
+      "sources": [
+        {
+          "id": "gqi-017-s1",
+          "summary": "The dashboard plots request counts per minute. It does not describe response handling, retry timing, or server-provided delays.",
+          "memory_key": "observability/network/request-volume"
+        },
+        {
+          "id": "gqi-017-s2",
+          "summary": "Static images are cached to reduce network traffic. The note does not discuss rate-limit responses or retries.",
+          "memory_key": "network/static-assets/cache"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-018",
+      "query": "Which note records how an idempotency key prevents duplicate order creation when a timed-out POST is retried?",
+      "sources": [
+        {
+          "id": "gqi-018-s1",
+          "summary": "客户端对只读 GET 请求的连接失败增加了重试次数。记录未涉及创建订单、POST 或防止重复写入的机制。",
+          "memory_key": "network/read-client/connection-retries"
+        },
+        {
+          "id": "gqi-018-s2",
+          "summary": "订单页面的请求状态图标改为更清晰的样式，没有记录网络重试或幂等键处理。",
+          "memory_key": "interface/orders/request-status-icon"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-019",
+      "query": "哪条记录说明导出诊断包时清除了 Authorization 请求头里的凭据？",
+      "sources": [
+        {
+          "id": "gqi-019-s1",
+          "summary": "Diagnostic export removes terminal color escape sequences to improve readability. It does not remove or redact credential values.",
+          "memory_key": "support/diagnostics/color-stripping"
+        },
+        {
+          "id": "gqi-019-s2",
+          "summary": "The diagnostics download button has been translated into two languages. The export contents and security filtering are unchanged.",
+          "memory_key": "interface/diagnostics/button-localization"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-020",
+      "query": "Which record names the approver who authorized release 4.2 of the catalog service for production?",
+      "sources": [
+        {
+          "id": "gqi-020-s1",
+          "summary": "catalog 服务 4.2 的发布准备会议已排期，说明中没有审批人姓名，也没有生产批准结论。",
+          "memory_key": "release/catalog/4.2/preparation-meeting"
+        },
+        {
+          "id": "gqi-020-s2",
+          "summary": "catalog 服务 4.2 的自动测试通过；该记录未包含人工审批或生产发布授权。",
+          "memory_key": "testing/catalog/4.2/pipeline-result"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-021",
+      "query": "Which single record says a worker force-killed a child and then collected that same child's exit status?",
+      "sources": [
+        {
+          "id": "gqi-021-s1",
+          "summary": "备份 worker 向挂起的压缩子进程发送 SIGKILL，但该事件记录没有收集退出状态的步骤或结果。",
+          "memory_key": "process/backup-worker/forced-kill"
+        },
+        {
+          "id": "gqi-021-s2",
+          "summary": "测试 runner 等待正常完成的测试子进程并收集了退出状态；此次运行没有发送终止信号。",
+          "memory_key": "process/test-runner/normal-exit"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-022",
+      "query": "哪条记录明确说明发送方与接收方对同一份导出文件比对了 SHA-256？",
+      "sources": [
+        {
+          "id": "gqi-022-s1",
+          "summary": "The sender calculated a SHA-256 digest for orders.csv before uploading it. No recipient comparison is recorded for that file.",
+          "memory_key": "data/orders-export/sender-digest"
+        },
+        {
+          "id": "gqi-022-s2",
+          "summary": "A recipient calculated a SHA-256 digest for inventory.csv after downloading it. The note does not contain a sender digest or a comparison, and inventory.csv is a different export from orders.csv.",
+          "memory_key": "data/inventory-export/recipient-digest"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-023",
+      "query": "Find a record that explicitly ties a timed-out payment retry to reuse of the original idempotency key for that payment.",
+      "sources": [
+        {
+          "id": "gqi-023-s1",
+          "summary": "支付请求 P-17 超时后被再次发送，但事件记录未说明是否携带幂等键。",
+          "memory_key": "network/payment/P-17/timeout-retry"
+        },
+        {
+          "id": "gqi-023-s2",
+          "summary": "另一笔支付请求 P-18 的首次提交携带幂等键，且首次响应成功；该记录没有重试事件。",
+          "memory_key": "network/payment/P-18/first-submit"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-024",
+      "query": "哪条事件记录明确说明同一个泄露的 API 密钥既从共享日志中清除，又被撤销轮换？",
+      "sources": [
+        {
+          "id": "gqi-024-s1",
+          "summary": "The leaked reporting API key was removed from a shared log archive. That incident record does not state that the key was revoked or rotated.",
+          "memory_key": "security/reporting-key/log-cleanup"
+        },
+        {
+          "id": "gqi-024-s2",
+          "summary": "The separate deployment API key was rotated during routine credential maintenance. It is not the reporting key and was not involved in the shared-log incident.",
+          "memory_key": "security/deployment-key/routine-rotation"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-025",
+      "query": "Find an explicit record that the version deployed to production was the exact version authorized in its release approval.",
+      "sources": [
+        {
+          "id": "gqi-025-s1",
+          "summary": "发布单批准了 catalog 服务 2.3，但该版本的生产部署已取消。",
+          "memory_key": "release/catalog/2.3/approved-cancelled"
+        },
+        {
+          "id": "gqi-025-s2",
+          "summary": "部署日志记录 catalog 服务 2.4 已上线生产，但没有附带该版本的审批记录，也没有引用 2.3 的批准。",
+          "memory_key": "release/catalog/2.4/deployed"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-026",
+      "query": "How do we reap exited subprocesses when a command runner shuts down?",
+      "sources": [
+        {
+          "id": "gqi-026-s1",
+          "summary": "周末菜园记录：番茄成熟后分批采收，采收结束将工具洗净收好。",
+          "memory_key": "personal/gardening/tomato-harvest"
+        },
+        {
+          "id": "gqi-026-s2",
+          "summary": "晨跑后做拉伸，晚间散步以放松腿部肌肉。",
+          "memory_key": "personal/exercise/recovery"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-027",
+      "query": "数据导出交接前，应该怎样核对记录数和文件校验和？",
+      "sources": [
+        {
+          "id": "gqi-027-s1",
+          "summary": "For a family cake delivery, count the cupcakes and check the box is closed before handing it to a neighbor.",
+          "memory_key": "personal/baking/cupcake-delivery"
+        },
+        {
+          "id": "gqi-027-s2",
+          "summary": "The grocery list includes flour, milk, and fruit for the weekend gathering.",
+          "memory_key": "personal/shopping/weekend-groceries"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-028",
+      "query": "How should an HTTP client retry transient connection errors with backoff?",
+      "sources": [
+        {
+          "id": "gqi-028-s1",
+          "summary": "错过公交车后查看下一班到站时间，在站台等候，不再改走另一条步行路线。",
+          "memory_key": "personal/commute/missed-bus"
+        },
+        {
+          "id": "gqi-028-s2",
+          "summary": "网球训练记录：连续发球失误后短暂休息，再练习动作稳定性。",
+          "memory_key": "personal/sport/tennis-practice"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-029",
+      "query": "诊断日志分享前，怎样清除 API 密钥和会话凭据？",
+      "sources": [
+        {
+          "id": "gqi-029-s1",
+          "summary": "A skincare journal recommends a mild cleanser and avoiding fragranced products when the skin feels sensitive.",
+          "memory_key": "personal/skincare/gentle-cleanser"
+        },
+        {
+          "id": "gqi-029-s2",
+          "summary": "The household cleaning checklist covers wiping the kitchen counter and washing reusable containers.",
+          "memory_key": "personal/home/kitchen-cleaning"
+        }
+      ],
+      "relevant_ids": []
+    },
+    {
+      "id": "gqi-030",
+      "query": "Who must approve a software release before it is deployed to production?",
+      "sources": [
+        {
+          "id": "gqi-030-s1",
+          "summary": "家庭成员同意暑假旅行安排后，再预订酒店和车票。",
+          "memory_key": "personal/travel/family-plan"
+        },
+        {
+          "id": "gqi-030-s2",
+          "summary": "社区聚餐的菜单已确认，组织者请参加者各自准备一道菜。",
+          "memory_key": "personal/community/dinner-menu"
+        }
+      ],
+      "relevant_ids": []
+    }
+  ]
+}

@@ -7,6 +7,16 @@ on:
     branches: [main]
 
 jobs:
+  agent-context:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test PI and OMP native context events
+        run: node --no-warnings --test tests/agent_context_extension.mjs
+
   verify:
     strategy:
       fail-fast: false
