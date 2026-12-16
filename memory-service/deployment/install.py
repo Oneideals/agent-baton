@@ -15,7 +15,7 @@ Placeholders:
     __STATE_ROOT__    the runtime state root (default: <repo>-formal sibling)
     __HOME__          the invoking user's home directory
     __USER__          the invoking user's account name
-    __BATON_BIN__     the production baton CLI (default: <infra>/agent-baton-prod/bin/baton)
+    __BATON_ROOT__    the agent-baton checkout that owns this service
     __LOG_ROOT__      per-user log directory under ~/.local/state
 
 Anything else in a file is left untouched.  A placeholder that cannot be
@@ -46,15 +46,19 @@ def resolve() -> dict[str, str]:
     """
     home = pathlib.Path.home()
     sys.path.insert(0, str(REPO))
-    from tools.paths import infra_root
+    from tools.paths import baton_root, infra_root
 
     infra = infra_root()
+    # The baton CLI comes from the working checkout.  A separate read-only
+    # release tree used to be pinned here; that model was retired because it
+    # left the client running an older commit than the service.
+    baton = baton_root() or infra / "agent-baton"
     return {
         "__REPO_ROOT__": str(REPO),
         "__STATE_ROOT__": str(infra / f"{REPO.name}-formal"),
         "__HOME__": str(home),
         "__USER__": home.name,
-        "__BATON_BIN__": str(infra / "agent-baton-prod" / "bin" / "baton"),
+        "__BATON_ROOT__": str(baton),
         "__LOG_ROOT__": str(home / ".local" / "state"),
     }
 

@@ -9,7 +9,7 @@
 		<string>__HOME__/.config/memory-service/bin/client-exec</string>
 		<string>/opt/homebrew/bin/python3.13</string>
 		<string>-I</string>
-		<string>__HOME__/Documents/Infra/agent-baton-prod/scripts/baton_daily_review.py</string>
+		<string>__BATON_ROOT__/scripts/baton_daily_review.py</string>
 		<string>--root</string>
 		<string>__HOME__/.agent-baton</string>
 		<string>--vault</string>

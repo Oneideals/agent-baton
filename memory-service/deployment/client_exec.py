@@ -49,10 +49,12 @@ def _defaults() -> tuple[str, str, str]:
     if not repo:
         repo = str(home / "Documents" / "Infra" / "agent-baton" / "memory-service")
 
-    # The production baton CLI sits beside the checkout, whichever layout.
+    # The baton CLI comes from the same working checkout as this service.  A
+    # separate read-only release tree used to be pinned here; that model was
+    # retired because it left the client on an older commit than the service.
     checkout = pathlib.Path(repo)
-    infra = checkout.parent.parent if checkout.parent.name == "agent-baton" else checkout.parent
-    baton = os.environ.get("MEMORY_BATON_BIN") or str(infra / "agent-baton-prod" / "bin" / "baton")
+    baton_root = checkout.parent if checkout.parent.name == "agent-baton" else checkout
+    baton = os.environ.get("MEMORY_BATON_BIN") or str(baton_root / "bin" / "baton")
     return str(token), repo, baton
 
 
