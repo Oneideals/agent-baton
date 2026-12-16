@@ -14,6 +14,9 @@ import subprocess
 import sys
 from typing import Any, Dict, List
 
+# Keep the production tree free of __pycache__ so its tree hash stays verifiable.
+sys.dont_write_bytecode = True
+
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
 from baton_core import (

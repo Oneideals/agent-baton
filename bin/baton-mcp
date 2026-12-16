@@ -3,6 +3,9 @@ import os
 import pathlib
 import sys
 
+# Keep the production tree free of __pycache__ so its tree hash stays verifiable.
+sys.dont_write_bytecode = True
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
