@@ -18,12 +18,14 @@ jobs:
         run: node --no-warnings --test tests/agent_context_extension.mjs
 
   verify:
+    # Linux only: macOS runners are billed at 10x and frequently sit queued
+    # until the job is cancelled for lack of capacity. The suite is
+    # platform-neutral and macOS is exercised on the development machine.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         python-version: ["3.11", "3.13"]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
 
     steps:
       - name: Check out repository
