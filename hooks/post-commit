@@ -1,0 +1,54 @@
+#!/bin/sh
+# Git post-commit hook: non-blocking check for remaining uncommitted or untracked files.
+if [ -n "${BATON_TEST:-}" ] || [ -n "${BATON_SKIP_POST_COMMIT:-}" ]; then
+  exit 0
+fi
+
+STATUS_OUT=$(git -c core.quotepath=false status --porcelain=v1 -uall 2>/dev/null || true)
+[ -z "$STATUS_OUT" ] && exit 0
+
+COUNT=0
+PREVIEW=""
+NEWLINE='
+'
+
+OLD_IFS=$IFS
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  xy=$(printf '%s' "$line" | cut -c1-2)
+  raw_path=$(printf '%s' "$line" | cut -c4-)
+  case "$raw_path" in
+    *" -> "*) raw_path=${raw_path##* -> } ;;
+  esac
+  # Unwrap surrounding double quotes emitted by git for special filenames
+  case "$raw_path" in
+    \"*\")
+      raw_path=${raw_path#\"}
+      raw_path=${raw_path%\"}
+      ;;
+  esac
+  case "$raw_path" in
+    ""|PROGRESS.md|.agent-baton.md|.agent-baton|.agent-baton/*)
+      continue
+      ;;
+  esac
+  COUNT=$((COUNT + 1))
+  if [ "$COUNT" -le 10 ]; then
+    PREVIEW="${PREVIEW}  - ${xy} ${raw_path}${NEWLINE}"
+  fi
+done <<EOF
+$STATUS_OUT
+EOF
+IFS=$OLD_IFS
+
+if [ "$COUNT" -gt 0 ]; then
+  printf '⚠️ [Baton 防漏提交检查] 本次提交后工作区仍有 %s 个未提交文件：\n' "$COUNT" >&2
+  printf '%s' "$PREVIEW" >&2
+  if [ "$COUNT" -gt 10 ]; then
+    REMAINING=$((COUNT - 10))
+    printf '  ... 其余 %s 个文件省略（请运行 `git status` 查看）\n' "$REMAINING" >&2
+  fi
+  printf '💡 如属遗漏改动，可运行 `baton amend --all` 合并到刚才的提交，或运行 `baton commit --all` 另起提交。\n' >&2
+fi
+
+exit 0

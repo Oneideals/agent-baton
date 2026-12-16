@@ -70,8 +70,19 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("PROGRESS.md", ignored)
         self.assertIn(".agent-baton/", ignored)
         self.assertIn(".agent-baton.md", ignored)
-        self.assertTrue((self.repo / ".agent-baton" / "hooks" / "commit-msg").exists())
-        self.assertTrue((self.repo / ".agent-baton" / "hooks" / "pre-push").exists())
+        for hname in (
+            "pre-push",
+            "prepare-commit-msg",
+            "commit_msg_prepare.py",
+            "commit-msg",
+            "commit_msg_lint.py",
+            "post-commit",
+            "pre-commit",
+        ):
+            hp = self.repo / ".agent-baton" / "hooks" / hname
+            self.assertTrue(hp.exists(), f"missing installed hook {hname}")
+            if not hname.endswith(".py"):
+                self.assertEqual(hp.stat().st_mode & 0o111, 0o111, f"hook not executable: {hname}")
         self.assertTrue((self.repo / ".agent-baton" / "hooks" / "codex" / "_common.py").exists())
         self.assertTrue((self.repo / ".agent-baton" / "hooks" / "codex" / "pre_tool_use.sh").exists())
         self.assertTrue((self.repo / ".agent-baton" / "hooks" / "codex" / "hooks.json").exists())

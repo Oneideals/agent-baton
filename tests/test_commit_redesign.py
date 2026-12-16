@@ -58,7 +58,15 @@ class CommitRedesignTests(unittest.TestCase):
         _git(self.repo, "commit", "--no-verify", "-qm", "chore(init): seed", env=self.env)
         self.hooks_dir = self.home / "repo-hooks"
         self.hooks_dir.mkdir()
-        for hname in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
+        for hname in (
+            "pre-push",
+            "prepare-commit-msg",
+            "commit_msg_prepare.py",
+            "commit-msg",
+            "commit_msg_lint.py",
+            "post-commit",
+            "pre-commit",
+        ):
             src_h = ROOT / "hooks" / hname
             if src_h.exists():
                 dst_h = self.hooks_dir / hname
@@ -424,6 +432,97 @@ class CommitRedesignTests(unittest.TestCase):
         self.assertFalse(tr["result"]["isError"])
         tr_data = json.loads(tr["result"]["content"][0]["text"])
         self.assertTrue(tr_data["commits"][0]["has_note"])
+
+    def test_partial_commit_warns_missed_files_and_reanchors_checkpoint(self):
+        (self.repo / "included.py").write_text("a = 1\n", encoding="utf-8")
+        (self.repo / "forgotten_new.py").write_text("b = 2\n", encoding="utf-8")
+        self.store.checkpoint(self.repo, "codex", "before partial commit")
+
+        res = self.store.commit(
+            self.repo, tool="codex", summary="partial commit",
+            files=["included.py"], why="only commit included",
+        )
+        self.assertIn("forgotten_new.py", res.get("remaining_dirty_files", []))
+        self.assertTrue(res.get("remaining_checkpoint_ref"))
+        listed = self.store.list_checkpoints(self.repo)
+        self.assertEqual(listed["active_ref_count"], 1)
+
+        # CLI also warns missed uncommitted files on stderr in non-json mode
+        (self.repo / "included.py").write_text("a = 2\n", encoding="utf-8")
+        r_cli = self._run_cli(
+            "commit", "--project", str(self.repo), "--tool", "codex",
+            "--file", "included.py", "--summary", "second partial commit", "--why", "partial via cli",
+            env=self.env,
+        )
+        self.assertEqual(r_cli.returncode, 0, r_cli.stdout + r_cli.stderr)
+        self.assertIn("防漏提交提醒", r_cli.stderr)
+        self.assertIn("forgotten_new.py", r_cli.stderr)
+
+    def test_post_commit_hook_warns_on_untracked_files_without_failing_commit(self):
+        self._run_cli("install", "--project", str(self.repo), env=self.env)
+        (self.repo / "committed.py").write_text("c = 1\n", encoding="utf-8")
+        (self.repo / "untracked.py").write_text("u = 2\n", encoding="utf-8")
+        _git(self.repo, "add", "committed.py", env=self.env)
+        non_test_env = dict(self.env, BATON_TEST="")
+        non_test_env.pop("BATON_SKIP_PREPARE_MSG", None)
+        res = _git(
+            self.repo, "commit", "-m",
+            "fix(core): commit only one file\n\n变更动机：验证提交后残留脏文件提醒。\n",
+            env=non_test_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[Baton 防漏提交检查]", res.stderr)
+        self.assertIn("untracked.py", res.stderr)
+
+    def test_pre_push_requires_allow_force_push_on_main_rewind_or_delete(self):
+        remote = self.home / "main-guard.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+        _git(self.repo, "remote", "add", "origin", str(remote), env=self.env)
+        _git(self.repo, "push", "-q", "-u", "origin", "HEAD:main", env=self.env)
+        old_sha = _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+        (self.repo / "f2.py").write_text("v2\n", encoding="utf-8")
+        _git(self.repo, "add", "f2.py", env=self.env)
+        _git(self.repo, "commit", "-qm", "second", env=self.env)
+        new_sha = _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+
+        hook = str(ROOT / "hooks" / "pre-push")
+        base_env = dict(self.env, GIT_DIR=str(self.repo / ".git"), BATON_TEST="", USER_APPROVED="1")
+        base_env.pop("ALLOW_FORCE_PUSH", None)
+
+        # USER_APPROVED=1 without ALLOW_FORCE_PUSH=1 on main rewind -> rejected
+        r_rewind = subprocess.run(
+            ["sh", hook], cwd=self.repo, env=base_env,
+            input=f"refs/heads/main {old_sha} refs/heads/main {new_sha}\n",
+            text=True, capture_output=True,
+        )
+        self.assertNotEqual(r_rewind.returncode, 0)
+        self.assertIn("ALLOW_FORCE_PUSH=1", r_rewind.stderr)
+
+        # Remote main deletion without ALLOW_FORCE_PUSH=1 -> rejected
+        zero = "0" * 40
+        r_del = subprocess.run(
+            ["sh", hook], cwd=self.repo, env=base_env,
+            input=f"(delete) {zero} refs/heads/main {new_sha}\n",
+            text=True, capture_output=True,
+        )
+        self.assertNotEqual(r_del.returncode, 0)
+        self.assertIn("ALLOW_FORCE_PUSH=1", r_del.stderr)
+
+        # With ALLOW_FORCE_PUSH=1 on main rewind -> allowed
+        r_allow = subprocess.run(
+            ["sh", hook], cwd=self.repo, env=dict(base_env, ALLOW_FORCE_PUSH="1"),
+            input=f"refs/heads/main {old_sha} refs/heads/main {new_sha}\n",
+            text=True, capture_output=True,
+        )
+        self.assertEqual(r_allow.returncode, 0, r_allow.stdout + r_allow.stderr)
+
+        # Non-protected feature branch rewind passes with USER_APPROVED=1 alone
+        r_feat = subprocess.run(
+            ["sh", hook], cwd=self.repo, env=base_env,
+            input=f"refs/heads/feat/demo {old_sha} refs/heads/feat/demo {new_sha}\n",
+            text=True, capture_output=True,
+        )
+        self.assertEqual(r_feat.returncode, 0, r_feat.stdout + r_feat.stderr)
 
 
 if __name__ == "__main__":

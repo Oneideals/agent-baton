@@ -213,7 +213,15 @@ class HookGateTests(OptimizeBase):
         r_rewind = self._run_hook("pre-push", f"refs/heads/main {old} refs/heads/main {new}\n", {"USER_APPROVED": "", "BATON_TEST": ""})
         self.assertEqual(r_rewind.returncode, 1)
 
-        r_rewind_ok = self._run_hook("pre-push", f"refs/heads/main {old} refs/heads/main {new}\n", {"USER_APPROVED": "1", "BATON_TEST": ""})
+        # Rewinding main requires BOTH USER_APPROVED=1 and ALLOW_FORCE_PUSH=1
+        r_rewind_no_force = self._run_hook("pre-push", f"refs/heads/main {old} refs/heads/main {new}\n", {"USER_APPROVED": "1", "BATON_TEST": ""})
+        self.assertEqual(r_rewind_no_force.returncode, 1)
+
+        r_rewind_ok = self._run_hook(
+            "pre-push",
+            f"refs/heads/main {old} refs/heads/main {new}\n",
+            {"USER_APPROVED": "1", "ALLOW_FORCE_PUSH": "1", "BATON_TEST": ""},
+        )
         self.assertEqual(r_rewind_ok.returncode, 0)
 
     def test_pre_commit_runs_lefthook_even_when_gitleaks_succeeds(self):

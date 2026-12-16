@@ -5371,6 +5371,16 @@ class Store:
         atomic_write(hooks_json_path, new_text, mode=0o600)
         return "written"
 
+    GIT_HOOK_SPECS: Tuple[Tuple[str, bool], ...] = (
+        ("pre-push", True),
+        ("prepare-commit-msg", True),
+        ("commit_msg_prepare.py", False),
+        ("commit-msg", True),
+        ("commit_msg_lint.py", False),
+        ("post-commit", True),
+        ("pre-commit", True),
+    )
+
     @staticmethod
     def _codex_hook_sources(source_root: pathlib.Path) -> List[pathlib.Path]:
         cdir = source_root / "hooks" / "codex"
@@ -5406,6 +5416,13 @@ class Store:
                 action = self._install_file(extra_src, extra_dst, force)
                 extra_dst.chmod(0o755)
                 changes.append({"path": str(extra_dst), "action": action})
+        for git_hook, req_exec in self.GIT_HOOK_SPECS:
+            g_src = source_root / "hooks" / git_hook
+            g_dst = self.root / "hooks" / git_hook
+            if g_src.exists():
+                action = self._install_file(g_src, g_dst, force)
+                g_dst.chmod(0o755 if req_exec else 0o644)
+                changes.append({"path": str(g_dst), "action": action})
         session_ctx_dst = self.root / "hooks" / "session-context.sh"
         codex_hooks_json = home / ".codex" / "hooks.json"
         ch_action = self._install_codex_hooks_json(codex_hooks_json, hooks_dir, session_ctx_dst, force=force)
@@ -5470,16 +5487,17 @@ class Store:
         if self._install_codex_hooks_json(codex_hooks_json, codex_hooks_dir, session_ctx_dst, force=force_hooks) == "written":
             fixed.append("codex_hooks_json")
 
-        for git_hook in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
+        for git_hook, req_exec in self.GIT_HOOK_SPECS:
             src = source_root / "hooks" / git_hook
             dst = hooks_dir / git_hook
+            want_mode = 0o755 if req_exec else 0o644
             if src.exists() and (not check_diff or dst.is_symlink() or not dst.exists() or dst.read_bytes() != src.read_bytes()):
                 self._install_file(src, dst, force=force_hooks)
-                dst.chmod(0o755)
+                dst.chmod(want_mode)
                 if f"git_hook:{git_hook}" not in fixed:
                     fixed.append(f"git_hook:{git_hook}")
-            elif src.exists() and dst.exists() and (dst.stat().st_mode & 0o777) != 0o755:
-                dst.chmod(0o755)
+            elif src.exists() and dst.exists() and (dst.stat().st_mode & 0o777) != want_mode:
+                dst.chmod(want_mode)
                 if f"git_hook:{git_hook}" not in fixed:
                     fixed.append(f"git_hook:{git_hook}")
 
@@ -5726,10 +5744,7 @@ class Store:
             ("session-context.sh", True),
             ("agent_push_gate.py", True),
             ("approve_push.py", True),
-            ("pre-commit", True),
-            ("pre-push", True),
-            ("commit-msg", True),
-            ("commit_msg_lint.py", False),
+            *self.GIT_HOOK_SPECS,
         ):
             user_hp = self.root / "hooks" / extra_h
             if user_hp.exists() or user_hp.is_symlink():
@@ -5778,10 +5793,7 @@ class Store:
                     issues.append(f"missing core.hooksPath directory: {hp_dir}")
                 else:
                     for hname, req_x in (
-                        ("pre-push", True),
-                        ("commit-msg", True),
-                        ("pre-commit", True),
-                        ("commit_msg_lint.py", False),
+                        *self.GIT_HOOK_SPECS,
                         ("session-context.sh", True),
                         ("agent_push_gate.py", True),
                         ("approve_push.py", True),
@@ -5789,22 +5801,14 @@ class Store:
                         hp_script = hp_dir / hname
                         if hp_script.exists() or hp_script.is_symlink():
                             hook_paths.append((hp_script, req_x))
-            for gh, req_x in (
-                ("pre-push", True),
-                ("commit-msg", True),
-                ("pre-commit", True),
-                ("commit_msg_lint.py", False),
-            ):
+            for gh, req_x in self.GIT_HOOK_SPECS:
                 gh_p = project / ".git" / "hooks" / gh
                 if gh_p.exists() or gh_p.is_symlink():
                     hook_paths.append((gh_p, req_x))
             proj_hooks = project / ".agent-baton" / "hooks"
             if proj_hooks.exists():
                 for hname, req_x in (
-                    ("pre-push", True),
-                    ("commit-msg", True),
-                    ("pre-commit", True),
-                    ("commit_msg_lint.py", False),
+                    *self.GIT_HOOK_SPECS,
                     ("session-context.sh", True),
                     ("agent_push_gate.py", True),
                     ("approve_push.py", True),
@@ -5945,7 +5949,7 @@ class Store:
     def _canonical_git_hooks() -> Tuple[pathlib.Path, Tuple[str, ...], Dict[str, Optional[str]]]:
         source_root = pathlib.Path(__file__).resolve().parents[1]
         canonical_dir = source_root / "hooks"
-        hook_names = ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit")
+        hook_names = tuple(name for name, _ in Store.GIT_HOOK_SPECS)
         canonical: Dict[str, Optional[str]] = {}
         for name in hook_names:
             path = canonical_dir / name
@@ -7228,6 +7232,33 @@ class Store:
                 eff_compat = "兼容既有命令行、配置与数据格式。"
         return eff_risks, eff_compat
 
+    def _finalize_post_commit_checkpoints(
+        self,
+        project: pathlib.Path,
+        branch: str,
+        tool: str,
+        git_env: Dict[str, str],
+        timeout: int,
+    ) -> Tuple[List[str], str]:
+        """Consume prior active checkpoints and re-anchor a post-turn snapshot if dirty files remain."""
+        self._consume_active_checkpoints_after_commit(project, branch, git_env, timeout=timeout)
+        remaining_dirty = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
+        rem_cp_ref = ""
+        if remaining_dirty:
+            rem_cp = self._checkpoint_ref(
+                project,
+                tool,
+                "post-commit remaining dirty files",
+                None,
+                None,
+                git_env,
+                timeout,
+                auto=True,
+                phase="post-turn",
+            )
+            rem_cp_ref = str(rem_cp.get("ref") or "")
+        return remaining_dirty, rem_cp_ref
+
     def commit(
         self,
         project: pathlib.Path,
@@ -7463,8 +7494,9 @@ class Store:
                 note_payload["lease_ids"] = ctx["lease_ids"]
             note_written = self._write_baton_note(project, commit_full, note_payload, timeout=timeout)
 
-            if not use_only_mode:
-                self._consume_active_checkpoints_after_commit(project, branch, git_env, timeout=timeout)
+            remaining_dirty, rem_cp_ref = self._finalize_post_commit_checkpoints(
+                project, branch, tool, git_env, timeout,
+            )
 
             self.append_project_event(project, {
                 "schema": 2,
@@ -7493,6 +7525,8 @@ class Store:
                 "files": committed_files,
                 "note_written": note_written,
                 "unstaged_sensitive": unstaged_sensitive,
+                "remaining_dirty_files": remaining_dirty,
+                **({"remaining_checkpoint_ref": rem_cp_ref} if rem_cp_ref else {}),
                 **({"hook_warning": hook_warning} if hook_warning else {}),
             }
         except Exception:
@@ -7769,7 +7803,9 @@ class Store:
                 },
             ])
             note_written = self._write_baton_note(project, new_full, new_note, timeout=timeout)
-            self._consume_active_checkpoints_after_commit(project, branch, git_env, timeout=timeout)
+            remaining_dirty, rem_cp_ref = self._finalize_post_commit_checkpoints(
+                project, branch, tool, git_env, timeout,
+            )
 
             self.append_project_event(project, {
                 "schema": 2,
@@ -7801,6 +7837,8 @@ class Store:
                 "note_written": note_written,
                 "undo_ref": undo_ref,
                 "unstaged_sensitive": unstaged_sensitive,
+                "remaining_dirty_files": remaining_dirty,
+                **({"remaining_checkpoint_ref": rem_cp_ref} if rem_cp_ref else {}),
                 **({"hook_warning": hook_warning} if hook_warning else {}),
             }
         except Exception:

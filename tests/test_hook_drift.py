@@ -28,7 +28,15 @@ class HookDriftTests(unittest.TestCase):
         # A global hooksPath in an isolated HOME; never touch the real ~/.githooks.
         self.global_hooks = self.home / ".githooks"
         self.global_hooks.mkdir(parents=True)
-        for name in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
+        for name in (
+            "pre-push",
+            "prepare-commit-msg",
+            "commit_msg_prepare.py",
+            "commit-msg",
+            "commit_msg_lint.py",
+            "post-commit",
+            "pre-commit",
+        ):
             src = CANONICAL_DIR / name
             if src.exists():
                 shutil.copyfile(src, self.global_hooks / name)
@@ -61,11 +69,15 @@ class HookDriftTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("overall: ok", r.stdout)
         self.assertIn("pre-push=ok", r.stdout)
+        self.assertIn("prepare-commit-msg=ok", r.stdout)
+        self.assertIn("post-commit=ok", r.stdout)
         j = self.run_doctors("--json")
         self.assertEqual(j.returncode, 0, j.stderr)
         report = json.loads(j.stdout)
         self.assertEqual(report["overall"], "ok")
         self.assertFalse(report["drift"])
+        self.assertEqual(report["projects"][0]["files"].get("post-commit"), "ok")
+        self.assertEqual(report["projects"][0]["files"].get("commit_msg_prepare.py"), "ok")
 
     def test_drifted_copy_is_detected(self):
         self.register()

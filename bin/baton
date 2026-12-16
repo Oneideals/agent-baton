@@ -191,6 +191,18 @@ def add_commit_targeting_args(x, *, default_tier: Optional[str] = "auto") -> Non
                    metavar="ID:status:TEXT", help="关联问题状态（例如: BUG-1:resolved:修复边界条件），可重复")
 
 
+def _print_remaining_dirty_warning(res: Dict[str, Any]) -> None:
+    """Warn on stderr when uncommitted/untracked files remain after commit or amend."""
+    rem_dirty = res.get("remaining_dirty_files") or []
+    if not rem_dirty:
+        return
+    preview = ", ".join(rem_dirty[:10])
+    more = f" (+{len(rem_dirty) - 10} more)" if len(rem_dirty) > 10 else ""
+    print(f"⚠️ [防漏提交提醒] 工作区仍有 {len(rem_dirty)} 个未提交文件：{preview}{more}", file=sys.stderr)
+    if res.get("remaining_checkpoint_ref"):
+        print(f"   📌 已在新 HEAD 续接安全快照：{res['remaining_checkpoint_ref']}", file=sys.stderr)
+
+
 def _build_commit_kwargs_from_args(st: Store, args: Any, *, has_all_flag: bool = False) -> Dict[str, Any]:
     manifest: Dict[str, Any] = {}
     if getattr(args, "manifest", None):
@@ -907,7 +919,7 @@ def main(argv: List[str] = None) -> int:
                         hooks_dir = common_dir / "hooks"
                     hooks_dir.mkdir(parents=True, exist_ok=True)
                     src_hooks = baton_root / "hooks"
-                    for hname in ("pre-push", "commit-msg", "commit_msg_lint.py", "pre-commit"):
+                    for hname, req_exec in Store.GIT_HOOK_SPECS:
                         src = src_hooks / hname
                         dst = hooks_dir / hname
                         if not src.exists():
@@ -920,7 +932,7 @@ def main(argv: List[str] = None) -> int:
                                 print(f"git hook backed up: {bak}")
                             if dst.is_symlink():
                                 dst.unlink()
-                        atomic_write(dst, src_text, mode=0o755)
+                        atomic_write(dst, src_text, mode=0o755 if req_exec else 0o644)
                         print(f"git hook installed: {dst}")
                     if warned_global:
                         print(f"WARNING: git 当前从 {hp_val} 读取钩子 (core.hooksPath),刚安装到 {hooks_dir} 的钩子不会生效。", file=sys.stderr)
@@ -1111,6 +1123,7 @@ def main(argv: List[str] = None) -> int:
                 print(f"✅ [COMMIT:{res['tier']}] {res['commit']} — {res['subject']} ({len(res['files'])} files)")
                 if res.get("unstaged_sensitive"):
                     print(f"⚠️ unstaged sensitive files: {', '.join(res['unstaged_sensitive'])}", file=sys.stderr)
+                _print_remaining_dirty_warning(res)
                 if res.get("hook_warning"):
                     print(f"⚠️ {res['hook_warning']}", file=sys.stderr)
         elif args.command == "amend":
@@ -1149,6 +1162,7 @@ def main(argv: List[str] = None) -> int:
                 print(f"✏️  [AMEND:{res['tier']}] {res['previous_commit']} -> {res['commit']} — {res['subject']}")
                 if res.get("undo_ref"):
                     print(f"   ↩️  Undo amend: `baton rollback --undo --force` ({res['undo_ref']})")
+                _print_remaining_dirty_warning(res)
                 if res.get("hook_warning"):
                     print(f"⚠️ {res['hook_warning']}", file=sys.stderr)
         elif args.command == "trace":

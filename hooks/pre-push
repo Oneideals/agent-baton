@@ -34,6 +34,22 @@ EOF
   exit 1
 }
 
+reject_main_force_push() {
+  msg=$(cat <<EOF
+
+🚫 [PUSH REJECTED] 受保护主干分支 ($remote_ref) 禁止默认强推回退或删分支！
+---------------------------------------------------------------
+❌ 拦截原因：检测到对主干分支 ($remote_ref) 执行 non-fast-forward 强推回退或远端删除。
+💡 如确认是经审核的历史重写，请同时显式追加：
+   👉 USER_APPROVED=1 ALLOW_FORCE_PUSH=1 git push ...
+---------------------------------------------------------------
+EOF
+)
+  printf '%s\n' "$msg"
+  printf '%s\n' "$msg" >&2
+  exit 1
+}
+
 reject_wip_push() {
   msg=$(cat <<EOF
 
@@ -46,6 +62,22 @@ $WIP_COMMITS
    1. 用 \`USER_APPROVED=1 baton sync-git <root> --squash --summary "..." ...\` 将 WIP 合并为正式提交后再推送；
    2. 或推送到 \`wip/*\` / \`draft/*\` 临时分支；
    3. 如确实有意推送 WIP 到目标分支，请显式追加环境变量 \`ALLOW_WIP_PUSH=1\`。
+---------------------------------------------------------------
+EOF
+)
+  printf '%s\n' "$msg"
+  printf '%s\n' "$msg" >&2
+  exit 1
+}
+
+reject_main_force_push() {
+  msg=$(cat <<EOF
+
+🚫 [PUSH REJECTED] 受保护主干分支 ($remote_ref) 禁止默认强推回退或删分支！
+---------------------------------------------------------------
+❌ 拦截原因：检测到对主干分支 ($remote_ref) 执行 non-fast-forward 强推回退或远端删除。
+💡 如确认是经审核的历史重写，请同时显式追加：
+   👉 USER_APPROVED=1 ALLOW_FORCE_PUSH=1 git push ...
 ---------------------------------------------------------------
 EOF
 )
@@ -101,6 +133,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     if [ "$USER_APPROVED" != "1" ]; then
       reject_push
     fi
+    case "$remote_ref" in
+      refs/heads/main|refs/heads/master)
+        if [ "${ALLOW_FORCE_PUSH:-}" != "1" ]; then
+          reject_main_force_push
+        fi
+        ;;
+    esac
     continue
   fi
 
@@ -128,6 +167,16 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 
   if [ -n "$NEEDS_APPROVAL" ] && [ "$USER_APPROVED" != "1" ]; then
     reject_push
+  fi
+
+  if [ "$NEEDS_APPROVAL" = "force-rewind" ]; then
+    case "$remote_ref" in
+      refs/heads/main|refs/heads/master)
+        if [ "${ALLOW_FORCE_PUSH:-}" != "1" ]; then
+          reject_main_force_push
+        fi
+        ;;
+    esac
   fi
 
   # Even when USER_APPROVED=1, guard non-wip/draft branches against unconsolidated wip/checkpoint commits.
