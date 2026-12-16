@@ -26,9 +26,9 @@ native 与父上下文或 `--web-domain` 不能组合，冲突会在创建终端
 | pi | `pi`（保留其原生默认） |
 | omp | `omp --auto-approve` |
 
-原生 ro/rw 使用相同执行启动策略；只读 assignment 与 RW 工作区隔离另行处理。没有 `--mcp-config`、`--strict-mcp-config`、MCP `-c` 导出、skills/plugin 白名单或临时 HOME；Codex 不自动跳过 hook trust，不运行旧只读 profile 探测。
+原生 ro/rw 使用相同执行启动策略；只读 assignment 与 RW 工作区隔离另行处理。没有 `--mcp-config`、`--strict-mcp-config`、MCP `-c` 导出、skills/plugin 白名单或临时 HOME；Codex 命令不传 `--dangerously-bypass-hook-trust`，启动时的目录信任与 hooks review 对话框由 dispatch 投递层自动确认（见下），不运行旧只读 profile 探测。
 
-“加载自身配置”不等于复制其他 CLI 的工具或主会话临时参数。项目局部配置按实际 cwd 由 CLI 自己发现；RW 副本仍可能触发原生项目信任检查。用户限制、scene 的访问/执行合同、显式 deny/ask、Hooks、系统/组织策略和 MCP 服务端认证/权限仍适用。不得以 native 为理由绕过拒绝或信任确认。
+“加载自身配置”不等于复制其他 CLI 的工具或主会话临时参数。项目局部配置按实际 cwd 由 CLI 自己发现；RW 副本会触发原生项目信任检查。`dispatch` 是用户显式派发，投递层会回答启动阶段的目录信任 / Codex hooks review 对话框（一次性按键；CLI 自身可能据此持久化信任记录）。用户限制、scene 的访问/执行合同、显式 deny/ask、后续审批、系统/组织策略和 MCP 服务端认证/权限仍适用，不得以 native 为理由绕过它们。
 
 manifest 记录 `policy=native`、`source=native-cli-config`、`effective_mode=full-requested`、`capability_check=native-config-not-runtime-verified`，不读取或公开用户 MCP 配置。报告写入按允许尝试处理，但真实写入被拒时必须保留完整最终回复并说明原因。协调者通过终端与报告收集结果，不要求 native worker 执行 `hc send`。
 
@@ -69,7 +69,7 @@ baton fleet dispatch --split --backend hc \
   --worker "reader:claude:ro:读取指定资料并交付报告，不修改项目文件"
 ```
 
-权限模式不改变显示路由：可识别主终端的可见 dispatch 在主 tab/window 只有主 Agent 时分屏，否则进入独立阶段 tab/window。目录信任仍由 CLI 判断；优先复用实际任务目录，不自动确认、不修改信任配置。
+权限模式不改变显示路由：可识别主终端的可见 dispatch 在主 tab/window 只有主 Agent 时分屏，否则进入独立阶段 tab/window。`dispatch` 的启动阶段会自动确认目录信任与 Codex hooks review 对话框（即使从已信任父目录派发，新建的 `:rw:` 沙盒或全局 hook 变更仍可能再次提示）；CLI 自身可能据此持久化其信任记录。显式 deny/ask 与后续审批提示仍不自动确认。
 
 ## 兼容 inherit 的三个 CLI 映射
 
@@ -79,7 +79,7 @@ baton fleet dispatch --split --backend hc \
 | Codex | `danger-full-access` + `never`，启用原生 search；不附加 `network.enabled=false` | stdio 与 streamable HTTP 转换为本次 `-c mcp_servers.*` 参数 |
 | Antigravity | 免常规权限提示，不附加 Baton 的 `--sandbox` | 本机没有验证过的会话级 MCP 配置适配，因此有显式 MCP 配置时拒绝派发，不悄悄丢服务器 |
 
-Codex 不自动跳过 hook trust。显式 ask/deny 规则、管理策略、Hook、操作系统权限、外层沙箱和服务端权限仍然适用。不能将 full 解释为绕过它们的许可。
+Codex 命令不传 `--dangerously-bypass-hook-trust`；`dispatch` 启动阶段的 hooks review 由投递层自动回答。显式 ask/deny 规则、管理策略、Hook 在运行期的拒绝、操作系统权限、外层沙箱和服务端权限仍然适用。不能将 full 解释为绕过它们的许可。
 
 同一 CLI 没有显式 MCP 覆盖时，仍由该 CLI 加载本机普通配置；这不能证明其与父进程通过额外参数或插件加载的工具相同。需要某个服务器时必须列入显式配置与 required_mcp_servers。
 
@@ -118,7 +118,7 @@ git diff --check
 
 自动测试不应启动真实模型、浏览器、MCP 服务或修改全局 CLI 配置。实际网络/MCP/窗口验收需要单独运行，不能以离线参数测试替代。
 
-2026-12-12 native 简化后的最终验证：使用新建隔离临时目录运行全库，**1,047 passed / 1,459 subtests passed**。覆盖六 CLI 原生命令、别名与 ro/rw 解耦、无父终端/非 Git 的本地派发、禁止 profile 探测/配置导出、报告交付、阶段 tab、受限与旧 inherit 兼容、远程默认和参数冲突。真实 PTY 运行的是本地 stub CLI，确认 native 遇目录信任提示不自动批准，显式 restricted 保留原有启动行为；native PTY/tmux 保留本地 done.json 协议，HC 不要求 worker-side hc send。
+2026-12-12 native 简化后的最终验证：使用新建隔离临时目录运行全库，**1,047 passed / 1,459 subtests passed**。覆盖六 CLI 原生命令、别名与 ro/rw 解耦、无父终端/非 Git 的本地派发、禁止 profile 探测/配置导出、报告交付、阶段 tab、受限与旧 inherit 兼容、远程默认和参数冲突。真实 PTY 运行的是本地 stub CLI，确认 dispatch 会回答启动信任提示（native/restricted 均如此）；native PTY/tmux 保留本地 done.json 协议，HC 不要求 worker-side hc send。
 
 本机六种 CLI 的 `--help` 均成功，所需原生启动参数存在；没有启动真实模型或 MCP 服务，不能据此宣称 MCP 连接、认证、工具调用或跨 CLI skill/plugin 等价性已验证。测试生成委派超时留下的文件已由协调者复核、修正并实际运行。没有提交、推送或重启既有 worker。
 

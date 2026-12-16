@@ -17,6 +17,11 @@ try:
 except ImportError:
     baton_fleet = None  # type: ignore[assignment]
 
+try:
+    import baton_jobs
+except ImportError:
+    baton_jobs = None  # type: ignore[assignment]
+
 PROTOCOL_VERSION = "2026-07-28"
 SUPPORTED_PROTOCOL_VERSIONS = (
     PROTOCOL_VERSION,
@@ -259,10 +264,80 @@ TOOLS = [
         "type": "object",
         "properties": {"project": {"type": "string"}, "task": {"type": "string"},
                        "scene": {"type": "string"}, "member": {"type": "string"},
-                       "members": {"type": "array", "items": {"type": "string"}},
                        "diff": {"type": "string"}, "resume": {"type": "string"},
-                       "timeout": {"type": "integer"}, "allow_nested": {"type": "boolean"}},
+                       "allow_nested": {"type": "boolean"},
+                       "transport": {"type": "string", "enum": ["auto", "cli", "native"]},
+                       "output_schema": {"type": "string"},
+                       "verify_cmd": {"type": "string"},
+                       "protected_tests": {"type": "array", "items": {"type": "string"}},
+                       "verify_timeout": {"type": "integer"},
+                       "fixups": {"type": "integer", "minimum": 0}},
         "required": ["task"]}},
+    {"name": "fleet_job_start", "description": "Start a durable background fleet ask job (optionally depending on earlier job results)", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "task": {"type": "string"},
+                       "scene": {"type": "string"}, "member": {"type": "string"},
+                       "resume": {"type": "string"}, "diff": {"type": "string"},
+                       "model": {"type": "string"}, "effort": {"type": "string"},
+                       "allow_dirty": {"type": "boolean"}, "force": {"type": "boolean"},
+                       "allow_nested": {"type": "boolean"},
+                       "transport": {"type": "string", "enum": ["auto", "cli", "native"]},
+                       "output_schema": {"type": "string"}, "verify_cmd": {"type": "string"},
+                       "protected_tests": {"type": "array", "items": {"type": "string"}},
+                       "verify_timeout": {"type": "integer"},
+                       "fixups": {"type": "integer", "minimum": 0},
+                       "depends_on": {"type": "array", "items": {"type": "string"}}},
+        "required": ["task"]}},
+    {"name": "fleet_job_list", "description": "List durable fleet jobs for a project", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "limit": {"type": "integer"},
+                       "all_projects": {"type": "boolean"}}}},
+    {"name": "fleet_job_status", "description": "Show durable fleet job status", "inputSchema": {
+        "type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}},
+    {"name": "fleet_job_result", "description": "Read durable fleet job result", "inputSchema": {
+        "type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}},
+    {"name": "fleet_job_cancel", "description": "Cancel a durable fleet job", "inputSchema": {
+        "type": "object", "properties": {"job_id": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["job_id"]}},
+    {"name": "fleet_job_trace", "description": "Read durable fleet job event trace", "inputSchema": {
+        "type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}},
+    {"name": "fleet_wait", "description": "Wait for fleet workers to settle or block", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "any_worker": {"type": "boolean"}, "timeout": {"type": "integer"}}}},
+    {"name": "fleet_send", "description": "Send a follow-up/steering message to a live fleet worker", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
+                       "message": {"type": "string"}, "run_id": {"type": "string"},
+                       "wait": {"type": "boolean"}, "followup": {"type": "boolean"},
+                       "force": {"type": "boolean"}, "timeout": {"type": "integer"}},
+        "required": ["worker", "message"]}},
+    {"name": "fleet_stop", "description": "Stop one fleet worker preserving sandbox and reports", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
+                       "run_id": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["worker"]}},
+    {"name": "fleet_acknowledge", "description": "Clear a lost-ACK delivery reservation after inspecting observable worker evidence", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
+                       "run_id": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["worker"]}},
+    {"name": "fleet_verify", "description": "Run verification in a :rw: worker sandbox and record the apply gate", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
+                       "run_id": {"type": "string"}, "verify_cmd": {"type": "string"},
+                       "protected_tests": {"type": "array", "items": {"type": "string"}},
+                       "timeout": {"type": "integer"}},
+        "required": ["worker", "verify_cmd"]}},
+    {"name": "fleet_apply", "description": "Apply a :rw: worker sandbox patch to the main working tree", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "pick": {"type": "string"},
+                       "run_id": {"type": "string"}, "tool": {"type": "string"}},
+        "required": ["pick"]}},
+    {"name": "fleet_clean", "description": "Clean fleet worker terminals and sandboxes", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "purge": {"type": "boolean"}}}},
     {"name": "transcript", "description": "Query full lossless transcript stored inside a handoff bundle", "inputSchema": {
         "type": "object",
         "properties": {
@@ -789,18 +864,166 @@ def _handle_fleet_show(store: baton_core.Store, arguments: Dict[str, Any], proje
 def _handle_fleet_ask(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
     if baton_cast is None:
         raise RuntimeError("baton_cast module unavailable")
-    timeout_v = _parse_int(arguments.get("timeout"), None, "timeout", min_value=1)
+    if arguments.get("members") is not None:
+        raise ValueError(
+            "fleet_ask does not support 'members'; pass a single 'member' or invoke multiple fleet_ask/fleet_job_start calls"
+        )
+    if arguments.get("timeout") is not None:
+        raise ValueError(
+            "fleet_ask does not support 'timeout'; configure BATON_CAST_TIMEOUT (minutes) or pass 'verify_timeout' (seconds)"
+        )
+    target = _opt_str(arguments, "member")
     return baton_cast.run_ask(
         project,
         _req_str(arguments, "task"),
-        scene=_opt_str(arguments, "scene"),
-        member=_opt_str(arguments, "member"),
-        members=_opt_str_list(arguments, "members"),
-        diff_spec=_opt_str(arguments, "diff"),
+        scene_id=_opt_str(arguments, "scene") or "ask",
+        to=target,
+        diff_base=_opt_str(arguments, "diff"),
         resume=_opt_str(arguments, "resume"),
-        timeout=timeout_v,
         allow_nested=_parse_bool(arguments.get("allow_nested"), False),
+        transport=_opt_str(arguments, "transport") or "",
+        output_schema=_opt_str(arguments, "output_schema") or None,
+        verify_cmd=_opt_str(arguments, "verify_cmd") or "",
+        protected_tests=_opt_str_list(arguments, "protected_tests") or [],
+        verify_timeout=float(_parse_int(arguments.get("verify_timeout"), 600, "verify_timeout", min_value=1) or 600),
+        fixups=_parse_int(arguments.get("fixups"), 0, "fixups", min_value=0) or 0,
     )
+
+
+def _handle_fleet_wait(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    timeout_v = _parse_int(arguments.get("timeout"), 300, "timeout", min_value=1) or 300
+    return baton_fleet.FleetManager(store).wait(
+        project, _opt_str(arguments, "run_id"),
+        any_worker=_parse_bool(arguments.get("any_worker"), False), timeout=timeout_v,
+    )
+
+
+def _handle_fleet_send(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    timeout_v = _parse_int(arguments.get("timeout"), 180, "timeout", min_value=1) or 180
+    return baton_fleet.FleetManager(store).send_to_worker(
+        project, _req_str(arguments, "worker"), _req_str(arguments, "message"),
+        run_id=_opt_str(arguments, "run_id"),
+        wait_turn=_parse_bool(arguments.get("wait"), False),
+        timeout=timeout_v,
+        followup=_parse_bool(arguments.get("followup"), False),
+        force=_parse_bool(arguments.get("force"), False),
+    )
+
+
+def _handle_fleet_stop(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).stop_worker(
+        project, _req_str(arguments, "worker"),
+        run_id=_opt_str(arguments, "run_id"),
+        reason=_opt_str(arguments, "reason") or "user requested",
+    )
+
+
+def _handle_fleet_acknowledge(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).acknowledge_worker(
+        project, _req_str(arguments, "worker"),
+        run_id=_opt_str(arguments, "run_id"),
+        reason=_opt_str(arguments, "reason") or "coordinator inspected worker evidence",
+    )
+
+
+def _handle_fleet_verify(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    timeout_v = _parse_int(arguments.get("timeout"), 300, "timeout", min_value=1) or 300
+    return baton_fleet.FleetManager(store).verify_worker(
+        project, _req_str(arguments, "worker"),
+        run_id=_opt_str(arguments, "run_id"),
+        verify_cmd=_req_str(arguments, "verify_cmd"),
+        protected_tests=_opt_str_list(arguments, "protected_tests") or [],
+        timeout=float(timeout_v),
+    )
+
+
+def _handle_fleet_apply(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).apply_worker(
+        project, _req_str(arguments, "pick"),
+        run_id=_opt_str(arguments, "run_id"),
+        tool=_opt_str(arguments, "tool") or "fleet",
+    )
+
+
+def _handle_fleet_clean(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).clean(
+        project, _opt_str(arguments, "run_id"),
+        purge_reports=_parse_bool(arguments.get("purge"), False),
+    )
+
+
+def _handle_fleet_job_start(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_jobs is None:
+        raise RuntimeError("baton_jobs module unavailable")
+    request = {
+        "project": str(project.resolve()),
+        "task": _req_str(arguments, "task"),
+        "scene_id": _opt_str(arguments, "scene") or "ask",
+        "to": _opt_str(arguments, "member"),
+        "resume": _opt_str(arguments, "resume"),
+        "diff_base": _opt_str(arguments, "diff"),
+        "model": _opt_str(arguments, "model") or "",
+        "effort": _opt_str(arguments, "effort") or "",
+        "allow_dirty": _parse_bool(arguments.get("allow_dirty"), False),
+        "force": _parse_bool(arguments.get("force"), False),
+        "allow_nested": _parse_bool(arguments.get("allow_nested"), False),
+        "transport": _opt_str(arguments, "transport") or "",
+        "output_schema": _opt_str(arguments, "output_schema") or "",
+        "verify_cmd": _opt_str(arguments, "verify_cmd") or "",
+        "protected_tests": _opt_str_list(arguments, "protected_tests") or [],
+        "verify_timeout": float(_parse_int(arguments.get("verify_timeout"), 600, "verify_timeout", min_value=1) or 600),
+        "fixups": _parse_int(arguments.get("fixups"), 0, "fixups", min_value=0) or 0,
+    }
+    deps = _opt_str_list(arguments, "depends_on") or []
+    return baton_jobs.start_background(project, request, depends_on=deps)
+
+
+def _handle_fleet_job_list(_store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_jobs is None:
+        raise RuntimeError("baton_jobs module unavailable")
+    limit_v = _parse_int(arguments.get("limit"), 20, "limit", min_value=1) or 20
+    return baton_jobs.list_jobs(
+        project, limit=limit_v,
+        all_projects=_parse_bool(arguments.get("all_projects"), False),
+    )
+
+
+def _handle_fleet_job_status(_store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    if baton_jobs is None:
+        raise RuntimeError("baton_jobs module unavailable")
+    return baton_jobs.get_job(_req_str(arguments, "job_id"))
+
+
+def _handle_fleet_job_result(_store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    if baton_jobs is None:
+        raise RuntimeError("baton_jobs module unavailable")
+    return baton_jobs.job_result(_req_str(arguments, "job_id"))
+
+
+def _handle_fleet_job_cancel(_store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    if baton_jobs is None:
+        raise RuntimeError("baton_jobs module unavailable")
+    return baton_jobs.cancel_job(_req_str(arguments, "job_id"), reason=_opt_str(arguments, "reason") or "cancelled by user")
+
+
+def _handle_fleet_job_trace(_store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    if baton_jobs is None:
+        raise RuntimeError("baton_jobs module unavailable")
+    return baton_jobs.trace_job(_req_str(arguments, "job_id"))
 
 
 _TOOL_HANDLERS = {
@@ -830,6 +1053,19 @@ _TOOL_HANDLERS = {
     "fleet_collect": _handle_fleet_collect,
     "fleet_show": _handle_fleet_show,
     "fleet_ask": _handle_fleet_ask,
+    "fleet_wait": _handle_fleet_wait,
+    "fleet_send": _handle_fleet_send,
+    "fleet_stop": _handle_fleet_stop,
+    "fleet_acknowledge": _handle_fleet_acknowledge,
+    "fleet_verify": _handle_fleet_verify,
+    "fleet_apply": _handle_fleet_apply,
+    "fleet_clean": _handle_fleet_clean,
+    "fleet_job_start": _handle_fleet_job_start,
+    "fleet_job_list": _handle_fleet_job_list,
+    "fleet_job_status": _handle_fleet_job_status,
+    "fleet_job_result": _handle_fleet_job_result,
+    "fleet_job_cancel": _handle_fleet_job_cancel,
+    "fleet_job_trace": _handle_fleet_job_trace,
 }
 
 

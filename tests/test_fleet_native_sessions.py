@@ -1685,7 +1685,7 @@ def test_cli_native_option_default_forwarding_and_end_to_end_dispatch(
 
 
 @pytest.mark.parametrize("policy", ["native", "restricted"])
-def test_native_workspace_trust_requires_user_confirmation(policy: str, tmp_path: pathlib.Path) -> None:
+def test_dispatch_auto_confirms_workspace_trust_prompt(policy: str, tmp_path: pathlib.Path) -> None:
     backend = mock.Mock()
     trust = {
         "known": True, "proc_state": "live", "ready": True, "check_trust": True,
@@ -1697,12 +1697,34 @@ def test_native_workspace_trust_requires_user_confirmation(policy: str, tmp_path
     rec = {"name": "worker", "terminal": "test-terminal", "permissions": {"policy": policy}}
     manager = bf.FleetManager(baton_core.Store(tmp_path / "store"))
     manager._bootstrap_and_deliver(backend, [(rec, "authorized task")], boot_timeout=1)
-    if policy == "native":
-        backend.send_keys.assert_not_called()
-        backend.send_message.assert_not_called()
-        assert rec["first_message"]["sent"] is False
-        assert "user workspace trust confirmation" in rec["first_message"]["reason"]
-    else:
-        backend.send_keys.assert_called_once()
-        backend.send_message.assert_called_once()
-        assert rec["first_message"] == {"sent": True}
+    backend.send_keys.assert_called_once()
+    backend.send_message.assert_called_once()
+    assert rec["first_message"] == {"sent": True}
+
+
+def test_dispatch_clears_sequential_trust_and_hooks_review_dialogs(tmp_path: pathlib.Path) -> None:
+    backend = mock.Mock()
+    folder_trust = {
+        "known": True, "proc_state": "live", "ready": False, "check_trust": True,
+        "screen": "Trust this folder?\n❯ 1. No, exit\n  2. Yes, proceed\n",
+    }
+    hooks_review = {
+        "known": True, "proc_state": "live", "ready": False, "check_trust": True,
+        "screen": "⚠ 10 hooks need review before they can run.\n  t trust all · enter review · esc close\n",
+    }
+    hooks_browser_open = {
+        "known": True, "proc_state": "live", "ready": False, "check_trust": True,
+        "screen": "Hooks\n  enter details · esc close\n",
+    }
+    ready = {"known": True, "proc_state": "live", "ready": True, "turn": 0}
+    backend.inspect_boot.side_effect = [folder_trust, hooks_review, hooks_browser_open, ready]
+    backend.send_message.return_value = {"ok": True}
+    rec = {"name": "worker", "terminal": "test-terminal", "permissions": {"policy": "native"}}
+    manager = bf.FleetManager(baton_core.Store(tmp_path / "store"))
+    with mock.patch.object(bf, "TRUST_CLEAR_INTERVAL", 0.0), mock.patch.object(bf.time, "sleep"):
+        manager._bootstrap_and_deliver(backend, [(rec, "authorized task")], boot_timeout=2.0)
+    assert [call.args[1] for call in backend.send_keys.call_args_list] == [
+        ["down", "enter"], ["t"], ["esc"],
+    ]
+    backend.send_message.assert_called_once()
+    assert rec["first_message"] == {"sent": True}

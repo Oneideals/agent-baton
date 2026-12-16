@@ -22,9 +22,10 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 
 from baton_core import atomic_write
+import baton_runtime as br
 from baton_fleet import (
     DEFAULT_COLLECT_GUIDANCE,
     ENV_SCRUB_KEYS,
@@ -47,6 +48,7 @@ BUILTIN_SCENES_DIR = REPO_ROOT / "template" / "scenes"
 BUILTIN_AGENTS_PATH = REPO_ROOT / "template" / "agents.json"
 
 VALID_KINDS = ("codex", "claude", "agy", "zcode", "openclaw", "acp")
+VALID_TRANSPORTS = ("auto", "cli", "native")
 VALID_ACCESS = ("read", "write")
 VALID_EFFORTS = ("", "none", "low", "medium", "high", "xhigh", "max")
 SCENE_META_KEYS = frozenset({
@@ -746,11 +748,14 @@ def add_member(
     env_file: str = "",
     short: str = "",
     label: str = "",
+    transport: str = "",
 ) -> Dict[str, Any]:
     if not MEMBER_NAME_RE.match(name):
         raise CastError(f"成员名 {name!r} 非法（仅允许字母/数字/._-）", 1)
     if kind not in VALID_KINDS:
         raise CastError(f"不支持的接入类型 {kind!r}，可选：{'、'.join(VALID_KINDS)}", 1)
+    if transport and transport not in VALID_TRANSPORTS:
+        raise CastError(f"不支持的 transport {transport!r}，可选：{'、'.join(VALID_TRANSPORTS)}", 1)
     if not cmd:
         raise CastError("缺少启动命令", 1)
     if effort and effort not in VALID_EFFORTS:
@@ -786,6 +791,8 @@ def add_member(
         entry["effort"] = effort
     if env_file_clean:
         entry["env_file"] = env_file_clean
+    if transport:
+        entry["transport"] = transport
 
     with _state_lock():
         cfg = load_config(required=False)
@@ -954,30 +961,113 @@ def _normalize_launch_cmd(cmd: Sequence[str]) -> List[str]:
     return parts
 
 
-def _terminate_process(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
+def _pgid_members(pgid: int) -> List[int]:
+    if os.name != "posix" or pgid <= 1:
+        return []
+    members: List[int] = []
     try:
-        if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-    except OSError:
+        res = subprocess.run(["ps", "-Ao", "pid=,pgid="], capture_output=True, text=True, timeout=3)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) == pgid:
+                pid = int(parts[0])
+                if pid > 1:
+                    members.append(pid)
+    except Exception:
         pass
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+    return members
+
+
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
+    pg_target = proc.pid if (os.name == "posix" and proc.pid > 1) else None
+    if pg_target is not None:
         try:
-            if os.name == "posix":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
+            if os.getpgid(pg_target) == os.getpgrp():
+                pg_target = None
+        except OSError:
+            try:
+                os.killpg(pg_target, 0)
+            except OSError:
+                pg_target = None
+    members = _pgid_members(pg_target) if pg_target is not None else []
+    if pg_target is not None:
+        try:
+            os.killpg(pg_target, signal.SIGTERM)
         except OSError:
             pass
+    elif proc.poll() is None:
         try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
+            proc.terminate()
+        except OSError:
             pass
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        proc.poll()
+        if pg_target is not None:
+            pg_up = False
+            try:
+                os.killpg(pg_target, 0)
+                pg_up = True
+            except OSError:
+                pass
+            members_up = False
+            for mpid in members:
+                if mpid == proc.pid:
+                    continue
+                try:
+                    os.kill(mpid, 0)
+                    members_up = True
+                    break
+                except OSError:
+                    pass
+            if not pg_up and not members_up and proc.poll() is not None:
+                break
+        elif proc.poll() is not None:
+            break
+        time.sleep(0.02)
+    if pg_target is not None:
+        try:
+            os.killpg(pg_target, signal.SIGKILL)
+        except OSError:
+            pass
+        for mpid in members:
+            if mpid == proc.pid:
+                continue
+            try:
+                os.kill(mpid, signal.SIGKILL)
+            except OSError:
+                pass
+        kill_deadline = time.monotonic() + 1.0
+        while time.monotonic() < kill_deadline:
+            proc.poll()
+            still = False
+            for mpid in members:
+                if mpid == proc.pid:
+                    continue
+                try:
+                    os.kill(mpid, 0)
+                    still = True
+                    break
+                except OSError:
+                    pass
+            if not still and proc.poll() is not None:
+                break
+            time.sleep(0.02)
+    elif proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def _run_subprocess(
@@ -1006,7 +1096,8 @@ def _run_subprocess(
         return proc.returncode or 0, stdout or ""
     except subprocess.TimeoutExpired as exc:
         _terminate_process(proc)
-        raise CastError("超过时限没答完，已终止进程", 2) from exc
+        failure = br.classify_failure("timeout", kind="timeout")
+        raise _cast_with_failure("超过时限没答完，已终止进程", failure) from exc
 
 
 def _log_slice(log: TextIO, start: int, max_chars: Optional[int] = None) -> str:
@@ -1048,6 +1139,67 @@ def _validate_cli_arg(value: Optional[str], flag_name: str) -> None:
             raise CastError(f"非法的 {flag_name} 参数 {value!r}：不能以 '-' 开头", 1)
 
 
+def _cast_with_failure(message: str, failure: Dict[str, Any], code: int = 2) -> CastError:
+    exc = CastError(message, code)
+    setattr(exc, "failure", failure)
+    return exc
+
+
+def resolve_transport(member: Dict[str, Any], kind: str, requested: str = "") -> str:
+    """Choose the transport for a member while keeping existing fake/wrapper CLIs on CLI."""
+    wanted = (requested or str(member.get("transport") or "auto")).strip().lower()
+    if wanted not in VALID_TRANSPORTS:
+        raise CastError(f"不支持的 transport {wanted!r}，可选：{'、'.join(VALID_TRANSPORTS)}", 1)
+    if wanted == "cli":
+        return "cli"
+    if wanted == "native":
+        if kind not in ("codex", "agy"):
+            raise CastError(f"kind={kind!r} 不支持 native transport（当前支持 codex、agy）", 1)
+        return "native"
+    if kind not in ("codex", "agy"):
+        return "cli"
+    cmd = member.get("cmd") or []
+    base = pathlib.PurePath(str(cmd[0])).name.lower() if cmd else ""
+    if kind == "codex" and base in ("codex", "codex.exe", "codex.cmd"):
+        return "native"
+    if kind == "agy" and base in ("agy", "agy.exe", "agy.cmd"):
+        return "native"
+    return "cli"
+
+
+def load_output_schema(value: Any) -> Optional[Dict[str, Any]]:
+    """Load an optional JSON schema from an inline JSON string, path, or dict."""
+    if value in (None, "", {}):
+        return None
+    if isinstance(value, dict):
+        schema = value
+    else:
+        text = str(value).strip()
+        if text.startswith("{"):
+            try:
+                schema = json.loads(text)
+            except ValueError as exc:
+                raise CastError(f"output schema 不是合法 JSON：{exc}", 1) from exc
+        else:
+            path = pathlib.Path(text).expanduser()
+            if not path.is_file():
+                raise CastError(f"找不到 output schema 文件：{path}", 1)
+            try:
+                schema = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise CastError(f"读取 output schema 失败：{exc}", 1) from exc
+    if not isinstance(schema, dict):
+        raise CastError("output schema 必须是 JSON 对象", 1)
+    errs = br.validate_schema_definition(schema)
+    if errs:
+        raise CastError("output schema 包含不支持的关键字或无效规则：" + "; ".join(errs[:5]), 1)
+    return schema
+
+
+def _supports_exec_disabled(kind: str) -> bool:
+    return kind in ("claude", "codex", "acp")
+
+
 def call_codex(
     member: Dict[str, Any],
     *,
@@ -1056,6 +1208,7 @@ def call_codex(
     folder: pathlib.Path,
     prompt: str,
     write: bool,
+    exec_allowed: bool = True,
     resume: Optional[str],
     env: Dict[str, str],
     log: TextIO,
@@ -1073,6 +1226,8 @@ def call_codex(
             + (["resume"] if resume else [])
             + ["--skip-git-repo-check", "-c", f"sandbox_mode={json.dumps(sandbox)}"]
         )
+        if not exec_allowed:
+            args += ["-c", "features.shell_tool=false", "-c", "features.unified_exec=false"]
         if model:
             args += ["-c", f"model={json.dumps(model)}"]
         if effort:
@@ -1113,6 +1268,102 @@ def call_codex(
         "answer": answer,
         "session": resume or (found_sess.group(1) if found_sess else ""),
         "problems": problems,
+        "transport": "cli",
+        "usage": {},
+        "events": [],
+        "failure": None,
+    }
+
+
+def call_codex_native(
+    member: Dict[str, Any],
+    *,
+    model: str,
+    effort: str,
+    folder: pathlib.Path,
+    prompt: str,
+    write: bool,
+    exec_allowed: bool = True,
+    resume: Optional[str],
+    env: Dict[str, str],
+    log: TextIO,
+    deadline: float,
+    output_schema: Optional[Dict[str, Any]] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    _validate_cli_arg(resume, "--resume")
+    _validate_cli_arg(model, "--model")
+    argv = _normalize_launch_cmd(member["cmd"]) + ["app-server"]
+    if not exec_allowed:
+        argv += ["-c", "features.shell_tool=false", "-c", "features.unified_exec=false"]
+    session = br.CodexAppServerSession(argv, cwd=folder, env=env, log=log, deadline=deadline)
+    try:
+        with session:
+            res = session.run_turn(
+                prompt,
+                model=model,
+                effort=effort,
+                sandbox="workspace-write" if write else "read-only",
+                write=write,
+                exec_allowed=exec_allowed,
+                resume_thread=resume or "",
+                output_schema=output_schema,
+                persist_thread=True,
+                thread_name="Baton Fleet task",
+                on_event=on_event,
+            )
+    except br.CodexAppServerError as exc:
+        failure = exc.failure or br.classify_failure(str(exc), kind="codex")
+        prefix = "它还没登录，请用户自己在终端里登录一次：" if failure.get("error_class") == "auth" else "Codex 原生运行失败："
+        raise _cast_with_failure(prefix + str(failure.get("message") or exc), failure) from exc
+    if res.get("status") != "completed":
+        failure = res.get("failure") or br.classify_failure(str(res.get("error") or res.get("status") or ""), kind="codex")
+        raise _cast_with_failure(
+            f"Codex 原生运行失败（{failure.get('error_class', 'unknown')}）："
+            f"{failure.get('message') or res.get('error') or res.get('status')}",
+            failure,
+        )
+    answer = str(res.get("answer") or "").strip()
+    if not answer:
+        failure = br.classify_failure("empty output", kind="codex")
+        raise _cast_with_failure("Codex 没返回结果：" + str(failure["message"]), failure)
+    runtime = res.get("runtime") if isinstance(res.get("runtime"), dict) else {}
+    problems: List[str] = []
+    requested_sandbox = "workspace-write" if write else "read-only"
+    actual_sandbox = runtime.get("sandbox")
+    if isinstance(actual_sandbox, dict):
+        sandbox_type = str(actual_sandbox.get("type") or "")
+        actual_sandbox = {
+            "readOnly": "read-only",
+            "workspaceWrite": "workspace-write",
+            "dangerFullAccess": "danger-full-access",
+        }.get(sandbox_type, sandbox_type or actual_sandbox)
+    checks = (
+        ("sandbox", requested_sandbox, actual_sandbox),
+        ("model", model, runtime.get("model")),
+    )
+    for label, want, actual in checks:
+        if not want:
+            continue
+        if actual != want:
+            problems.append(
+                f"Codex 实际运行配置与预期不符（{label}）：请求 {want}，实际 {actual if actual is not None else '未读到'}"
+            )
+    if not exec_allowed and res.get("command_events"):
+        cmds = ", ".join(str(e.get("command") or "")[:80] for e in res["command_events"][:3])
+        problems.append(f"禁执行场景（exec=false）下执行了命令，已拒绝（permission denied）：{cmds}")
+    return {
+        "answer": answer,
+        "session": str(res.get("thread_id") or resume or ""),
+        "problems": problems,
+        "transport": "native",
+        "thread_id": str(res.get("thread_id") or resume or ""),
+        "turn_id": str(res.get("turn_id") or ""),
+        "events": list(res.get("events") or []),
+        "usage": dict(res.get("usage") or {}),
+        "touched_files": list(res.get("touched_files") or []),
+        "command_events": list(res.get("command_events") or []),
+        "failure": None,
     }
 
 
@@ -1149,9 +1400,13 @@ def call_claude(
         args += ["--permission-mode", "plan", "--disallowedTools", disallowed]
     elif os.name == "nt":
         args += ["--permission-mode", "bypassPermissions"]
+        if not exec_allowed:
+            args += ["--disallowedTools", "Bash"]
     else:
         box = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True}}
         args += ["--permission-mode", "acceptEdits", "--settings", json.dumps(box)]
+        if not exec_allowed:
+            args += ["--disallowedTools", "Bash"]
     start = log.tell()
     rc, stdout = _run_subprocess(
         args,
@@ -1173,10 +1428,16 @@ def call_claude(
     if data.get("is_error"):
         text = str(data.get("result") or data)[:400]
         raise CastError(("它还没登录，请用户自己在终端里登录一次：" if AUTH_ERROR_RE.search(text) else "Claude Code 报错：") + text, 2)
+    usage = br.normalize_usage(data.get("usage"), source="claude_json") if isinstance(data.get("usage"), dict) else {}
     return {
         "answer": str(data.get("result", "")),
         "session": str(data.get("session_id", resume or "")),
         "problems": [],
+        "transport": "cli",
+        "usage": usage,
+        "events": [br.make_event("claude_result", phase="finalizing", message="structured result received")],
+        "structured_output": data.get("structured_output"),
+        "failure": None,
     }
 
 
@@ -1188,12 +1449,20 @@ def call_agy(
     folder: pathlib.Path,
     prompt: str,
     write: bool,
+    exec_allowed: bool = True,
     resume: Optional[str],
     extra_dirs: Sequence[pathlib.Path] = (),
     env: Dict[str, str],
     log: TextIO,
     deadline: float,
+    output_schema: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    if not exec_allowed:
+        raise _cast_with_failure(
+            "Antigravity (agy) 无头模式不支持机械禁执行（exec=false），已拒绝执行",
+            br.classify_failure("permission denied: agy does not mechanically enforce exec=false", kind="agy"),
+            code=1,
+        )
     _validate_cli_arg(resume, "--resume")
     _validate_cli_arg(model, "--model")
     cli_prompt, temp_prompt = _prepare_cli_prompt(prompt)
@@ -1205,6 +1474,8 @@ def call_agy(
             "-p", cli_prompt, "--output-format", "json",
             "--print-timeout", f"{max(1, int((deadline - time.time()) / 60))}m",
         ]
+        if output_schema is not None:
+            args += ["--json-schema", json.dumps(output_schema, ensure_ascii=False)]
         if not write:
             args += ["--sandbox", "--mode", "plan"]
         else:
@@ -1229,25 +1500,50 @@ def call_agy(
     finally:
         if temp_prompt and temp_prompt.exists():
             temp_prompt.unlink(missing_ok=True)
+    stderr_text = _strip_ansi(_log_slice(log, start, 200000))
+    usage = br.extract_usage_from_text(stderr_text)
     data = _extract_json_object(stdout)
+    if isinstance(data.get("usage"), dict):
+        usage = {**br.normalize_usage(data["usage"], source="agy_json"), **usage}
+    structured = data.get("structured_output")
     if rc != 0 and not (data and data.get("error")):
         tail = _log_tail(log, start) or _strip_ansi(stdout).strip()[-400:]
-        needs_login = bool(AUTH_ERROR_RE.search(tail))
-        raise CastError(("它还没登录，请用户自己在终端里登录一次：" if needs_login else f"Antigravity 运行失败（退出码 {rc}）：") + (tail or "看进度日志"), 2)
+        failure = br.classify_failure(tail, rc=rc, kind="agy", stderr_text=stderr_text)
+        needs_login = failure["error_class"] == "auth" or bool(AUTH_ERROR_RE.search(tail))
+        raise _cast_with_failure(
+            ("它还没登录，请用户自己在终端里登录一次：" if needs_login else
+             f"Antigravity 运行失败（退出码 {rc}，{failure['error_class']}）：") + (tail or "看进度日志"),
+            failure,
+        )
     if not data:
         tail = _strip_ansi(stdout).strip()[-400:] or _log_tail(log, start)
-        needs_login = bool(AUTH_ERROR_RE.search(tail))
-        raise CastError(("它还没登录，请用户自己在终端里登录一次：" if needs_login else "Antigravity 没返回结果：") + (tail or "看进度日志"), 2)
+        failure = br.classify_failure(tail, rc=rc, kind="agy", stderr_text=stderr_text)
+        needs_login = failure["error_class"] == "auth" or bool(AUTH_ERROR_RE.search(tail))
+        raise _cast_with_failure(
+            ("它还没登录，请用户自己在终端里登录一次：" if needs_login else "Antigravity 没返回结果：") + (tail or "看进度日志"),
+            failure,
+        )
     error = str(data.get("error") or "")
     if "violation of Terms" in error or "PERMISSION_DENIED" in error:
-        raise CastError(f"Antigravity 账号权限被拒绝：{error[:300]}。不要重试，告诉用户。", 2)
-    if not str(data.get("response") or "").strip():
+        failure = br.classify_failure(error or "permission denied", rc=rc, kind="agy", stderr_text=stderr_text)
+        raise _cast_with_failure(f"Antigravity 账号权限被拒绝：{error[:300]}。不要重试，告诉用户。", failure)
+    response_text = str(data.get("response") or "").strip()
+    if not response_text and structured is not None:
+        response_text = json.dumps(structured, ensure_ascii=False)
+    if not response_text:
+        failure = br.classify_failure(error or "empty output", rc=rc, kind="agy", stderr_text=stderr_text)
         tail = error[:400] or _log_tail(log, start)
-        raise CastError(f"Antigravity 没给回答（{data.get('status')}）：{tail}", 2)
+        raise _cast_with_failure(f"Antigravity 没给回答（{data.get('status')}，{failure['error_class']}）：{tail}", failure)
+    events = [br.make_event("agy_usage", phase="finalizing", message="usage captured" if usage else "usage unavailable")]
     return {
-        "answer": str(data["response"]),
+        "answer": response_text,
         "session": str(data.get("conversation_id") or resume or ""),
         "problems": [],
+        "transport": "cli",
+        "events": events,
+        "usage": usage,
+        "structured_output": structured,
+        "failure": None,
     }
 
 
@@ -1259,11 +1555,18 @@ def call_zcode(
     folder: pathlib.Path,
     prompt: str,
     write: bool,
+    exec_allowed: bool = True,
     resume: Optional[str],
     env: Dict[str, str],
     log: TextIO,
     deadline: float,
 ) -> Dict[str, Any]:
+    if not exec_allowed:
+        raise _cast_with_failure(
+            "ZCode 无头模式不支持机械禁执行（exec=false），已拒绝执行",
+            br.classify_failure("permission denied: zcode does not mechanically enforce exec=false", kind="zcode"),
+            code=1,
+        )
     _validate_cli_arg(resume, "--resume")
     cli_prompt, temp_prompt = _prepare_cli_prompt(prompt)
     try:
@@ -1294,11 +1597,18 @@ def call_openclaw(
     folder: pathlib.Path,
     prompt: str,
     write: bool,
+    exec_allowed: bool = True,
     resume: Optional[str],
     env: Dict[str, str],
     log: TextIO,
     deadline: float,
 ) -> Dict[str, Any]:
+    if not exec_allowed:
+        raise _cast_with_failure(
+            "OpenClaw 无头模式不支持机械禁执行（exec=false），已拒绝执行",
+            br.classify_failure("permission denied: openclaw does not mechanically enforce exec=false", kind="openclaw"),
+            code=1,
+        )
     _validate_cli_arg(model, "--model")
     if resume:
         raise CastError("OpenClaw 无头模式不支持续聊，请重新发起并将上轮结论写入任务。", 1)
@@ -1435,7 +1745,7 @@ def call_acp(
             deny_reason = ""
             if not write and kind_str in _WRITE_KINDS:
                 deny_reason = "只读模式拒绝写入"
-            elif not exec_allowed and kind_str in _EXEC_KINDS:
+            elif not exec_allowed and (kind_str in _EXEC_KINDS or "command" in asked):
                 deny_reason = "禁执行模式拒绝命令"
             option = None if deny_reason else next(
                 (o for k in ("allow_once", "allow_always") for o in opts if isinstance(o, dict) and o.get("kind") == k and o.get("optionId")),
@@ -1651,7 +1961,151 @@ def show_guide(*, me: Optional[str] = None) -> Dict[str, Any]:
 # Headless sync runner: `baton fleet ask`
 # ---------------------------------------------------------------------------
 
-def run_ask(
+# ---------------------------------------------------------------------------
+# Verification / protected test gate (used by write-scene ask/jobs)
+# ---------------------------------------------------------------------------
+
+def _sha256_file(path: pathlib.Path) -> Optional[str]:
+    import hashlib
+    try:
+        if not path.is_file():
+            return None
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def snapshot_protected_tests(
+    folder: pathlib.Path, tests: Sequence[str], *, baseline_sha: Optional[str] = None
+) -> Dict[str, Optional[str]]:
+    import hashlib
+    root = folder.resolve()
+    baseline_ok = False
+    if baseline_sha:
+        try:
+            chk = subprocess.run(
+                ["git", "-C", str(root), "cat-file", "-e", f"{baseline_sha}^{{commit}}"],
+                capture_output=True, text=True, timeout=10,
+            )
+            baseline_ok = chk.returncode == 0
+        except Exception:
+            baseline_ok = False
+    result: Dict[str, Optional[str]] = {}
+    for raw in tests:
+        rel = str(raw).strip()
+        if not rel:
+            continue
+        candidate = (root / rel).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise CastError(f"受保护测试路径越出项目目录：{raw}", 1) from exc
+        if baseline_ok:
+            try:
+                show = subprocess.run(
+                    ["git", "-C", str(root), "show", f"{baseline_sha}:{rel}"],
+                    capture_output=True, timeout=15,
+                )
+                result[rel] = hashlib.sha256(show.stdout).hexdigest() if show.returncode == 0 else None
+                continue
+            except Exception:
+                pass
+        if not candidate.exists():
+            raise CastError(f"受保护测试文件不存在：{raw}", 1)
+        if not candidate.is_file():
+            raise CastError(f"受保护测试路径不是普通文件：{raw}", 1)
+        result[rel] = _sha256_file(candidate)
+    return result
+
+
+def run_verify_gate(
+    folder: pathlib.Path,
+    *,
+    verify_cmd: str,
+    protected_before: Dict[str, Optional[str]],
+    timeout: float,
+    env: Dict[str, str],
+) -> Dict[str, Any]:
+    output_tail = ""
+    rc: Optional[int] = None
+    timed_out = False
+    if verify_cmd.strip():
+        proc = subprocess.Popen(
+            verify_cmd,
+            shell=True,
+            cwd=str(folder),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=(os.name == "posix"),
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=max(1.0, float(timeout)))
+            rc = proc.returncode
+            combined = (stdout or "") + ("\n" if stdout and stderr else "") + (stderr or "")
+            output_tail = combined[-2000:]
+        except subprocess.TimeoutExpired:
+            _terminate_process(proc)
+            timed_out = True
+            rc = 124
+            output_tail = "verification command timed out"
+    modified: List[str] = []
+    after: Dict[str, Optional[str]] = {}
+    for rel, before in protected_before.items():
+        after[rel] = _sha256_file(folder / rel)
+        if after[rel] != before:
+            modified.append(rel)
+    return {
+        "command": verify_cmd,
+        "exit_code": rc,
+        "passed": (not timed_out and (rc in (0, None))) and not modified,
+        "timed_out": timed_out,
+        "protected_tests": sorted(protected_before),
+        "tests_modified": modified,
+        "output_tail": output_tail,
+        "checked_at": br.utc_now(),
+    }
+
+
+def _schema_block(schema: Dict[str, Any]) -> str:
+    return (
+        "[结构化输出要求]\n"
+        "最后只输出一个 JSON 对象（不要附加解释文字），必须符合以下 JSON Schema：\n"
+        + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def resolve_task_input(task: str) -> str:
+    """Resolve an inline task string or ``@file`` reference against the caller's cwd."""
+    task_text = str(task or "")
+    if task_text.startswith("@") and len(task_text) > 1:
+        cand_file = pathlib.Path(task_text[1:]).expanduser()
+        if not cand_file.is_file():
+            raise CastError(f"找不到任务文件：{cand_file}", 1)
+        try:
+            task_text = cand_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise CastError(f"任务文件 {cand_file} 不是 UTF-8 文本", 1) from exc
+    if not task_text.strip():
+        raise CastError("任务内容为空，请写清要让对方做什么", 1)
+    return task_text
+
+
+def _emit_job_event(job_id: Optional[str], event: Dict[str, Any]) -> None:
+    if not job_id:
+        return
+    try:
+        import baton_jobs as bj
+        bj._append_event(job_id, event)
+    except Exception:
+        pass
+
+
+def _run_ask_impl(
     folder: pathlib.Path,
     task: str,
     *,
@@ -1665,9 +2119,21 @@ def run_ask(
     allow_dirty: bool = False,
     force: bool = False,
     allow_nested: bool = False,
+    transport: str = "",
+    output_schema: Any = None,
+    verify_cmd: str = "",
+    protected_tests: Sequence[str] = (),
+    verify_timeout: float = 600.0,
+    job_id: Optional[str] = None,
+    resolve_task_file: bool = True,
 ) -> Dict[str, Any]:
     """Run a synchronous headless second-opinion / review / plan / implement call."""
     check_recursion_guard(allow_nested=allow_nested)
+    schema = load_output_schema(output_schema)
+    if verify_cmd and not verify_cmd.strip():
+        verify_cmd = ""
+    protected_test_map: Dict[str, Optional[str]] = {}
+    _ = (protected_tests, verify_cmd)
 
     if effort and effort not in VALID_EFFORTS:
         raise CastError(f"推理深度 {effort!r} 非法，可选：{'、'.join(e for e in VALID_EFFORTS if e)}", 1)
@@ -1677,18 +2143,17 @@ def run_ask(
     folder = pathlib.Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise CastError(f"目标目录不存在：{folder}", 1)
+    if (verify_cmd or protected_tests) and not load_scene(scene_id)["write"]:
+        raise CastError("--verify / --tests 仅支持 write 场景（implement 等）", 1)
+    if protected_tests:
+        protected_test_map = snapshot_protected_tests(folder, protected_tests)
 
-    task_text = task
-    if task.startswith("@") and len(task) > 1:
-        cand_file = pathlib.Path(task[1:]).expanduser()
-        if not cand_file.is_file():
-            raise CastError(f"找不到任务文件：{cand_file}", 1)
-        try:
-            task_text = cand_file.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            raise CastError(f"任务文件 {cand_file} 不是 UTF-8 文本", 1) from exc
-    if not task_text.strip():
-        raise CastError("任务内容为空，请写清要让对方做什么", 1)
+    if resolve_task_file:
+        task_text = resolve_task_input(task)
+    else:
+        task_text = str(task or "")
+        if not task_text.strip():
+            raise CastError("任务内容为空，请写清要让对方做什么", 1)
 
     cfg = load_config(required=False)
     if not cfg["members"]:
@@ -1720,10 +2185,26 @@ def run_ask(
 
     order = order_of(cfg, scene)
     explicit_to = bool(to)
-    name = to or told or next((n for n in order if n != resolved_me), None) or (order[0] if order else "")
+    candidates = order
+    if not scene["exec"]:
+        exec_safe = [n for n in order if _supports_exec_disabled(str((cfg["members"].get(n) or {}).get("kind") or ""))]
+        if exec_safe:
+            candidates = exec_safe
+    name = to or told or next((n for n in candidates if n != resolved_me), None) or (candidates[0] if candidates else "")
     if not name or name not in cfg["members"]:
         avail = "、".join(cfg["members"]) or "无"
         raise CastError(f"成员 {name!r} 不存在，现有：{avail}", 1)
+    selected_kind = str(cfg["members"][name].get("kind") or "")
+    if not scene["exec"] and not _supports_exec_disabled(selected_kind):
+        msg = (
+            f"成员 {name} ({selected_kind}) 无头模式不支持机械禁执行（场景 {scene['id']} 要求 exec=false），"
+            "已拒绝执行；请改用 claude / codex / acp，或使用允许执行只读命令的场景。"
+        )
+        raise _cast_with_failure(
+            msg,
+            br.classify_failure(f"permission denied: {selected_kind} does not mechanically enforce exec=false", kind=selected_kind),
+            code=1,
+        )
 
     fallbacks = [n for n in order if n != name and n != resolved_me]
     warnings: List[str] = []
@@ -1770,6 +2251,7 @@ def run_ask(
     try:
         member = cfg["members"][name]
         kind = member["kind"]
+        selected_transport = resolve_transport(member, kind, transport)
         # Stdin-driven adapters (codex/claude/acp) handle large inline diffs directly
         # without requiring temp files outside the read-only sandbox.
         inline_limit = 512_000 if kind in ("codex", "claude", "acp") else MAX_INLINE_DIFF_BYTES
@@ -1778,6 +2260,8 @@ def run_ask(
                 folder, task=task_text, diff_base=diff_base, max_inline_bytes=inline_limit,
             )
         prompt = compose_scene_prompt(scene, folder, task_text, resume=bool(resume_id), diff_block=diff_block)
+        if schema is not None and not (kind == "codex" and selected_transport == "native") and kind != "agy":
+            prompt = prompt + "\n\n" + _schema_block(schema)
         resolved_model, resolved_effort, firm_effort = resolve_model_effort(
             cfg, scene, name, once_model=model, once_effort=effort,
         )
@@ -1791,11 +2275,20 @@ def run_ask(
         with open(log_path_str, "w+", encoding="utf-8") as log:
             try:
                 if kind == "codex":
-                    got = call_codex(
-                        member, model=resolved_model, effort=resolved_effort, folder=folder,
-                        prompt=prompt, write=scene["write"], resume=resume_id or None,
-                        env=env, log=log, deadline=deadline,
-                    )
+                    if selected_transport == "native":
+                        got = call_codex_native(
+                            member, model=resolved_model, effort=resolved_effort, folder=folder,
+                            prompt=prompt, write=scene["write"], exec_allowed=scene["exec"],
+                            resume=resume_id or None, env=env, log=log, deadline=deadline,
+                            output_schema=schema,
+                            on_event=(lambda ev: _emit_job_event(job_id, ev)) if job_id else None,
+                        )
+                    else:
+                        got = call_codex(
+                            member, model=resolved_model, effort=resolved_effort, folder=folder,
+                            prompt=prompt, write=scene["write"], exec_allowed=scene["exec"],
+                            resume=resume_id or None, env=env, log=log, deadline=deadline,
+                        )
                 elif kind == "claude":
                     got = call_claude(
                         member, model=resolved_model, effort=resolved_effort, folder=folder,
@@ -1806,20 +2299,22 @@ def run_ask(
                 elif kind == "agy":
                     got = call_agy(
                         member, model=resolved_model, effort=resolved_effort, folder=folder,
-                        prompt=prompt, write=scene["write"], resume=resume_id or None,
-                        extra_dirs=extra_dirs, env=env, log=log, deadline=deadline,
+                        prompt=prompt, write=scene["write"], exec_allowed=scene["exec"],
+                        resume=resume_id or None, extra_dirs=extra_dirs, env=env, log=log,
+                        deadline=deadline, output_schema=schema,
                     )
+                    got["transport"] = selected_transport
                 elif kind == "zcode":
                     got = call_zcode(
                         member, model=resolved_model, effort=resolved_effort, folder=folder,
-                        prompt=prompt, write=scene["write"], resume=resume_id or None,
-                        env=env, log=log, deadline=deadline,
+                        prompt=prompt, write=scene["write"], exec_allowed=scene["exec"],
+                        resume=resume_id or None, env=env, log=log, deadline=deadline,
                     )
                 elif kind == "openclaw":
                     got = call_openclaw(
                         member, model=resolved_model, effort=resolved_effort, folder=folder,
-                        prompt=prompt, write=scene["write"], resume=resume_id or None,
-                        env=env, log=log, deadline=deadline,
+                        prompt=prompt, write=scene["write"], exec_allowed=scene["exec"],
+                        resume=resume_id or None, env=env, log=log, deadline=deadline,
                     )
                 elif kind == "acp":
                     got = call_acp(
@@ -1842,7 +2337,12 @@ def run_ask(
                     elif fallbacks:
                         hints.append(f"可选备选成员：{'、'.join(fallbacks)}")
                     if hints:
-                        raise CastError(f"{err}（{'；'.join(hints)}）", 2) from exc
+                        with_hints = CastError(f"{err}（{'；'.join(hints)}）", 2)
+                        failure = getattr(err, "failure", None)
+                        if not isinstance(failure, dict):
+                            failure = br.classify_failure(str(err), rc=err.code, kind=kind)
+                        setattr(with_hints, "failure", failure)
+                        raise with_hints from exc
                 raise err from exc
     finally:
         if temp_diff_path and temp_diff_path.exists():
@@ -1861,10 +2361,42 @@ def run_ask(
     out_session_key = f"{name}:{out_session}" if out_session else ""
     note_success(name, out_session_key, next_round)
 
+    verification: Optional[Dict[str, Any]] = None
+    if verify_cmd or protected_tests:
+        verification = run_verify_gate(
+            folder,
+            verify_cmd=verify_cmd,
+            protected_before=protected_test_map,
+            timeout=min(verify_timeout, max(1.0, deadline - time.time())),
+            env=env,
+        )
+        _emit_job_event(
+            job_id,
+            br.make_event(
+                "verification_finished",
+                phase="verifying",
+                message="verification passed" if verification["passed"] else "verification failed",
+                passed=bool(verification["passed"]),
+                exit_code=verification.get("exit_code"),
+            ),
+        )
+        if verification["tests_modified"]:
+            warnings.append("受保护测试文件被修改：" + "、".join(verification["tests_modified"][:20]))
+        if not verification["passed"]:
+            verification["failure"] = br.classify_verify_failure(verification)
+
     after_snap = snapshot_folder(folder)
     snap_diff = _diff_workspace_snapshots(before_snap, after_snap)
 
     guard_problems: List[str] = list(got.get("problems") or [])
+    if verification is not None:
+        if verification["tests_modified"]:
+            guard_problems.append("受保护测试文件被修改：" + "、".join(verification["tests_modified"][:20]))
+        if verification.get("timed_out"):
+            guard_problems.append("验证命令超时，未通过测试门禁")
+        elif verification.get("exit_code") not in (None, 0):
+            tail = str(verification.get("output_tail") or "").strip()[-300:]
+            guard_problems.append(f"验证命令失败（退出码 {verification.get('exit_code')}）" + (f"：{tail}" if tail else ""))
     if before_snap.get("truncated") or after_snap.get("truncated"):
         guard_problems.append("非 Git 目录文件数超过快照上限，只读防篡改检查不完整")
     if snap_diff["head_changed"]:
@@ -1880,7 +2412,22 @@ def run_ask(
         if snap_diff["reverted_or_deleted"]:
             guard_problems.append("只读场景已有文件被还原或删除：" + "、".join(snap_diff["reverted_or_deleted"][:20]))
 
-    # Remove temp log on clean success; keep path only when diagnostics/guards trigger
+    structured_output: Any = got.get("structured_output")
+    parse_error: Optional[str] = None
+    schema_errors: List[str] = []
+    if schema is not None:
+        parsed = br.parse_structured_output(answer, schema)
+        if parsed["structured_output"] is None and structured_output is not None:
+            structured_output = structured_output if isinstance(structured_output, (dict, list)) else structured_output
+            schema_errors = br.validate_json_schema(structured_output, schema)
+        else:
+            structured_output = parsed["structured_output"]
+            parse_error = parsed["parse_error"]
+            schema_errors = parsed["schema_errors"]
+        if parse_error or schema_errors:
+            detail = "; ".join(schema_errors[:5]) if schema_errors else str(parse_error)
+            guard_problems.append("结构化输出不符合 JSON Schema：" + detail)
+
     kept_log_path = log_path_str
     if not guard_problems and os.path.exists(log_path_str):
         try:
@@ -1891,6 +2438,34 @@ def run_ask(
 
     who = member.get("short") or name
     after_guidance = f"{scene['after'].rstrip('。')}。向用户汇报时，说清哪些出自 {who}、哪些你核实过。"
+    transport_used = str(got.get("transport") or (
+        "native" if kind == "codex" and selected_transport == "native" else "acp" if kind == "acp" else "cli"
+    ))
+    events = list(got.get("events") or [])
+    events.append(br.make_event(
+        "run_complete",
+        phase="done" if not guard_problems else "failed",
+        message=f"{name} {scene['id']}",
+        member=name,
+        member_kind=kind,
+        transport=transport_used,
+        elapsed_ms=int(elapsed * 1000),
+    ))
+
+    top_failure = got.get("failure")
+    if top_failure is None:
+        if verification is not None and not verification.get("passed"):
+            top_failure = verification.get("failure") or br.classify_verify_failure(verification)
+        elif parse_error or schema_errors:
+            top_failure = {
+                **br.classify_failure(
+                    "structured output invalid: " + "; ".join(schema_errors[:5] or [str(parse_error)]),
+                    kind="schema",
+                ),
+                "error_class": "schema_invalid",
+            }
+        elif guard_problems:
+            top_failure = br.classify_failure("; ".join(str(x) for x in guard_problems[:3]), kind="guard")
 
     return {
         "scene": scene["id"],
@@ -1902,6 +2477,9 @@ def run_ask(
         "round": next_round,
         "max_rounds": scene["max_rounds"],
         "session": out_session_key,
+        "thread_id": str(got.get("thread_id") or ""),
+        "turn_id": str(got.get("turn_id") or ""),
+        "transport": transport_used,
         "elapsed_seconds": elapsed,
         "log_path": kept_log_path,
         "answer": answer,
@@ -1910,4 +2488,214 @@ def run_ask(
         "guard_problems": guard_problems,
         "guard_triggered": bool(guard_problems),
         "workspace_diff": snap_diff,
+        "usage": dict(got.get("usage") or {}),
+        "events": events,
+        "touched_files": list(got.get("touched_files") or []),
+        "command_events": list(got.get("command_events") or []),
+        "structured_output": structured_output,
+        "parse_error": parse_error,
+        "schema_errors": schema_errors,
+        "failure": top_failure,
+        "verification": verification,
+        "job_id": job_id,
     }
+
+
+def _run_ask_with_fixups(
+    folder_path: pathlib.Path,
+    task: str,
+    *,
+    scene_id: str,
+    to: Optional[str],
+    me: Optional[str],
+    resume: Optional[str],
+    diff_base: Optional[str],
+    model: str,
+    effort: str,
+    allow_dirty: bool,
+    force: bool,
+    allow_nested: bool,
+    transport: str,
+    schema_obj: Optional[Dict[str, Any]],
+    verify_cmd: str,
+    protected_list: List[str],
+    verify_timeout: float,
+    job_id: Optional[str],
+    fixups: int,
+    resolve_task_file: bool = True,
+) -> Dict[str, Any]:
+    if fixups < 0:
+        raise CastError("--fixups 不能为负数", 1)
+    total = fixups + 1
+    current_task = task
+    current_resolve = resolve_task_file
+    base_task_resolved: Optional[str] = None
+    current_resume = resume
+    current_allow_dirty = allow_dirty
+    history: List[Dict[str, Any]] = []
+    res: Dict[str, Any] = {}
+    for attempt in range(1, total + 1):
+        _emit_job_event(
+            job_id,
+            br.make_event(
+                "attempt_started",
+                phase="running",
+                message=f"attempt {attempt}/{total}",
+                attempt=attempt,
+                member=to or "",
+            ),
+        )
+        res = _run_ask_impl(
+            folder_path, current_task, scene_id=scene_id, to=to, me=me, resume=current_resume,
+            diff_base=diff_base, model=model, effort=effort, allow_dirty=current_allow_dirty,
+            force=force, allow_nested=allow_nested, transport=transport,
+            output_schema=schema_obj, verify_cmd=verify_cmd,
+            protected_tests=protected_list, verify_timeout=verify_timeout, job_id=job_id,
+            resolve_task_file=current_resolve,
+        )
+        verification = res.get("verification")
+        if not isinstance(verification, dict):
+            break
+        history.append({
+            "attempt": attempt,
+            "passed": bool(verification.get("passed")),
+            "exit_code": verification.get("exit_code"),
+            "tests_modified": list(verification.get("tests_modified") or []),
+            "timed_out": bool(verification.get("timed_out")),
+        })
+        if verification.get("passed") or attempt >= total:
+            break
+        if verification.get("tests_modified") or verification.get("timed_out"):
+            break
+        session = str(res.get("session") or "")
+        sid = session.split(":", 1)[1] if ":" in session else session
+        if not sid:
+            break
+        if base_task_resolved is None:
+            base_task_resolved = resolve_task_input(task) if resolve_task_file else str(task)
+        tail = str(verification.get("output_tail") or "").strip()[-1500:]
+        current_task = (
+            base_task_resolved.rstrip()
+            + f"\n\n[验证失败，请在上一次改动基础上修复（第 {attempt} 次）]\n"
+            + f"验证命令：{verification.get('command')}\n退出码：{verification.get('exit_code')}\n"
+            + (f"输出：\n{tail}\n" if tail else "")
+            + "只修改实现，不要修改任何受保护测试文件。"
+        )
+        current_resolve = False
+        current_resume = sid
+        current_allow_dirty = True
+    if isinstance(res.get("verification"), dict):
+        res["verification"]["attempts"] = len(history)
+        res["verification"]["fixups_used"] = max(0, len(history) - 1)
+        res["verification"]["history"] = history
+    return res
+
+
+def run_ask(
+    folder: pathlib.Path,
+    task: str,
+    *,
+    scene_id: str = "ask",
+    to: Optional[str] = None,
+    me: Optional[str] = None,
+    resume: Optional[str] = None,
+    diff_base: Optional[str] = None,
+    model: str = "",
+    effort: str = "",
+    allow_dirty: bool = False,
+    force: bool = False,
+    allow_nested: bool = False,
+    transport: str = "",
+    output_schema: Any = None,
+    verify_cmd: str = "",
+    protected_tests: Sequence[str] = (),
+    verify_timeout: float = 600.0,
+    fixups: int = 0,
+    job_id: Optional[str] = None,
+    background: bool = False,
+    resolve_task_file: bool = True,
+) -> Dict[str, Any]:
+    """Public ``fleet ask`` entry: runs synchronously or records a durable job."""
+    folder_path = pathlib.Path(folder).expanduser().resolve()
+    schema_obj = load_output_schema(output_schema) if output_schema not in (None, "", {}) else None
+    protected_list = [str(t) for t in (protected_tests or [])]
+    request = {
+        "project": str(folder_path),
+        "task": task,
+        "scene_id": scene_id,
+        "to": to,
+        "me": me,
+        "resume": resume,
+        "diff_base": diff_base,
+        "model": model,
+        "effort": effort,
+        "allow_dirty": allow_dirty,
+        "force": force,
+        "allow_nested": allow_nested,
+        "transport": transport,
+        "output_schema": schema_obj or "",
+        "verify_cmd": verify_cmd,
+        "protected_tests": protected_list,
+        "verify_timeout": float(verify_timeout),
+        "fixups": int(fixups),
+    }
+    if background:
+        import baton_jobs as bj
+        if not folder_path.is_dir():
+            raise CastError(f"目标目录不存在：{folder_path}", 1)
+        frozen_task = resolve_task_input(task) if resolve_task_file else str(task)
+        if not frozen_task.strip():
+            raise CastError("任务内容为空，请写清要让对方做什么", 1)
+        request["task"] = frozen_task
+        request["task_resolved"] = True
+        return bj.start_background(folder_path, request)
+    if job_id is not None:
+        return _run_ask_with_fixups(
+            folder_path, task, scene_id=scene_id, to=to, me=me, resume=resume,
+            diff_base=diff_base, model=model, effort=effort, allow_dirty=allow_dirty,
+            force=force, allow_nested=allow_nested, transport=transport,
+            schema_obj=schema_obj, verify_cmd=verify_cmd,
+            protected_list=protected_list, verify_timeout=verify_timeout,
+            job_id=job_id, fixups=int(fixups), resolve_task_file=resolve_task_file,
+        )
+
+    import baton_jobs as bj
+    created_id: Optional[str] = None
+    if folder_path.is_dir():
+        try:
+            created_id = bj.create_job(folder_path, request, kind=str(request.get("scene_id") or "ask"), foreground=True)["id"]
+        except Exception:
+            created_id = None
+    started = time.time()
+    try:
+        res = _run_ask_with_fixups(
+            folder_path, task, scene_id=scene_id, to=to, me=me, resume=resume,
+            diff_base=diff_base, model=model, effort=effort, allow_dirty=allow_dirty,
+            force=force, allow_nested=allow_nested, transport=transport,
+            schema_obj=schema_obj, verify_cmd=verify_cmd,
+            protected_list=protected_list, verify_timeout=verify_timeout,
+            job_id=created_id, fixups=int(fixups), resolve_task_file=resolve_task_file,
+        )
+    except CastError as exc:
+        if created_id is not None:
+            failure = getattr(exc, "failure", None)
+            if not isinstance(failure, dict):
+                failure = br.classify_failure(str(exc), rc=exc.code, kind=str(to or ""))
+            bj.finish_job_failure(created_id, failure, elapsed_seconds=time.time() - started)
+        raise
+    except Exception as exc:
+        if created_id is not None:
+            bj.finish_job_failure(created_id, br.classify_failure(str(exc)), elapsed_seconds=time.time() - started)
+        raise
+    except BaseException as exc:
+        if created_id is not None:
+            bj.finish_job_failure(
+                created_id,
+                br.classify_failure(f"interrupted: {type(exc).__name__}", kind=str(to or "")),
+                elapsed_seconds=time.time() - started,
+            )
+        raise
+    if created_id is not None:
+        res["job_id"] = created_id
+        bj.finish_job(created_id, res)
+    return res

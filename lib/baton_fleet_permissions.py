@@ -15,7 +15,8 @@ from typing import Any, Dict, List, Optional, Sequence
 POLICIES = ("native", "restricted", "inherit")
 # Local sessions use each CLI's own config, credentials, MCP, skills and plugins.
 # Only request the user-authorized execution mode; never export another CLI's
-# configuration or bypass hook/workspace trust. Return copies to avoid mutation.
+# configuration or add hook-trust bypass flags. Dispatch's delivery layer answers
+# startup trust dialogs separately. Return copies to avoid mutation.
 NATIVE_COMMANDS = {
     "claude": ["claude", "--permission-mode", "bypassPermissions", "--settings", '{"sandbox":{"enabled":false}}'],
     "codex": ["codex", "--no-daemon", "--dangerously-bypass-approvals-and-sandbox"],

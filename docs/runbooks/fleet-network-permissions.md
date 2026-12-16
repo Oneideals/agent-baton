@@ -1,6 +1,6 @@
 # Fleet 网络与 MCP 权限排查
 
-> **当前默认已改为原生新会话**：本地 `dispatch` 不提供父上下文时默认 native，加载目标 CLI 自身配置并请求已授权的全权限模式，不因 Codex `:ro:` 自动添加 `network.enabled=false`。下文的只读沙箱与域名 reader 合同适用于显式 `--permissions restricted`，现场结果是此前受限模式的历史证据，不是 native 网络/MCP 验收。native 不修改全局配置，不自动复制异构 CLI 工具，也不绕过信任提示或服务端权限。详见[原生新会话与权限模式](fleet-permission-inheritance.md)。
+> **当前默认已改为原生新会话**：本地 `dispatch` 不提供父上下文时默认 native，加载目标 CLI 自身配置并请求已授权的全权限模式，不因 Codex `:ro:` 自动添加 `network.enabled=false`。下文的只读沙箱与域名 reader 合同适用于显式 `--permissions restricted`，现场结果是此前受限模式的历史证据，不是 native 网络/MCP 验收。native 不修改全局配置，不自动复制异构 CLI 工具；dispatch 启动阶段会自动确认目录/hook 信任对话框，但不绕过运行期显式拒绝或服务端权限。详见[原生新会话与权限模式](fleet-permission-inheritance.md)。
 
 ## 1. 受限模式结论与根因
 
@@ -64,7 +64,7 @@ baton fleet dispatch --split --backend hc --permissions restricted --task-type l
 
 Antigravity 本机 `--settings` 不接受 `mcpServers`，不能照搬 Claude 的临时配置语法。此次没有修改其全局 MCP 设置，也没有使用绕过审批的参数。
 
-Claude 的启动目录信任确认需要用户本人处理；不得自动批准，也不能将它标成网页网络故障。`hc send` 回调在只读 shell 内可能因 core start lock 权限失败，这是另一个交付问题；完整结果和报告必须保留，不能为回调放开沙箱。
+`dispatch` 启动阶段会由投递层自动确认 Claude 的目录信任对话框；不能把启动信任提示误标成网页网络故障。`hc send` 回调在只读 shell 内可能因 core start lock 权限失败，这是另一个交付问题；完整结果和报告必须保留，不能为回调放开沙箱。
 
 ### 3.1 新 Codex 实测证据与速度边界
 

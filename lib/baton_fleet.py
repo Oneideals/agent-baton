@@ -17,6 +17,7 @@ import base64
 import codecs
 from collections import deque
 from contextlib import contextmanager
+import copy
 import datetime as dt
 import errno
 import fcntl
@@ -455,35 +456,85 @@ BLOCKED_DIALOG_RE = re.compile(
     r"^\s*(?:[❯›>]\s*)?(?:\d+\.\s*)?(?:allow\s+once|always\s+allow|do\s+you\s+want\s+to\s+proceed\??|approve\s+this\s+command)\b",
     re.I | re.M,
 )
+TRUST_CLEAR_INTERVAL = 1.0
 
 
 def detect_folder_trust_keys(screen: str) -> Optional[List[str]]:
-    """Detect initial folder-trust prompt across Claude/Codex/Grok/AGY and return keys to accept."""
-    if not screen:
+    """Detect initial folder/hook-trust prompts and return keys to accept."""
+    if not screen or not _has_blocking_dialog(screen):
         return None
     lower = screen.lower()
+    # Codex 0.178 presents a Hooks review prompt before the folder/agent prompt:
+    #   `⚠ N hooks need review before they can run.`
+    #   `t trust all · enter review · esc close`
+    # Some versions show a numbered menu instead:
+    #   `› 1. Review hooks`
+    #   `  2. Trust all and continue`
+    #   `  3. Continue without trusting (hooks won't run)`
+    #   `  enter confirm · esc skip`
+    # `dispatch` is an explicit user action, so the delivery layer clears these
+    # startup dialogs for every permission policy (native, restricted, inherit)
+    # via one-shot key injection. CLI trust stores are not edited here.
+    if "hooks need review" in lower and "trust all" in lower:
+        if "trust all and continue" not in lower and "review hooks" not in lower:
+            return ["t"]
+        cursor_idx: Optional[int] = None
+        trust_idx: Optional[int] = None
+        review_idx: Optional[int] = None
+        skip_idx: Optional[int] = None
+        for idx, line in enumerate(screen.splitlines()):
+            stripped = line.strip()
+            if stripped[:1] in ("›", "❯", ">"):
+                cursor_idx = idx
+            if re.search(r"\btrust all and continue\b", stripped, re.I):
+                trust_idx = idx
+            elif re.search(r"\breview hooks\b", stripped, re.I):
+                review_idx = idx
+            elif re.search(r"continue without trusting", stripped, re.I):
+                skip_idx = idx
+        if trust_idx is not None:
+            if cursor_idx is None:
+                return ["down"] + ["enter"]
+            if cursor_idx < trust_idx:
+                return ["down"] * max(1, trust_idx - cursor_idx) + ["enter"]
+            if cursor_idx > trust_idx:
+                return ["up"] * max(1, cursor_idx - trust_idx) + ["enter"]
+            return ["enter"]
+        if review_idx is not None and skip_idx is not None:
+            current = cursor_idx if cursor_idx is not None else review_idx
+            delta = trust_idx if trust_idx is not None else review_idx + 1
+            if delta > current:
+                return ["down"] * max(1, delta - current) + ["enter"]
+            if delta < current:
+                return ["up"] * max(1, current - delta) + ["enter"]
+        return ["t"]
     # Grok Build uses `y` / `n` hotkeys without an arrow cursor:
     #   `Yes, proceed   y` / `No, quit   n` (often with a truncated
     #   "Do you trust the content..." line above). Check this BEFORE the
     # generic trust-keyword gate below, which would reject the truncation.
     if re.search(r"yes,\s*proceed\s+y\b", lower):
         return ["y"]
+    # Codex 0.178 restricted-folder consent (project.trust_level == "Untrusted"):
+    #   `› 1. Open restricted` / `2. Back to Agent Command Center`
+    # The existing-task variant defaults to resuming the old task, so pick
+    # "Keep current directory" (option 2) for a fresh dispatch instead.
+    if "open existing task" in lower and "keep current directory" in lower:
+        return ["down", "enter"]
+    if "open restricted" in lower:
+        return ["enter"]
     if not any(tok in lower for tok in (
         "trust this folder",
         "trust the contents of this directory",
+        "trust the contents of this project",
+        "trust this repository",
         "trust the files in this folder",
         "trust this directory",
         "trust the content",       # Grok truncates "Do you trust the content of ..."
         "trust the contents",      # Grok/Codex variants
+        "quick safety check",      # Claude Code 2.1.x workspace trust wording
         "may run or modify",       # Grok's "Grok Build may run or modify files"
         "posing security risks",   # Grok's wording
     )):
-        return None
-    # A live agent prompt AFTER the trust wording means the wording was the agent's
-    # own output (a doc it is reviewing, a log tail), not an unresolved dialog.
-    # Without this gate a `:ro:` worker discussing trust would get an Enter
-    # injected into its active prompt, submitting whatever it had typed.
-    if not _has_blocking_dialog(screen):
         return None
     # Determine cursor row vs Yes/Trust row so we move `up` or `down` accurately
     lines = screen.splitlines()
@@ -491,7 +542,7 @@ def detect_folder_trust_keys(screen: str) -> Optional[List[str]]:
     yes_row_idx: Optional[int] = None
     for idx, line in enumerate(lines):
         stripped = line.strip()
-        if re.search(r"\b(?:yes,\s*proceed|trust\s+and\s+continue|yes,\s*trust)\b", stripped, re.I):
+        if re.search(r"\b(?:yes,\s*proceed|trust\s+and\s+continue|yes,\s*(?:i\s+)?trust)\b", stripped, re.I):
             if yes_row_idx is None:
                 yes_row_idx = idx
         if stripped[:1] in ("›", "❯", ">") and re.search(r"\bno\b", stripped, re.I):
@@ -504,8 +555,10 @@ def detect_folder_trust_keys(screen: str) -> Optional[List[str]]:
 
 
 _TRUST_LINE_RE = re.compile(
-    r"(?:trust\s+this\s+(?:folder|directory)|trust\s+the\s+(?:contents\s+of\s+this\s+directory|files\s+in\s+this\s+folder)"
-    r"|yes,\s*proceed|trust\s+and\s+continue|yes,\s*trust|\bno,\s*(?:exit|go\s+back|quit)\b)",
+    r"(?:trust\s+this\s+(?:folder|directory)|trust\s+the\s+(?:contents\s+of\s+this\s+(?:directory|project)|files\s+in\s+this\s+folder)"
+    r"|trust\s+this\s+repository|quick\s+safety\s+check"
+    r"|open\s+restricted|open\s+existing\s+task|keep\s+current\s+directory"
+    r"|yes,\s*(?:i\s+)?(?:proceed|trust)|trust\s+and\s+continue|trust\s+all|\bno,\s*(?:exit|go\s+back|quit)\b)",
     re.I,
 )
 
@@ -514,7 +567,7 @@ def _has_blocking_dialog(screen: str) -> bool:
     """Return True if the latest screen tail contains an unresolved trust or approval prompt."""
     if not screen:
         return False
-    lines = [ln for ln in screen.splitlines()[-15:] if ln.strip()]
+    lines = [ln for ln in screen.splitlines()[-25:] if ln.strip()]
     if not lines:
         return False
     last_dialog_idx: Optional[int] = None
@@ -534,20 +587,42 @@ def _is_prompt_ready_screen(screen: str) -> bool:
     return bool(READY_PROMPT_RE.search("\n".join(screen.splitlines()[-10:])))
 
 
-def _report_fresh(worker: Dict[str, Any]) -> Tuple[bool, bool, Optional[os.stat_result]]:
+def _report_fresh_detail(
+    worker: Dict[str, Any],
+    *,
+    ignore_unknown: bool = False,
+) -> Tuple[bool, bool, Optional[os.stat_result]]:
     """Return `(report_exists, report_fresh, stat)` relative to `boot_report_mtime_ns`."""
-    rpath = pathlib.Path(worker["report_path"])
+    rpath_s = worker.get("report_path")
+    if not rpath_s:
+        return False, False, None
+    rpath = pathlib.Path(rpath_s)
     if not rpath.is_file():
         return False, False, None
     try:
         st = rpath.stat()
     except OSError:
         return True, False, None
-    if worker.get("last_delivery_unknown"):
+    if not ignore_unknown and worker.get("last_delivery_unknown"):
         return True, False, st
     base_ns = worker.get("boot_report_mtime_ns")
     fresh = True if base_ns is None else (st.st_mtime_ns > int(base_ns))
     return True, fresh, st
+
+
+def _report_fresh(worker: Dict[str, Any]) -> Tuple[bool, bool, Optional[os.stat_result]]:
+    """Return `(report_exists, report_fresh, stat)` relative to `boot_report_mtime_ns`."""
+    return _report_fresh_detail(worker, ignore_unknown=False)
+
+
+def _log_grew(worker: Dict[str, Any]) -> bool:
+    lpath_s = worker.get("log_path")
+    if not lpath_s:
+        return False
+    try:
+        return pathlib.Path(lpath_s).stat().st_size > int(worker.get("boot_log_size") or 0)
+    except OSError:
+        return False
 
 
 def _snapshot_turn_baseline(worker: Dict[str, Any], *, osc_turn: int = 0) -> Dict[str, Any]:
@@ -1530,9 +1605,9 @@ def _read_osc_file(log_s: Optional[str]) -> Dict[str, Any]:
     return dict(parsed)
 
 
-def _read_done_sentinel(worker: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _read_done_sentinel(worker: Dict[str, Any], *, ignore_unknown: bool = False) -> Optional[Dict[str, Any]]:
     dpath_s = worker.get("done_path")
-    if not dpath_s or worker.get("last_delivery_unknown"):
+    if not dpath_s or (not ignore_unknown and worker.get("last_delivery_unknown")):
         return None
     dpath = pathlib.Path(dpath_s)
     if not dpath.is_file():
@@ -1571,9 +1646,75 @@ def _evaluate_pty_worker_state(
     report_exists, report_fresh, report_st = _report_fresh(worker)
 
     if worker.get("last_delivery_unknown"):
-        return {"state": proc_state, "live_status": "delivery_unknown", "turn": cur_turn,
-                "working": proc_state == "live", "settled": False,
-                "report_exists": report_exists, "delivery_failed": True}
+        raw_done_info = _read_done_sentinel(worker, ignore_unknown=True)
+        _, raw_report_fresh, raw_report_st = _report_fresh_detail(worker, ignore_unknown=True)
+        effective_round = int(worker.get("pending_round") or worker.get("round") or 1)
+        if raw_done_info is not None:
+            obs_status = raw_done_info["status"]
+            obs_working = False
+            obs_settled = obs_status == "done"
+        elif proc_state != "live":
+            obs_working = False
+            if proc_state == "missing":
+                obs_status = "missing"
+            elif osc["state"] in ("error", "blocked"):
+                obs_status = str(osc["state"])
+            elif exit_code not in (None, 0) and not raw_report_fresh:
+                obs_status = "error"
+            else:
+                obs_status = "exited"
+            obs_settled = (obs_status == "exited") and (
+                cur_turn > boot_turn
+                or raw_report_fresh
+                or (effective_round <= 1 and exit_code == 0 and _log_grew(worker))
+            )
+        elif osc["has_osc7501"]:
+            obs_status = str(osc["state"] or "idle")
+            obs_working = obs_status == "working"
+            obs_round_done = obs_status == "done" and (
+                effective_round <= 1 or cur_turn > boot_turn or raw_report_fresh
+            )
+            obs_settled = (not obs_working) and (
+                raw_report_fresh
+                or obs_round_done
+                or (obs_status == "idle" and cur_turn > boot_turn)
+            )
+        else:
+            screen = read_screen_fn(25)
+            if _has_blocking_dialog(screen):
+                obs_status = "blocked"
+                obs_working = False
+                obs_settled = False
+            elif raw_report_fresh and raw_report_st is not None and raw_report_st.st_size > 0 and (
+                (time.time() - raw_report_st.st_mtime) >= 1.0 or _is_prompt_ready_screen(screen)
+            ):
+                obs_status = "done"
+                obs_working = False
+                obs_settled = True
+            else:
+                obs_status = "working"
+                obs_working = True
+                obs_settled = False
+        return {
+            "state": proc_state,
+            "live_status": "delivery_unknown",
+            "turn": cur_turn,
+            "working": proc_state == "live" and obs_working,
+            "settled": False,
+            "report_exists": report_exists,
+            "delivery_failed": True,
+            "observed": {
+                "state": proc_state,
+                "live_status": obs_status,
+                "turn": cur_turn,
+                "boot_turn": boot_turn,
+                "working": obs_working,
+                "turn_advanced": cur_turn > boot_turn,
+                "done_fresh": bool(raw_done_info and raw_done_info.get("status") == "done"),
+                "report_fresh": raw_report_fresh,
+                "settled": obs_settled,
+            },
+        }
     if done_info is not None:
         return {
             "state": proc_state,
@@ -3060,9 +3201,37 @@ class HcBackend:
         working = state == "live" and live_status == "working"
         report_exists, report_fresh, _ = _report_fresh(worker)
         if worker.get("last_delivery_unknown"):
-            return {"state": state, "live_status": "delivery_unknown", "turn": cur_turn,
-                    "working": working, "settled": False, "report_exists": report_exists,
-                    "delivery_failed": True}
+            _, raw_report_fresh, _ = _report_fresh_detail(worker, ignore_unknown=True)
+            effective_round = int(worker.get("pending_round") or worker.get("round") or 1)
+            obs_round_done = live_status == "done" and (
+                effective_round <= 1 or cur_turn > boot_turn or raw_report_fresh
+            )
+            obs_settled = (not working) and (
+                raw_report_fresh
+                or obs_round_done
+                or (live_status == "idle" and cur_turn > boot_turn)
+                or (live_status == "exited" and (cur_turn > boot_turn or raw_report_fresh))
+            )
+            return {
+                "state": state,
+                "live_status": "delivery_unknown",
+                "turn": cur_turn,
+                "working": working,
+                "settled": False,
+                "report_exists": report_exists,
+                "delivery_failed": True,
+                "observed": {
+                    "state": state,
+                    "live_status": live_status,
+                    "turn": cur_turn,
+                    "boot_turn": boot_turn,
+                    "working": working,
+                    "turn_advanced": cur_turn > boot_turn,
+                    "done_fresh": False,
+                    "report_fresh": raw_report_fresh,
+                    "settled": obs_settled,
+                },
+            }
         round_done = live_status == "done" and (
             int(worker.get("round") or 1) <= 1 or cur_turn > boot_turn or report_fresh
         )
@@ -4514,7 +4683,8 @@ class FleetManager:
         if not items:
             return
         pending = {rec["terminal"]: (rec, prompt) for rec, prompt in items}
-        trust_cleared: set[str] = set()
+        last_trust_send: Dict[str, float] = {}
+        trust_sent: Dict[str, Tuple[str, ...]] = {}
         stability: Dict[str, Tuple[str, int]] = {}
         send_failures: Dict[str, int] = {}
         start_time = time.monotonic()
@@ -4541,24 +4711,49 @@ class FleetManager:
                     continue
 
                 screen = boot.get("screen")
-                # 1) Clear folder-trust dialog BEFORE judging readiness (even if OSC idle fired early)!
-                if addr not in trust_cleared and boot.get("check_trust"):
+                # 1) Clear startup folder-trust / Codex hooks-review dialogs BEFORE judging
+                # readiness (even if OSC idle fired early). `dispatch` is an explicit user
+                # action, so every permission policy may answer these startup dialogs.
+                # Re-check after each keypress so sequential dialogs (e.g. folder trust then
+                # hooks review) are all cleared; the interval avoids key spam.
+                if boot.get("check_trust") and (
+                    time.monotonic() - last_trust_send.get(addr, 0.0) >= TRUST_CLEAR_INTERVAL
+                ):
                     if screen is None:
                         screen = backend.read_screen(rec, lines=30)
                     keys = detect_folder_trust_keys(screen)
                     if keys:
-                        if (rec.get("permissions") or {}).get("policy") in ("native", "inherit"):
-                            rec["first_message"] = {
-                                "sent": False,
-                                "reason": "session requires user workspace trust confirmation; no automatic approval",
-                            }
-                            del pending[addr]
-                            continue
                         try:
                             backend.send_keys(rec, keys)
                         except Exception:
                             pass
-                        trust_cleared.add(addr)
+                        else:
+                            trust_sent[addr] = tuple(keys)
+                        last_trust_send[addr] = time.monotonic()
+                        stability.pop(addr, None)
+                        continue
+
+                # Codex 0.178's hooks browser stays open after `t` trusts hooks;
+                # close it with Esc even if status stops reporting blocked.
+                if (
+                    trust_sent.get(addr) == ("t",)
+                    and time.monotonic() - last_trust_send.get(addr, 0.0) >= TRUST_CLEAR_INTERVAL
+                ):
+                    if screen is None:
+                        screen = backend.read_screen(rec, lines=30)
+                    lower_screen = (screen or "").lower()
+                    hooks_browser = (
+                        "hooks need review" in lower_screen
+                        or ("enter details" in lower_screen and "esc close" in lower_screen)
+                    )
+                    if hooks_browser:
+                        try:
+                            backend.send_keys(rec, ["esc"])
+                        except Exception:
+                            pass
+                        else:
+                            trust_sent[addr] = ("esc",)
+                        last_trust_send[addr] = time.monotonic()
                         stability.pop(addr, None)
                         continue
 
@@ -4580,6 +4775,10 @@ class FleetManager:
 
                 if is_ready:
                     cur_turn = int(boot.get("turn") or 0)
+                    _record_turn_baseline(rec, _snapshot_turn_baseline(rec, osc_turn=cur_turn))
+                    rec["pending_round"] = 1
+                    rec["last_delivery_attempt_at"] = now_utc()
+                    rec["delivery_id"] = secrets.token_hex(12)
                     try:
                         sres = backend.send_message(rec, prompt, wait_turn=False, timeout=20)
                     except Exception as exc:
@@ -4587,6 +4786,9 @@ class FleetManager:
                     if sres.get("ok"):
                         if not rec.get("boot_turn"):
                             rec["boot_turn"] = cur_turn
+                        rec.pop("pending_round", None)
+                        rec["last_delivered_at"] = now_utc()
+                        rec["last_delivery_unknown"] = False
                         rec["first_message"] = {"sent": True}
                         del pending[addr]
                         continue
@@ -5393,7 +5595,22 @@ class FleetManager:
             # Persist a reservation before external I/O. A crash after paste is
             # indistinguishable from a lost ACK, never proof of non-delivery.
             previous, previous_status = dict(target), manifest["status"]
-            _record_turn_baseline(target, _snapshot_turn_baseline(target, osc_turn=target.get("boot_turn", 0)))
+            verifications = manifest.get("verifications")
+            has_prev_verif = isinstance(verifications, dict) and worker_name in verifications
+            previous_verif = copy.deepcopy(verifications[worker_name]) if has_prev_verif else None
+            if isinstance(previous_verif, dict):
+                verifications[worker_name] = {
+                    **previous_verif,
+                    "passed": False,
+                    "stale": True,
+                    "stale_reason": f"invalidated by fleet send (round {next_round})",
+                }
+            base_turn = max(
+                int(target.get("boot_turn") or 0),
+                int(_read_osc_file(target.get("log_path"))["turn"] or 0),
+            )
+            _record_turn_baseline(target, _snapshot_turn_baseline(target, osc_turn=base_turn))
+            target["pending_round"] = next_round
             target["last_delivery_unknown"] = True
             target["last_delivery_attempt_at"] = now_utc()
             target["delivery_id"] = secrets.token_hex(12)
@@ -5408,6 +5625,8 @@ class FleetManager:
                 target.clear()
                 target.update(previous)
                 manifest["status"] = previous_status
+                if has_prev_verif and isinstance(verifications, dict):
+                    verifications[worker_name] = previous_verif
                 self.save_manifest(project, manifest, is_git=is_git)
                 raise RuntimeError(f"failed to send message to worker {worker_name!r} ({target['terminal']}): {res.get('result')}")
             if delivered is None:
@@ -5419,6 +5638,7 @@ class FleetManager:
                     "message": "delivery status unknown; inspect the worker before retrying; do not resend automatically",
                 }
             target["round"] = next_round
+            target.pop("pending_round", None)
             target["first_message"] = {"sent": True}
             target["last_delivered_at"] = now_utc()
             target["last_delivery_unknown"] = False
@@ -5507,6 +5727,121 @@ class FleetManager:
             "stop_screen_path": target.get("stop_screen_path"),
         }
 
+    def acknowledge_worker(
+        self,
+        project: pathlib.Path,
+        worker_name: str,
+        *,
+        run_id: Optional[str] = None,
+        reason: str = "coordinator inspected worker evidence",
+        tool: str = "fleet",
+    ) -> Dict[str, Any]:
+        """Clear a lost-ACK delivery reservation only after external evidence exists.
+
+        A lost submission ACK is never proof of non-delivery, so it must not be
+        auto-cleared. This entry point requires observable evidence that the
+        prompt actually ran: a non-empty worker report, or a settled live worker
+        whose current turn advanced past delivery. It never re-sends or restarts.
+        """
+        project, is_git = self._resolve_workspace(project)
+        with self._run_transaction(project, run_id, is_git) as manifest:
+            target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
+            if target is None:
+                known = ", ".join(w["name"] for w in manifest.get("workers", []))
+                raise ValueError(f"unknown worker {worker_name!r} in {manifest['run_id']}; available: {known}")
+            if target.get("status") == "stopped":
+                raise ValueError(f"worker {worker_name!r} is stopped; there is no live delivery to acknowledge")
+            if manifest.get("status") in ("cleaned", "cleanup_failed", "cleaning"):
+                raise ValueError("cannot acknowledge a run undergoing cleanup")
+            if not target.get("last_delivery_unknown"):
+                return {
+                    "run_id": manifest["run_id"], "worker": worker_name,
+                    "acknowledged": False, "already_acknowledged": True,
+                    "reason": "delivery is not marked unknown",
+                }
+            rt = self._backend_for_manifest(manifest)
+            evidence: List[str] = []
+            report_path = pathlib.Path(target.get("report_path") or "")
+            if report_path.is_file():
+                try:
+                    rst = report_path.stat()
+                except OSError:
+                    rst = None
+                if rst is not None and rst.st_size > 0:
+                    base_ns = target.get("boot_report_mtime_ns")
+                    report_ok = False
+                    if base_ns is not None:
+                        report_ok = rst.st_mtime_ns > int(base_ns)
+                    else:
+                        attempt_at = str(target.get("last_delivery_attempt_at") or "").strip()
+                        if attempt_at:
+                            try:
+                                attempt_dt = dt.datetime.fromisoformat(attempt_at)
+                                if attempt_dt.tzinfo is None:
+                                    attempt_dt = attempt_dt.replace(tzinfo=dt.timezone.utc)
+                                report_ok = rst.st_mtime >= attempt_dt.timestamp()
+                            except ValueError:
+                                report_ok = True
+                        else:
+                            report_ok = True
+                    if report_ok:
+                        evidence.append("report_exists")
+            live = rt.inspect_worker(target)
+            obs = live.get("observed") if isinstance(live.get("observed"), dict) else live
+            status = str(obs.get("live_status") or "")
+            boot_turn = int(target.get("boot_turn") or 0)
+            effective_round = int(target.get("pending_round") or target.get("round") or 1)
+            obs_turn = obs.get("turn")
+            if "observed" in live:
+                if obs.get("settled") and status in ("done", "idle", "exited") and not obs.get("working"):
+                    evidence.append(f"settled:{status}")
+                if obs.get("turn_advanced"):
+                    evidence.append(f"turn_advanced:{boot_turn}->{obs_turn}")
+                if obs.get("done_fresh"):
+                    evidence.append("done_sentinel")
+            else:
+                turn_ok = (obs_turn is None) or (int(obs_turn) > boot_turn) or (effective_round <= 1)
+                if obs.get("settled") and status in ("done", "idle", "exited") and not obs.get("working") and turn_ok:
+                    evidence.append(f"settled:{status}")
+            if not evidence:
+                raise RuntimeError(
+                    f"worker {worker_name!r} has no observable completion evidence "
+                    f"(status={status or 'unknown'}, report={report_path.is_file()}); "
+                    "use `fleet attach`/`fleet collect` and retry only after the worker visibly ran"
+                )
+            target["last_delivery_unknown"] = False
+            target["delivery_acknowledged_at"] = now_utc()
+            target["delivery_acknowledged_by"] = "fleet acknowledge"
+            target["delivery_acknowledged_evidence"] = evidence
+            if target.get("delivery_id"):
+                target["delivery_acknowledged_id"] = target["delivery_id"]
+            target["first_message"] = {**(target.get("first_message") or {}), "sent": True,
+                                       "acknowledged_after_inspection": True}
+            pending_round = target.pop("pending_round", None)
+            if pending_round is not None:
+                target["round"] = max(int(target.get("round") or 1), int(pending_round))
+            elif target.get("round") is None:
+                target["round"] = 1
+            self.save_manifest(project, manifest, is_git=is_git)
+        event = {
+            "kind": "fleet_acknowledge",
+            "tool": tool,
+            "summary": f"Acknowledged delivery for fleet {manifest['run_id']} worker {worker_name} ({reason})",
+            "fleet_run_id": manifest["run_id"],
+            "worker": worker_name,
+            "evidence": evidence,
+        }
+        if is_git:
+            self.store.append_project_event(project, event)
+        else:
+            self.store.append_event({**event, "project": str(project), "non_git": True})
+        return {
+            "run_id": manifest["run_id"], "backend": rt.name, "worker": worker_name,
+            "terminal": target["terminal"], "acknowledged": True, "already_acknowledged": False,
+            "evidence": evidence, "reason": reason,
+            "round": target.get("round"),
+        }
+
     def attach_worker(
         self,
         project: pathlib.Path,
@@ -5544,6 +5879,218 @@ class FleetManager:
                 "(main worktree untouched)"
             )
 
+    def _sandbox_state_digest(
+        self,
+        sandbox: pathlib.Path,
+        baseline_sha: str,
+        *,
+        patch_text: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Compute deterministic content digests binding verification to a sandbox state."""
+        diff_txt = patch_text if patch_text is not None else self._sandbox_diff(sandbox, baseline_sha, stat_only=False)
+        patch_sha256 = hashlib.sha256(diff_txt.encode("utf-8")).hexdigest()
+        has_git = (sandbox / ".git").exists()
+        head_sha = ""
+        if has_git:
+            hr = self._git(sandbox, "--no-optional-locks", "rev-parse", "HEAD")
+            if hr.returncode == 0:
+                head_sha = hr.stdout.strip()
+
+        def _content_hash(fp: pathlib.Path) -> str:
+            try:
+                st = fp.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    return "L:" + os.readlink(fp)
+                if not stat.S_ISREG(st.st_mode):
+                    return "O:" + str(st.st_mode)
+                h = hashlib.sha256()
+                with fp.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                return f"F:{st.st_size}:{h.hexdigest()}"
+            except OSError:
+                return "M"
+
+        tree_records: List[Tuple[str, ...]] = []
+        if has_git and head_sha:
+            st_res = self._git(
+                sandbox, "--no-optional-locks", "-c", "core.quotepath=false",
+                "status", "--porcelain=v1", "-uall", "-z",
+            )
+            if st_res.returncode == 0 and st_res.stdout:
+                tokens = st_res.stdout.split("\0")
+                idx = 0
+                while idx < len(tokens):
+                    tok = tokens[idx]
+                    idx += 1
+                    if len(tok) <= 3:
+                        continue
+                    code, rel = tok[:2], tok[3:]
+                    if not _is_snapshot_noise(rel):
+                        tree_records.append((code, rel, _content_hash(sandbox / rel)))
+                    if ("R" in code or "C" in code) and idx < len(tokens):
+                        idx += 1
+        else:
+            count = 0
+            for cur_root, dirs, names in os.walk(sandbox, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d not in SNAPSHOT_IGNORE_DIRS)
+                for fname in sorted(names):
+                    rel = os.path.relpath(os.path.join(cur_root, fname), sandbox).replace("\\", "/")
+                    if _is_snapshot_noise(rel):
+                        continue
+                    tree_records.append(("?", rel, _content_hash(sandbox / rel)))
+                    count += 1
+                    if count >= 20000:
+                        break
+                if count >= 20000:
+                    break
+        tree_records.sort()
+        tree_sha256 = hashlib.sha256(
+            json.dumps({"head": head_sha, "records": tree_records}, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        return {
+            "baseline_sha": str(baseline_sha or ""),
+            "head_sha": head_sha,
+            "patch_sha256": patch_sha256,
+            "tree_sha256": tree_sha256,
+        }
+
+    def _validate_verification_binding(
+        self,
+        verification: Any,
+        worker: Dict[str, Any],
+        sandbox: pathlib.Path,
+        run_id: str,
+        *,
+        patch_text: Optional[str] = None,
+    ) -> None:
+        """Fail closed if a recorded verification failed or no longer matches the sandbox/round."""
+        if verification is None:
+            return
+        worker_name = str(worker.get("name") or "")
+        if not isinstance(verification, dict) or not verification.get("passed"):
+            detail = ""
+            if isinstance(verification, dict):
+                if verification.get("stale_reason"):
+                    detail = f" ({verification['stale_reason']})"
+                elif verification.get("tests_modified"):
+                    detail = " protected tests modified: " + ", ".join(verification["tests_modified"][:10])
+                elif verification.get("sandbox_changed_during_verify"):
+                    detail = " sandbox changed during verification"
+                elif verification.get("exit_code") not in (None, 0):
+                    detail = f" verification exit_code={verification.get('exit_code')}"
+            raise RuntimeError(
+                f"verification gate failed for worker {worker_name!r} in {run_id}{detail}; "
+                "rerun `baton fleet verify` after fixing (main worktree untouched)"
+            )
+        cur_round = int(worker.get("round") or 1)
+        cur_delivery = worker.get("delivery_id")
+        cur_baseline = str(worker.get("baseline_sha") or "")
+        if (
+            verification.get("worker_round") != cur_round
+            or verification.get("delivery_id") != cur_delivery
+            or verification.get("baseline_sha") != cur_baseline
+        ):
+            raise RuntimeError(
+                f"verification result for worker {worker_name!r} in {run_id} is stale "
+                "(worker round/delivery changed since verification); rerun `baton fleet verify` (main worktree untouched)"
+            )
+        cur_digest = self._sandbox_state_digest(sandbox, cur_baseline, patch_text=patch_text)
+        for key in ("patch_sha256", "tree_sha256", "head_sha"):
+            if not verification.get(key) and key != "head_sha":
+                raise RuntimeError(
+                    f"verification result for worker {worker_name!r} in {run_id} lacks patch digest; "
+                    "rerun `baton fleet verify` (main worktree untouched)"
+                )
+            if verification.get(key) != cur_digest[key]:
+                raise RuntimeError(
+                    f"verification result for worker {worker_name!r} in {run_id} is stale "
+                    "(sandbox contents changed since verification); rerun `baton fleet verify` (main worktree untouched)"
+                )
+
+    def verify_worker(
+        self,
+        project: pathlib.Path,
+        worker_name: str,
+        *,
+        run_id: Optional[str] = None,
+        verify_cmd: str,
+        protected_tests: Sequence[str] = (),
+        timeout: float = 300.0,
+    ) -> Dict[str, Any]:
+        """Run a verification command inside a :rw: worker sandbox and persist the gate result."""
+        if not verify_cmd or not str(verify_cmd).strip():
+            raise ValueError("fleet verify requires --verify \"<command>\"")
+        project, is_git = self._resolve_workspace(project)
+        if not is_git:
+            raise ValueError(f"fleet verify requires a git repository ({project} is not a git repo)")
+        manifest = self.load_manifest(project, run_id, is_git=True)
+        target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
+        if target is None:
+            known = ", ".join(w["name"] for w in manifest.get("workers", []))
+            raise ValueError(f"unknown worker {worker_name!r} in {manifest['run_id']}; available: {known}")
+        if target.get("mode") != "rw" or not target.get("sandbox") or not target.get("baseline_sha"):
+            raise ValueError(f"worker {worker_name!r} is read-only (`ro`) and has no writable sandbox to verify")
+        if manifest.get("status") in ("cleaned", "cleanup_failed", "cleaning"):
+            raise RuntimeError("cannot verify a run undergoing cleanup")
+        sandbox = pathlib.Path(target["sandbox"])
+        if not sandbox.is_dir():
+            raise FileNotFoundError(f"sandbox directory for {worker_name!r} no longer exists: {sandbox}")
+        rt = self._backend_for_manifest(manifest)
+        self._check_worker_apply_ready(target, rt)
+        pre_round = int(target.get("round") or 1)
+        pre_delivery = target.get("delivery_id")
+        baseline_sha = str(target.get("baseline_sha") or "")
+        pre_digest = self._sandbox_state_digest(sandbox, baseline_sha)
+        import baton_cast as bc
+        before = (
+            bc.snapshot_protected_tests(
+                sandbox, protected_tests, baseline_sha=baseline_sha or None
+            )
+            if protected_tests else {}
+        )
+        verification = bc.run_verify_gate(
+            sandbox, verify_cmd=str(verify_cmd), protected_before=before,
+            timeout=float(timeout), env=dict(os.environ),
+        )
+        post_digest = self._sandbox_state_digest(sandbox, baseline_sha)
+        sandbox_changed = post_digest != pre_digest
+        if sandbox_changed:
+            verification["passed"] = False
+            verification["sandbox_changed_during_verify"] = True
+        verification["worker"] = worker_name
+        verification["run_id"] = manifest["run_id"]
+        verification["folder"] = str(sandbox)
+        verification["worker_round"] = pre_round
+        verification["delivery_id"] = pre_delivery
+        verification.update(post_digest)
+        stale_race = False
+        with self._run_transaction(project, manifest["run_id"], True) as current:
+            if current.get("status") in ("cleaned", "cleanup_failed", "cleaning"):
+                raise RuntimeError("run entered cleanup during verification; result not applied")
+            cur_worker = next((w for w in current.get("workers", []) if w["name"] == worker_name), None)
+            if (
+                cur_worker is None
+                or cur_worker.get("status") == "stopped"
+                or cur_worker.get("last_delivery_unknown")
+                or int(cur_worker.get("round") or 1) != pre_round
+                or cur_worker.get("delivery_id") != pre_delivery
+            ):
+                stale_race = True
+                verification["passed"] = False
+                verification["stale"] = True
+                verification["stale_reason"] = "worker changed during verification"
+            current.setdefault("verifications", {})[worker_name] = verification
+            self.save_manifest(project, current)
+        if stale_race:
+            raise RuntimeError(
+                f"worker {worker_name!r} changed during verification; verification result invalidated"
+            )
+        return verification
+
     def apply_worker(
         self,
         project: pathlib.Path,
@@ -5571,7 +6118,14 @@ class FleetManager:
 
         rt = self._backend_for_manifest(manifest)
         self._check_worker_apply_ready(target, rt)
+        verification = (manifest.get("verifications") or {}).get(worker_name)
+        if isinstance(verification, dict) and not verification.get("passed"):
+            self._validate_verification_binding(verification, target, sandbox, manifest["run_id"])
         patch_text = self._sandbox_diff(sandbox, target["baseline_sha"], stat_only=False)
+        if isinstance(verification, dict):
+            self._validate_verification_binding(
+                verification, target, sandbox, manifest["run_id"], patch_text=patch_text
+            )
         if not patch_text.strip():
             return {
                 "run_id": manifest["run_id"],
@@ -5609,6 +6163,11 @@ class FleetManager:
                 self._check_worker_apply_ready(current, rt)
                 if patch_file.read_bytes() != patch_text.encode("utf-8"):
                     raise RuntimeError("patch changed during preflight")
+                cur_verif = (manifest.get("verifications") or {}).get(worker_name)
+                if cur_verif is not None or verification is not None:
+                    self._validate_verification_binding(
+                        cur_verif, current, sandbox, rid, patch_text=self._sandbox_diff(sandbox, current["baseline_sha"], stat_only=False)
+                    )
                 touched_paths = self._patch_paths(project, patch_file)
                 history = self.store.read_jsonl(events)
                 if any("_malformed" in e for e in history):
@@ -5668,6 +6227,7 @@ class FleetManager:
             "files": touched_paths,
             "patch_file": str(patch_file),
             "backup_dir": str(backup_dir) if backed_up else None,
+            "verification": verification if isinstance(verification, dict) else None,
         }
 
     @staticmethod

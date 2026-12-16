@@ -235,7 +235,7 @@ baton fleet dispatch --float --backend hc --task-type lookup \
 >
 > **自然语言派单路由**：技能先选择显示方式，再选择任务场景：**未指定时使用 `dispatch --split` 并显式选择 `hc` / `tmux`，明确浮窗用 `dispatch --float --backend hc`，明确无头才用 `fleet ask` 或 `dispatch --bg`**。单 worker、询问、调研、审查以及 `--scene ask` 不改变默认分屏；可见后端不可用时报告前提，不静默退到无头。可选 Claude Code 路由 Hook 的本人终端安装、验证与覆盖边界见[显示路由固化](docs/runbooks/fleet-display-routing.md)。
 >
-> **原生新会话权限（本地默认）**：`dispatch` 默认 `--permissions native`，为六种交互 CLI（Claude Code、Codex、Antigravity、Grok、pi、omp）启动加载自身账号、配置、MCP、skills/plugins 的新会话，并请求已授权的全权限执行模式；不需要父权限 JSON，不修改全局配置，也不因 `:ro:` 自动禁用 shell 网络或报告写入。`:ro:` 是禁止修改工作区的任务约束，不是强制只读沙箱；`:rw:` 隔离与 scene 合同不变。显式受限需求使用 `--permissions restricted`；远程 `--on` 默认仍受限。旧 `inherit + parent-context` 仅保留兼容。不同 CLI 的工具、父会话临时设置不会自动复制，实际认证、工具可用性、显式 deny/ask、Hook 与系统/组织策略仍适用，详见[原生会话与兼容权限模式](docs/runbooks/fleet-permission-inheritance.md)。`fleet ask` 是另一执行链，本次不改变。
+> **原生新会话权限（本地默认）**：`dispatch` 默认 `--permissions native`，为六种交互 CLI（Claude Code、Codex、Antigravity、Grok、pi、omp）启动加载自身账号、配置、MCP、skills/plugins 的新会话，并请求已授权的全权限执行模式；不需要父权限 JSON，不修改全局配置，也不因 `:ro:` 自动禁用 shell 网络或报告写入。`:ro:` 是禁止修改工作区的任务约束，不是强制只读沙箱；`:rw:` 隔离与 scene 合同不变。显式受限需求使用 `--permissions restricted`；远程 `--on` 默认仍受限。旧 `inherit + parent-context` 仅保留兼容。不同 CLI 的工具、父会话临时设置不会自动复制，实际认证、工具可用性、显式 deny/ask、Hook 与系统/组织策略仍适用；`dispatch` 启动阶段会自动确认目录信任与 Codex hooks review 对话框（CLI 自身可能据此持久化信任记录），但运行期显式拒绝与后续审批仍不自动确认，详见[原生会话与兼容权限模式](docs/runbooks/fleet-permission-inheritance.md)。`fleet ask` 是另一执行链，本次不改变。
 
 > **受限模式公开网页读取（显式授权）**：本地 Codex `:ro:` worker 可通过 `--permissions restricted` 和重复 `--web-domain <精确域名>` 获得 GET-only `fetch_public_page` MCP 工具，例如 `--web-domain www.weather.com.cn`。此模式保留 shell 的 `network.enabled=false`，只预批准这一受控工具，不放开浏览器 / CDP，也不修改全局配置。原生模式使用 CLI 自身可用且已授权的网络/MCP 工具，不组合 `--web-domain`。能力合同、边界和历史三种 CLI 实测见[网络与 MCP 权限排查](docs/runbooks/fleet-network-permissions.md)。
 >
@@ -510,3 +510,10 @@ baton migrate [项目路径]
 - **安全政策**：安全漏洞或门禁绕过风险请遵循 [`SECURITY.md`](SECURITY.md) 通过 GitHub Security Advisories 私密上报；
 - **持续集成**：每次推送与 PR 均通过 [CI 工作流](.github/workflows/ci.yml) 在 Ubuntu 与 macOS 双平台执行静态检查与全量测试；
 - **开源许可**：[MIT License](LICENSE)
+
+### Native transport and durable fleet jobs
+
+- `baton fleet ask "<task>" --to <member> --transport auto|cli|native --json` prefers native Codex app-server / Antigravity JSON protocols for real `codex`/`agy` binaries while retaining the CLI path as fallback.
+- `baton fleet ask "<task>" --background --json` or `baton fleet job start "<task>" --to <member> --depends-on <job_id> --json` creates a durable background job. Inspect with `baton fleet job status|result|trace|list`; cancel with `baton fleet job cancel`.
+- `--output-schema <file-or-json>` enforces structured JSON output; `--verify "<cmd>" --tests "<paths>"` adds a write-scene verification/tamper gate; `baton fleet verify <worker> --verify "<cmd>"` records a verification gate enforced by `baton fleet apply`.
+- Full design and lifecycle notes: [Fleet runtime, jobs, schemas and verification](docs/runbooks/fleet-runtime-jobs.md).

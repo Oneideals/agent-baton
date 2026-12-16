@@ -530,7 +530,7 @@ class McpSurfaceTests(unittest.TestCase):
 
         # 3. Exposed fleet / hooks_drift MCP tools work cleanly
         tlist = {t["name"] for t in bm.handle_request({"jsonrpc": "2.0", "id": 63, "method": "tools/list"}, self.store)["result"]["tools"]}
-        for expected_tool in ("hooks_drift", "fleet_list", "fleet_collect", "fleet_show", "fleet_ask"):
+        for expected_tool in ("hooks_drift", "fleet_list", "fleet_collect", "fleet_show", "fleet_ask", "fleet_wait", "fleet_send", "fleet_stop", "fleet_acknowledge", "fleet_verify", "fleet_apply", "fleet_clean", "fleet_job_start", "fleet_job_list", "fleet_job_status", "fleet_job_result", "fleet_job_cancel", "fleet_job_trace"):
             self.assertIn(expected_tool, tlist)
         drift_res = bm.handle_request({"jsonrpc": "2.0", "id": 64, "method": "tools/call", "params": {"name": "hooks_drift", "arguments": {}}}, self.store)
         self.assertFalse(drift_res["result"]["isError"])

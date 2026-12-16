@@ -967,15 +967,72 @@ class FleetTransactionTests(_DeliveryTestBase):
         with mock.patch.object(tmux, "_tmux", side_effect=paste):
             self.assertIsNone(tmux.send_message({"terminal": "%1", "tmux_pane": "%1"}, "hi")["delivered"])
 
-    def test_inherited_trust_requires_user(self):
+    def test_dispatch_clears_trust_for_inherited_policy(self):
         worker = {"name": "w", "terminal": "t", "permissions": {"policy": "inherit"}}
         rt = mock.Mock()
         rt.inspect_boot.return_value = {"known": True, "ready": True, "screen": "trust?", "check_trust": True}
+        rt.send_message.return_value = {"ok": True}
         with mock.patch.object(bf, "detect_folder_trust_keys", return_value=["Enter"]):
             self.manager._bootstrap_and_deliver(rt, [(worker, "task")], boot_timeout=1)
-        rt.send_keys.assert_not_called()
-        self.assertFalse(worker["first_message"]["sent"])
+        rt.send_keys.assert_called_once_with(worker, ["Enter"])
+        rt.send_message.assert_called_once()
+        self.assertTrue(worker["first_message"]["sent"])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AcknowledgeDeliveryTests(_DeliveryTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.rt = _FakeRuntime()
+
+    def _mark_unknown(self, run_id: str) -> None:
+        with self.manager._run_transaction(self.project, run_id, False) as manifest:
+            manifest["workers"][0]["last_delivery_unknown"] = True
+            manifest["workers"][0]["first_message"] = {"sent": False, "delivery_unknown": True}
+            self.manager.save_manifest(self.project, manifest, is_git=False)
+
+    def test_acknowledge_requires_observable_evidence(self) -> None:
+        self._seed_run()
+        self._mark_unknown("fl-deliv-01")
+        self.rt.inspect_handler = lambda w: {"live_status": "working", "settled": False, "working": True}
+        with self._patch_manager(self.rt):
+            with self.assertRaisesRegex(RuntimeError, "no observable completion evidence"):
+                self.manager.acknowledge_worker(self.project, "w1")
+        self.assertTrue(self._w("fl-deliv-01")["last_delivery_unknown"])
+
+    def test_acknowledge_clears_after_report_or_settled_worker(self) -> None:
+        manifest, _ = self._seed_run()
+        pathlib.Path(manifest["workers"][0]["report_path"]).write_text("result\n")
+        self._mark_unknown("fl-deliv-01")
+        self.rt.inspect_handler = lambda w: {"live_status": "working", "settled": False, "working": True}
+        with self._patch_manager(self.rt):
+            res = self.manager.acknowledge_worker(self.project, "w1", reason="report inspected")
+        self.assertTrue(res["acknowledged"])
+        self.assertEqual(res["evidence"], ["report_exists"])
+        worker = self._w("fl-deliv-01")
+        self.assertFalse(worker["last_delivery_unknown"])
+        self.assertEqual(worker["delivery_acknowledged_evidence"], ["report_exists"])
+        self.assertTrue(worker["first_message"]["sent"])
+
+        # A settled live worker is also evidence even without a report file.
+        self._seed_run(run_id="fl-deliv-02")
+        self._mark_unknown("fl-deliv-02")
+        self.rt.inspect_handler = lambda w: {"live_status": "idle", "settled": True, "working": False}
+        with self._patch_manager(self.rt):
+            res2 = self.manager.acknowledge_worker(self.project, "w1", run_id="fl-deliv-02")
+        self.assertEqual(res2["evidence"], ["settled:idle"])
+        self.assertFalse(self._w("fl-deliv-02")["last_delivery_unknown"])
+
+    def test_acknowledge_rejects_stopped_cleaned_and_already_known(self) -> None:
+        manifest, _ = self._seed_run()
+        with self._patch_manager(self.rt):
+            res = self.manager.acknowledge_worker(self.project, "w1")
+            self.assertTrue(res["already_acknowledged"])
+            with self.manager._run_transaction(self.project, "fl-deliv-01", False) as current:
+                current["workers"][0]["status"] = "stopped"
+                self.manager.save_manifest(self.project, current, is_git=False)
+            with self.assertRaisesRegex(ValueError, "stopped"):
+                self.manager.acknowledge_worker(self.project, "w1")

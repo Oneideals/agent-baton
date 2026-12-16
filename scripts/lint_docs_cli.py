@@ -66,6 +66,12 @@ def extract_cli_schema(bin_baton: pathlib.Path) -> Tuple[Dict[str, Set[str]], Di
                         for fname, fsubp in fact.choices.items():
                             if name == "fleet":
                                 fleet_flags[fname] = _collect_flags(fsubp)
+                                for nested_act in fsubp._actions:
+                                    if isinstance(nested_act, argparse._SubParsersAction):
+                                        for gname, gsubp in nested_act.choices.items():
+                                            fleet_flags[f"{fname} {gname}"] = (
+                                                _collect_flags(fsubp) | _collect_flags(gsubp)
+                                            )
                             else:
                                 top_flags[f"{name} {fname}"] = _collect_flags(subp) | _collect_flags(fsubp)
     return top_flags, fleet_flags
@@ -264,6 +270,14 @@ def check_docs_cli(
                     allowed = fleet_flags[fsub]
                     cmd_label = f"baton fleet {fsub}"
                     idx = 3
+                    nested_key = f"{fsub} {tokens[3]}" if len(tokens) >= 4 and not tokens[3].startswith(("-", "<")) else ""
+                    if nested_key and nested_key in fleet_flags:
+                        allowed = fleet_flags[nested_key]
+                        cmd_label = f"baton fleet {nested_key}"
+                        idx = 4
+                    elif fsub == "job" and len(tokens) >= 4 and not tokens[3].startswith(("-", "<")):
+                        errors.append(f"{rel}:{lineno}: unknown fleet job subcommand `baton fleet job {tokens[3]}`")
+                        continue
                 elif any(key.startswith(subcmd + " ") for key in top_flags) and len(tokens) >= 3:
                     nested = tokens[2]
                     if not nested.startswith(("-", "<")):

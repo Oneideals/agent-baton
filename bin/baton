@@ -30,6 +30,7 @@ from baton_core import (
 )
 from baton_fleet import FleetManager, SUPPORTED_TASK_TYPES
 import baton_cast as bc
+import baton_jobs as bj
 
 
 def store() -> Store:
@@ -119,6 +120,16 @@ def positive_int_arg(value: str) -> int:
         raise argparse.ArgumentTypeError(f"must be a positive integer: {value!r}") from exc
     if n < 1:
         raise argparse.ArgumentTypeError(f"must be >= 1: {value!r}")
+    return n
+
+
+def non_negative_int_arg(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer: {value!r}") from exc
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0: {value!r}")
     return n
 
 
@@ -757,10 +768,27 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--reason", type=summary_arg, default="user requested", help="reason recorded in the manifest")
     x.add_argument("--json", action="store_true")
 
+    x = fl_sub.add_parser("acknowledge", help="clear a lost-ACK delivery reservation after inspecting observable worker evidence")
+    add_project_arg(x)
+    x.add_argument("worker", help="worker name (e.g. w1-codex)")
+    x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--reason", type=summary_arg, default="coordinator inspected worker evidence", help="why the delivery is being acknowledged")
+    x.add_argument("--tool", default="fleet", type=canon_tool_name)
+    x.add_argument("--json", action="store_true")
+
     x = fl_sub.add_parser("attach", help="attach interactively to a live fleet worker PTY (ctrl+\\ detaches on pty/hc)")
     add_project_arg(x)
     x.add_argument("worker", help="worker name (e.g. w1-codex)")
     x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
+
+    x = fl_sub.add_parser("verify", help="run a verification command inside a ':rw:' worker sandbox and record the apply gate result")
+    add_project_arg(x)
+    x.add_argument("worker", help="worker name (e.g. fix-1)")
+    x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--verify", dest="verify_cmd", required=True, help="verification command to run inside the sandbox")
+    x.add_argument("--tests", default="", help="comma-separated protected test files relative to the sandbox")
+    x.add_argument("--timeout", type=positive_int_arg, default=300, help="verification timeout in seconds")
+    x.add_argument("--json", action="store_true")
 
     x = fl_sub.add_parser("apply", help="safely apply a ':rw:' worker's sandbox patch to the main working tree")
     add_project_arg(x)
@@ -793,7 +821,58 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--allow-dirty", action="store_true", help="allow write-scene execution in a dirty working tree")
     x.add_argument("--force", action="store_true", help="bypass cooldown or max_rounds guards")
     x.add_argument("--allow-nested", action="store_true", help="bypass recursion guard")
+    x.add_argument("--transport", choices=["auto", "cli", "native"], default="", help="override member transport for this call (codex/agy support native)")
+    x.add_argument("--output-schema", default="", help="JSON Schema file or inline JSON for the final structured output")
+    x.add_argument("--verify", dest="verify_cmd", default="", help="write-scene verification command run after the member finishes")
+    x.add_argument("--tests", default="", help="comma-separated protected test files that must remain unmodified")
+    x.add_argument("--verify-timeout", type=positive_int_arg, default=600, help="verification command timeout in seconds (default: 600)")
+    x.add_argument("--fixups", type=non_negative_int_arg, default=0, help="allow up to N fix-up attempts after write-scene verification fails (default: 0)")
+    x.add_argument("--background", action="store_true", help="start as a durable background job and return its job id")
     x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("job", help="durable background job lifecycle for headless fleet calls")
+    job_sub = x.add_subparsers(dest="job_cmd", required=True)
+    jp = job_sub.add_parser("start", help="start a background fleet ask job")
+    add_project_arg(jp)
+    jp.add_argument("task", help="task prompt text (or @path to read from a UTF-8 prompt file)")
+    jp.add_argument("--scene", default="ask", help="scene template (ask, plan, critique, review, implement, or custom)")
+    jp.add_argument("--to", default=None, help="target member name")
+    jp.add_argument("--me", default=None, help="caller member name")
+    jp.add_argument("--resume", default=None, help="resume previous headless session (`<member>:<session_id>` or `<session_id>`)")
+    jp.add_argument("--diff", dest="diff_base", default=None, help="attach git diff (`HEAD` or `<base>` ref)")
+    jp.add_argument("--model", default="", help="one-shot model override")
+    jp.add_argument("--effort", default="", help="one-shot reasoning effort override")
+    jp.add_argument("--allow-dirty", action="store_true")
+    jp.add_argument("--force", action="store_true")
+    jp.add_argument("--allow-nested", action="store_true")
+    jp.add_argument("--transport", choices=["auto", "cli", "native"], default="")
+    jp.add_argument("--output-schema", default="", help="JSON Schema file or inline JSON")
+    jp.add_argument("--verify", dest="verify_cmd", default="", help="write-scene verification command")
+    jp.add_argument("--tests", default="", help="comma-separated protected test files")
+    jp.add_argument("--verify-timeout", type=positive_int_arg, default=600)
+    jp.add_argument("--fixups", type=non_negative_int_arg, default=0)
+    jp.add_argument("--depends-on", action="append", default=[], help="upstream job id whose answer is injected into this job")
+    jp.add_argument("--json", action="store_true")
+    jp = job_sub.add_parser("status", help="show job status")
+    jp.add_argument("job_id")
+    jp.add_argument("--json", action="store_true")
+    jp = job_sub.add_parser("result", help="show stored job result")
+    jp.add_argument("job_id")
+    jp.add_argument("--json", action="store_true")
+    jp = job_sub.add_parser("cancel", help="cancel a running/queued job")
+    jp.add_argument("job_id")
+    jp.add_argument("--reason", default="cancelled by user")
+    jp.add_argument("--json", action="store_true")
+    jp = job_sub.add_parser("trace", help="show job event trace")
+    jp.add_argument("job_id")
+    jp.add_argument("--json", action="store_true")
+    jp = job_sub.add_parser("list", help="list recent jobs for a project")
+    add_project_arg(jp)
+    jp.add_argument("--all", dest="all_projects", action="store_true")
+    jp.add_argument("--limit", type=positive_int_arg, default=20)
+    jp.add_argument("--json", action="store_true")
+    jp = job_sub.add_parser("__worker", help="internal background job worker")
+    jp.add_argument("job_id")
 
     x = fl_sub.add_parser("show", help="show available scenes, discovered members, default routing, and usage guide")
     x.add_argument("--me", default=None, help="caller member name")
@@ -813,6 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--env-file", default="", help="path to KEY=VALUE env file (secrets stay out of cast.json)")
     x.add_argument("--short", default="", help="short display name")
     x.add_argument("--label", default="", help="full display label")
+    x.add_argument("--transport", choices=["auto", "cli", "native"], default="", help="transport preference (native currently supports codex and agy)")
     x.add_argument("cmd", nargs="+", help="launch command argv (prefix with `--` if command has flags)")
     x.add_argument("--json", action="store_true")
 
@@ -1797,8 +1877,29 @@ def main(argv: List[str] = None) -> int:
                 res = fm.stop_worker(proj, args.worker, run_id=args.run_id, reason=args.reason)
                 print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else
                       f"stopped {res['worker']} (terminal={res['terminal']}, already_stopped={res['already_stopped']}; sandbox and reports retained)")
+            elif args.fleet_cmd == "acknowledge":
+                res = fm.acknowledge_worker(
+                    proj, args.worker, run_id=args.run_id,
+                    reason=args.reason, tool=args.tool,
+                )
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"acknowledged {res['worker']} (terminal={res['terminal']}, evidence={','.join(res.get('evidence') or []) or '-'})")
             elif args.fleet_cmd == "attach":
                 return fm.attach_worker(proj, args.worker, run_id=args.run_id)
+            elif args.fleet_cmd == "verify":
+                res = fm.verify_worker(
+                    proj, args.worker, run_id=args.run_id,
+                    verify_cmd=args.verify_cmd,
+                    protected_tests=[t.strip() for t in args.tests.split(",") if t.strip()],
+                    timeout=float(args.timeout),
+                )
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"verify {args.worker}: passed={res['passed']} exit_code={res.get('exit_code')} tests_modified={res.get('tests_modified')}")
+                return 0 if res.get("passed") else 3
             elif args.fleet_cmd == "apply":
                 res = fm.apply_worker(proj, args.pick, run_id=args.run_id, tool=args.tool)
                 if args.json:
@@ -1826,21 +1927,122 @@ def main(argv: List[str] = None) -> int:
                 else:
                     for r in rows:
                         print(f"{r['run_id']}  [{r.get('backend', 'hc')}:{r['status']}]  {r['created_at']}  workers={','.join(r['workers'])}  goal={r['goal']}")
+            elif args.fleet_cmd == "job":
+                if args.job_cmd == "__worker":
+                    return bj.run_worker(args.job_id)
+                if args.job_cmd == "start":
+                    request = {
+                        "project": str(proj.resolve()),
+                        "task": args.task,
+                        "scene_id": args.scene,
+                        "to": args.to,
+                        "me": args.me,
+                        "resume": args.resume,
+                        "diff_base": args.diff_base,
+                        "model": args.model,
+                        "effort": args.effort,
+                        "allow_dirty": args.allow_dirty,
+                        "force": args.force,
+                        "allow_nested": args.allow_nested,
+                        "transport": args.transport,
+                        "output_schema": args.output_schema,
+                        "verify_cmd": args.verify_cmd,
+                        "protected_tests": [t.strip() for t in args.tests.split(",") if t.strip()],
+                        "verify_timeout": float(args.verify_timeout),
+                        "fixups": int(args.fixups),
+                        "depends_on": list(args.depends_on),
+                    }
+                    meta = bj.start_background(proj, request, depends_on=args.depends_on)
+                    if args.json:
+                        print(json.dumps(meta, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"job started: {meta['id']} (scene={meta['scene']}, member={meta.get('member') or 'auto'})")
+                elif args.job_cmd == "status":
+                    meta = bj.get_job(args.job_id)
+                    if args.json:
+                        print(json.dumps(meta, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"{meta['id']} [{meta['status']}/{meta['phase']}] scene={meta.get('scene')} member={meta.get('member') or 'auto'} elapsed={meta.get('elapsed_seconds')}")
+                elif args.job_cmd == "result":
+                    res = bj.job_result(args.job_id)
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        job = res["job"]; result = res.get("result") or {}
+                        print(f"{job['id']} [{job['status']}]")
+                        if result.get("answer"):
+                            print(result["answer"])
+                        elif job.get("failure"):
+                            print(json.dumps(job["failure"], ensure_ascii=False))
+                elif args.job_cmd == "cancel":
+                    res = bj.cancel_job(args.job_id, reason=args.reason)
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"job {args.job_id}: {res['job']['status']} (already_terminal={res['already_terminal']})")
+                elif args.job_cmd == "trace":
+                    res = bj.trace_job(args.job_id)
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        for ev in res.get("events") or []:
+                            print(f"{ev.get('ts','')} [{ev.get('phase','')}] {ev.get('type','')} {ev.get('message','')}")
+                elif args.job_cmd == "list":
+                    rows = bj.list_jobs(proj, limit=args.limit, all_projects=args.all_projects)
+                    if args.json:
+                        print(json.dumps(rows, ensure_ascii=False, indent=2))
+                    else:
+                        for row in rows:
+                            print(f"{row['id']}  [{row['status']}/{row['phase']}]  {row.get('created_at','')}  {row.get('scene','')}  {row.get('task_preview','')[:60]}")
             elif args.fleet_cmd == "ask":
-                res = bc.run_ask(
-                    proj,
-                    args.task,
-                    scene_id=args.scene,
-                    to=args.to,
-                    me=args.me,
-                    resume=args.resume,
-                    diff_base=args.diff_base,
-                    model=args.model,
-                    effort=args.effort,
-                    allow_dirty=args.allow_dirty,
-                    force=args.force,
-                    allow_nested=args.allow_nested,
-                )
+                if args.background:
+                    res = bc.run_ask(
+                        proj,
+                        args.task,
+                        scene_id=args.scene,
+                        to=args.to,
+                        me=args.me,
+                        resume=args.resume,
+                        diff_base=args.diff_base,
+                        model=args.model,
+                        effort=args.effort,
+                        allow_dirty=args.allow_dirty,
+                        force=args.force,
+                        allow_nested=args.allow_nested,
+                        transport=args.transport,
+                        output_schema=args.output_schema,
+                        verify_cmd=args.verify_cmd,
+                        protected_tests=[t.strip() for t in args.tests.split(",") if t.strip()],
+                        verify_timeout=float(args.verify_timeout),
+                        fixups=int(args.fixups),
+                        background=True,
+                    )
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"job started: {res['id']} (scene={res.get('scene')}, member={res.get('member') or 'auto'})")
+                    return 0
+                else:
+                    res = bc.run_ask(
+                        proj,
+                        args.task,
+                        scene_id=args.scene,
+                        to=args.to,
+                        me=args.me,
+                        resume=args.resume,
+                        diff_base=args.diff_base,
+                        model=args.model,
+                        effort=args.effort,
+                        allow_dirty=args.allow_dirty,
+                        force=args.force,
+                        allow_nested=args.allow_nested,
+                        transport=args.transport,
+                        output_schema=args.output_schema,
+                        verify_cmd=args.verify_cmd,
+                        protected_tests=[t.strip() for t in args.tests.split(",") if t.strip()],
+                        verify_timeout=float(args.verify_timeout),
+                        fixups=int(args.fixups),
+                    )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
@@ -1905,6 +2107,7 @@ def main(argv: List[str] = None) -> int:
                     args.name, args.kind, raw_cmd,
                     model=args.model, effort=args.effort,
                     env_file=args.env_file, short=args.short, label=args.label,
+                    transport=args.transport,
                 )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))

@@ -33,7 +33,7 @@ except ImportError:
 
 SECRET_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{12,}|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*[^\s,;]+)")
 MAX_FIELD = 4000
-EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "commit", "amend", "handoff", "pickup", "handoff_dismiss", "lease_drift", "fleet_dispatch", "fleet_apply"}
+EVENT_KINDS = {"start", "heartbeat", "finish", "abort", "resolve", "workbench", "import", "memory", "checkpoint", "rollback", "commit", "amend", "handoff", "pickup", "handoff_dismiss", "lease_drift", "fleet_dispatch", "fleet_apply", "fleet_acknowledge"}
 COMPACT_COMMIT_TYPES = frozenset({"docs", "test", "tests", "chore", "style", "ci", "build", "refactor", "fix"})
 FULL_COMMIT_TYPES = frozenset({"feat", "perf", "revert"})
 VALID_COMMIT_TYPES = COMPACT_COMMIT_TYPES | FULL_COMMIT_TYPES
@@ -5003,6 +5003,7 @@ class Store:
             "rollback": "回滚", "commit": "原子提交", "amend": "修正提交",
             "handoff": "接力信封", "pickup": "接力认领", "lease_drift": "租约漂移",
             "handoff_dismiss": "接力撤销", "fleet_dispatch": "舰队派发", "fleet_apply": "舰队合入",
+            "fleet_acknowledge": "舰队投递确认",
         }
         for scope, events in sorted(grouped.items()):
             lines.extend([f"## {scope}", ""])

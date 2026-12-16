@@ -25,6 +25,8 @@ VALUE_OPTIONS = {
     "--goal", "--worker", "--scene", "--task-type", "--context-file", "--note",
     "--project", "--run-id", "--backend", "--on", "--parent", "--machine",
     "--to", "--diff", "--resume", "--timeout", "--max-rounds", "--web-domain",
+    "--model", "--effort", "--me", "--transport", "--output-schema",
+    "--verify", "--tests", "--verify-timeout", "--fixups", "--depends-on",
 }
 
 
@@ -129,6 +131,16 @@ NON_DISPATCH = re.compile(
 )
 
 
+def _launch_verb(verb: str, args: list[str]) -> tuple[str, dict[str, str | bool]] | None:
+    if verb in {"ask", "dispatch"}:
+        opts = options(args)
+        return None if "--help" in opts else (verb, opts)
+    if verb == "job" and args and args[0] == "start":
+        opts = options(args[1:])
+        return None if "--help" in opts else ("job_start", opts)
+    return None
+
+
 def requested_mode(text: str) -> str:
     # An actual raw command request is authoritative; quoted task material is not.
     raw = re.sub(r"^(?:请)?(?:执行|运行|run|execute)\s*[:：]?\s*", "", text.strip(), flags=re.I)
@@ -137,14 +149,15 @@ def requested_mode(text: str) -> str:
     calls = invocations(raw) if invocations(first) else []
     modes = set()
     for verb, args in calls:
-        opts = options(args)
-        if "--help" in opts:
+        launch = _launch_verb(verb, args)
+        if launch is None:
             continue
-        if verb == "ask" or (verb == "dispatch" and "--bg" in opts):
+        launch_verb, opts = launch
+        if launch_verb in {"ask", "job_start"} or (launch_verb == "dispatch" and "--bg" in opts):
             modes.add("headless")
-        elif verb == "dispatch" and "--float" in opts:
+        elif launch_verb == "dispatch" and "--float" in opts:
             modes.add("float")
-        elif verb == "dispatch":
+        elif launch_verb == "dispatch":
             modes.add("split")
     # Do not mine logs, quoted examples, or fenced pasted content for authorization.
     text = re.sub(r"```[\s\S]*?```|<pasted_content[^>]*>[\s\S]*?</pasted_content[^>]*>", "", text)
@@ -231,17 +244,23 @@ def evaluate(payload: dict) -> dict:
     if tool == "Bash":
         command = tool_input.get("command", "")
         calls = invocations(command) if isinstance(command, str) else []
-    elif isinstance(tool, str) and tool.startswith("mcp__") and tool.endswith("__fleet_ask"):
-        calls = [("ask", [])]
+    elif isinstance(tool, str) and tool.startswith("mcp__") and (
+        tool.endswith("__fleet_ask") or tool.endswith("__fleet_job_start")
+    ):
+        calls = [("ask", [])] if tool.endswith("__fleet_ask") else [("job", ["start"])]
     else:
         return {}
-    launches = [(verb, options(args)) for verb, args in calls if verb in {"ask", "dispatch"} and "--help" not in options(args)]
+    launches = []
+    for verb, args in calls:
+        launch = _launch_verb(verb, args)
+        if launch is not None:
+            launches.append(launch)
     if not launches:
         return {}
     mode = requested_mode(latest_prompt(payload.get("transcript_path", "")))
     for verb, opts in launches:
         displays = {flag for flag in ("--split", "--float", "--bg") if flag in opts}
-        valid = mode == "headless" and (verb == "ask" or displays == {"--bg"})
+        valid = mode == "headless" and (verb in {"ask", "job_start"} or displays == {"--bg"})
         valid |= mode == "float" and verb == "dispatch" and displays == {"--float"} and opts.get("--backend") == "hc" and not ({"--open", "--on"} & opts.keys())
         valid |= mode == "split" and verb == "dispatch" and displays == {"--split"} and opts.get("--backend") in {"hc", "tmux"} and "--open" not in opts
         if not valid:

@@ -1684,7 +1684,7 @@ while True:
         self.assertIn("ATTACH_ECHO:still_alive_after_detach", c_res["workers"][0]["summary"])
         self._cli("fleet", "clean", "--purge", "--json")
 
-    def test_pty_native_trust_blocks_without_automatic_confirmation(self):
+    def test_pty_dispatch_auto_confirms_workspace_trust_prompt(self):
         # A real PTY runs only the local stub CLI, never a model or MCP server.
         self._write_stub_cli("codex", trust_prompt=True, probe_osc=True)
         for policy in ("native", "restricted"):
@@ -1698,12 +1698,7 @@ while True:
                 manifest = json.loads(disp.stdout)
                 try:
                     first = manifest["workers"][0]["first_message"]
-                    if policy == "native":
-                        self.assertFalse(first["sent"])
-                        self.assertIn("user workspace trust confirmation", first["reason"])
-                        self.assertFalse(pathlib.Path(manifest["workers"][0]["report_path"]).exists())
-                    else:
-                        self.assertTrue(first["sent"], first)
+                    self.assertTrue(first["sent"], first)
                 finally:
                     cleaned = self._cli("fleet", "clean", manifest["run_id"], "--purge", "--json")
                     self.assertEqual(cleaned.returncode, 0, cleaned.stdout + cleaned.stderr)

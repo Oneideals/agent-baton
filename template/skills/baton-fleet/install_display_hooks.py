@@ -15,6 +15,10 @@ import tempfile
 HOOK_COMMAND = 'python3 -I "$HOME/.claude/skills/baton-fleet/fleet_display_route.py"'
 
 
+LEGACY_PRETOOL_MATCHER = "Bash|mcp__.*__fleet_ask"
+PRETOOL_MATCHER = "Bash|mcp__.*__fleet_ask|mcp__.*__fleet_job_start"
+
+
 def merge_settings(settings: dict) -> dict:
     result = copy.deepcopy(settings)
     if result.get("disableAllHooks"):
@@ -23,14 +27,22 @@ def merge_settings(settings: dict) -> dict:
     if not isinstance(hooks, dict):
         raise ValueError("hooks must be an object")
     additions = {
-        "PreToolUse": "Bash|mcp__.*__fleet_ask",
+        "PreToolUse": PRETOOL_MATCHER,
         "SessionStart": "startup|resume|clear|compact",
     }
     for event, matcher in additions.items():
         entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"{event} must be an array")
-        if any(hook.get("command") == HOOK_COMMAND for entry in entries if isinstance(entry, dict) for hook in entry.get("hooks", []) if isinstance(hook, dict)):
+        installed = False
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if any(isinstance(hook, dict) and hook.get("command") == HOOK_COMMAND for hook in entry.get("hooks", [])):
+                if event == "PreToolUse" and entry.get("matcher") == LEGACY_PRETOOL_MATCHER:
+                    entry["matcher"] = matcher
+                installed = True
+        if installed:
             continue
         entries.append({"matcher": matcher, "hooks": [{"type": "command", "command": HOOK_COMMAND, "timeout": 5}]})
     return result
