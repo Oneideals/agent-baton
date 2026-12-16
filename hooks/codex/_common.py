@@ -104,6 +104,7 @@ def find_baton_cli(hook_dir: pathlib.Path) -> str:
         str(hook_dir / "../../bin/baton"),
         str(hook_dir / "../../../bin/baton"),
         os.path.expanduser("~/.local/bin/baton"),
+        os.path.expanduser("~/.agent-baton/bin/baton"),
         shutil.which("baton") or "",
     ]
     for cand in candidates:
@@ -354,6 +355,7 @@ def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any]) -> Tuple[b
 
 def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
     payload = read_payload()
+    cur_tool = canon_tool(os.environ.get("BATON_TOOL") or "codex")
     handled, gate_allowed, gate_reason = _push_gate_check(hook_dir, payload)
     if handled and not gate_allowed:
         print_context(gate_reason, "PreToolUse", also_stderr=True)
@@ -362,10 +364,13 @@ def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
     if tool not in WRITE_TOOLS:
         return 0
     project_dir = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
-    cur_tool = canon_tool(os.environ.get("BATON_TOOL") or "codex")
     cur_session = session_id_from_payload(payload)
     touched_list = extract_touched_paths(payload)
     cli = find_baton_cli(hook_dir)
+    if not handled and cli:
+        root, _, _, dirty_count = git_repo_state(str(touched_list[0] if touched_list else project_dir), timeout=1.5)
+        if root and dirty_count > 0:
+            _maybe_auto_checkpoint(cli, root, "PreToolUse", payload, dirty_count, timeout=2.0, phase="pre-turn")
     try:
         state = _check_pre_tool_lease(cli, project_dir, touched_list, cur_tool, cur_session)
     except Exception:
@@ -442,6 +447,7 @@ def _maybe_auto_checkpoint(
     dirty_count: int,
     *,
     timeout: float = 8.0,
+    phase: str = "post-turn",
 ) -> Optional[Dict[str, Any]]:
     if not cli or not root or dirty_count <= 0 or os.environ.get("BATON_AUTO_CHECKPOINT") == "0":
         return None
@@ -449,7 +455,7 @@ def _maybe_auto_checkpoint(
     cur_session = session_id_from_payload(payload)
     cmd = [
         cli, "checkpoint", "--project", root, "--tool", cur_tool,
-        "--mode", "ref", "--auto", "--summary", f"auto safety checkpoint on {ev_name}", "--json",
+        "--mode", "ref", "--auto", "--phase", phase, "--summary", f"auto {phase} checkpoint on {ev_name}", "--json",
     ]
     if cur_session:
         cmd.extend(["--session", cur_session])

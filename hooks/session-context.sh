@@ -15,7 +15,7 @@ PY=$(command -v python3 2>/dev/null || true)
 [ -n "$PY" ] || exit 0
 
 BATON_CAND=""
-for cand in "${BATON_BIN:-}" "$HOME/.local/bin/baton" "$HOME/.agent-baton/bin/baton" "$(command -v baton 2>/dev/null || true)" "$SCRIPT_DIR/../bin/baton" "$SCRIPT_DIR/../../bin/baton"; do
+for cand in "${BATON_BIN:-}" "$SCRIPT_DIR/../bin/baton" "$SCRIPT_DIR/../../bin/baton" "$HOME/.local/bin/baton" "$HOME/.agent-baton/bin/baton" "$(command -v baton 2>/dev/null || true)"; do
   if [ -n "$cand" ] && [ -x "$cand" ]; then
     BATON_CAND="$cand"
     break
@@ -123,6 +123,18 @@ if root:
             lines.append(f"pending-handoffs: {len(st_json.get('pending_handoffs') or [])}")
             lines.append(f"events: {st_json.get('events', 0)}")
             priority_parts.append("[租约与状态]\n" + "\n".join(lines) + "\n")
+            if git_i.get("state") == "dirty" and os.environ.get("BATON_AUTO_CHECKPOINT") != "0":
+                try:
+                    subprocess.run(
+                        [
+                            baton_bin, "checkpoint", "--project", root, "--tool", tool_arg,
+                            "--mode", "ref", "--auto", "--phase", "pre-turn",
+                            "--summary", "auto pre-turn baseline on SessionStart", "--json",
+                        ],
+                        capture_output=True, text=True, errors="replace", timeout=2,
+                    )
+                except Exception:
+                    pass
     except Exception:
         pass
 

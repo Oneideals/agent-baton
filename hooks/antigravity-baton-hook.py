@@ -37,11 +37,11 @@ def _find_baton() -> str:
     here = pathlib.Path(__file__).resolve()
     candidates = [
         os.environ.get("BATON_BIN", ""),
+        str(here.parents[1] / "bin" / "baton"),
+        str(here.parents[2] / "bin" / "baton") if len(here.parents) > 2 else "",
         os.path.expanduser("~/.local/bin/baton"),
         os.path.expanduser("~/.agent-baton/bin/baton"),
         shutil.which("baton") or "",
-        str(here.parents[1] / "bin" / "baton"),
-        str(here.parents[2] / "bin" / "baton"),
     ]
     for cand in candidates:
         if cand and os.path.exists(cand) and os.access(cand, os.X_OK):
@@ -109,22 +109,29 @@ def _extract_session_id(payload: dict) -> str:
     return ""
 
 
-def _maybe_auto_checkpoint(root: str, payload: dict, dirty_count: int) -> Optional[Dict[str, Any]]:
+def _maybe_auto_checkpoint(
+    root: str,
+    payload: dict,
+    dirty_count: int,
+    *,
+    phase: str = "post-turn",
+    timeout: float = 8.0,
+) -> Optional[Dict[str, Any]]:
     if dirty_count <= 0 or os.environ.get("BATON_AUTO_CHECKPOINT") == "0":
         return None
     baton_bin = _find_baton()
-    if not baton_bin:
+    if not baton_bin or not root:
         return None
     ev_name = str(payload.get("hookEventName") or payload.get("event") or "stop")
     cmd = [
         baton_bin, "checkpoint", "--project", root, "--tool", "antigravity",
-        "--mode", "ref", "--auto", "--summary", f"auto safety checkpoint on {ev_name}", "--json",
+        "--mode", "ref", "--auto", "--phase", phase, "--summary", f"auto {phase} checkpoint on {ev_name}", "--json",
     ]
     sid = _extract_session_id(payload)
     if sid:
         cmd.extend(["--session", sid])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=8)
+        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
         if res.returncode == 0 and res.stdout.strip():
             data = json.loads(res.stdout)
             if isinstance(data, dict) and data.get("committed"):
@@ -247,6 +254,16 @@ def main() -> None:
     except (TypeError, ValueError):
         invocation_num = 1
     if invocation_num > 1:
+        if root:
+            try:
+                st_quick = subprocess.run(
+                    ["git", "-C", root, "-c", "core.quotepath=false", "status", "--porcelain"],
+                    capture_output=True, text=True, errors="replace", timeout=1.5,
+                )
+                if st_quick.returncode == 0 and st_quick.stdout.strip():
+                    _maybe_auto_checkpoint(root, payload, 1, phase="pre-turn", timeout=2.0)
+            except Exception:
+                pass
         reminder = (
             "## 🎽 Agent Baton 交付纪律 (持续常驻)\n\n"
             "📌 本轮若涉及任何代码/文件修改，必须执行 `baton checkpoint` 打本地快照，"
@@ -278,6 +295,15 @@ def main() -> None:
                 if st_text:
                     priority_parts.append("[租约与状态]")
                     priority_parts.append(st_text + "\n")
+                git_st = status_json.get("git") or {}
+                if git_st.get("state") == "dirty":
+                    _maybe_auto_checkpoint(
+                        root,
+                        payload,
+                        len(git_st.get("changes") or []) or 1,
+                        phase="pre-turn",
+                        timeout=2.0,
+                    )
         except Exception:
             pass
 

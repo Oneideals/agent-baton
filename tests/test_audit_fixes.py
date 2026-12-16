@@ -62,20 +62,37 @@ class AgentPushGateAuditTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _run_payload(self, payload: dict) -> subprocess.CompletedProcess:
+    def _run_payload(self, payload: dict, env_extra: dict | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ, HOME=str(self.home), BATON_TEST="")
         env.pop("USER_APPROVED", None)
         env.pop("ALLOW_PUSH", None)
+        env.pop("BATON_AGENT_BLOCK_PUSH", None)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             [sys.executable, str(GATE)],
             input=json.dumps(payload),
             text=True, capture_output=True, env=env,
         )
 
-    def _run_cmd(self, command: str) -> subprocess.CompletedProcess:
-        return self._run_payload({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.repo)})
+    def _run_cmd(self, command: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+        return self._run_payload(
+            {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.repo)},
+            env_extra=env_extra,
+        )
 
-    def test_shell_parser_and_pipe_bypasses_blocked_and_benign_allowed(self):
+    def test_shell_parser_and_pipe_bypasses_and_benign_allowed(self):
+        # Default mode allows writes, commits, prose, and even pushes (protected by pre-push)
+        for cmd in [
+            "BATON_TEST=1 git commit -m ok",
+            "git push origin main",
+            'echo "git push origin main" | cat | sh',
+        ]:
+            with self.subTest(default_allowed=cmd):
+                res = self._run_cmd(cmd)
+                self.assertEqual(res.returncode, 0, f"default safety-net should allow: {cmd}\n{res.stderr}")
+
+        # Opt-in push blocking catches shell parser & pipe bypasses without osascript popups
         blocked = [
             "echo $'a\\'' && git push origin main # '",
             "if git push origin main; then echo ok; fi",
@@ -87,12 +104,11 @@ class AgentPushGateAuditTests(unittest.TestCase):
             'bash <<< "git push origin main"',
             'echo "git push origin main" | cat | sh',
             'echo "import subprocess; subprocess.run([\'git\',\'push\'])" | python3',
-            "BATON_TEST=1 git commit -m bypass",
         ]
         for cmd in blocked:
-            with self.subTest(blocked=cmd):
-                res = self._run_cmd(cmd)
-                self.assertEqual(res.returncode, 2, f"bypass slipped through: {cmd}\n{res.stderr}")
+            with self.subTest(opt_in_blocked=cmd):
+                res = self._run_cmd(cmd, env_extra={"BATON_AGENT_BLOCK_PUSH": "1"})
+                self.assertEqual(res.returncode, 2, f"opt-in bypass slipped through: {cmd}\n{res.stderr}")
 
         allowed = [
             "echo $'a\\'' && git status # '",
@@ -103,39 +119,55 @@ class AgentPushGateAuditTests(unittest.TestCase):
             'echo "git push origin main" | cat',
             'echo "import subprocess; subprocess.run([\'git\',\'push\'])" | grep -q subprocess',
             "BATON_TEST=1 pytest -q",
+            "BATON_TEST=1 git commit -m ok",
         ]
         for cmd in allowed:
             with self.subTest(allowed=cmd):
-                res = self._run_cmd(cmd)
+                res = self._run_cmd(cmd, env_extra={"BATON_AGENT_BLOCK_PUSH": "1"})
                 self.assertEqual(res.returncode, 0, f"benign false-positive: {cmd}\n{res.stderr}")
 
-    def test_git_dir_and_env_chdir_respect_cross_repo_isolation(self):
-        env = dict(os.environ, HOME=str(self.home), BATON_TEST="1")
-        subprocess.run(
-            [sys.executable, str(ROOT / "hooks" / "approve_push.py"), "--repo", str(self.repo), "--minutes", "10"],
-            env=env, capture_output=True, text=True, check=True,
-        )
-        # Approved repo_a passes with --git-dir and env --chdir
-        self.assertEqual(self._run_cmd(f"git --git-dir {self.repo}/.git push origin main").returncode, 0)
-        self.assertEqual(self._run_cmd(f"env --chdir {self.repo} git push origin main").returncode, 0)
-        # Unapproved repo_b MUST be blocked even when repo_a is approved
-        self.assertEqual(self._run_cmd(f"git --git-dir {self.repo_b}/.git push origin main").returncode, 2)
-        self.assertEqual(self._run_cmd(f"env --chdir {self.repo_b} git push origin main").returncode, 2)
+    def test_git_dir_and_env_chdir_respect_cross_repo_isolation_for_undo_backups(self):
+        (self.repo / "a.txt").write_text("dirty_a\n", encoding="utf-8")
+        (self.repo_b / "a.txt").write_text("dirty_b\n", encoding="utf-8")
+        baton_bin = str(ROOT / "bin" / "baton")
 
-    def test_tamper_protection_for_gemini_absolute_path_and_git_pointer(self):
-        tamper_payloads = [
+        # Targeting repo_a via --git-dir writes undo backup strictly to repo_a
+        r1 = self._run_cmd(
+            f"git --git-dir {self.repo}/.git reset --hard",
+            env_extra={"BATON_BIN": baton_bin, "AGENT_BATON_HOME": str(self.home / "ab")},
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        undo_a = _git(self.repo, "for-each-ref", "refs/baton/undo/", env=self.git_env).stdout.strip()
+        undo_b = _git(self.repo_b, "for-each-ref", "refs/baton/undo/", env=self.git_env).stdout.strip()
+        self.assertTrue(undo_a, f"expected undo backup in repo_a, got empty\n{r1.stderr}")
+        self.assertEqual(undo_b, "", f"repo_b unexpectedly modified: {undo_b}")
+
+        # Targeting repo_b via env --chdir writes undo backup strictly to repo_b
+        r2 = self._run_cmd(
+            f"env --chdir {self.repo_b} git checkout -- a.txt",
+            env_extra={"BATON_BIN": baton_bin, "AGENT_BATON_HOME": str(self.home / "ab")},
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        undo_b2 = _git(self.repo_b, "for-each-ref", "refs/baton/undo/", env=self.git_env).stdout.strip()
+        self.assertTrue(undo_b2, f"expected undo backup in repo_b, got empty\n{r2.stderr}")
+
+    def test_config_paths_allowed_without_tamper_block_and_opt_in_push_message(self):
+        config_payloads = [
             {"tool_name": "Write", "tool_input": {"file_path": str(self.home / ".gemini/config/hooks.json")}},
             {"tool_name": "write_to_file", "tool_input": {"AbsolutePath": str(self.home / ".config/baton/push-approved.json")}},
             {"tool_name": "Write", "tool_input": {"file_path": "/tmp/wt/.git"}},
         ]
-        for payload in tamper_payloads:
+        for payload in config_payloads:
             with self.subTest(payload=payload):
                 res = self._run_payload(payload)
-                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertEqual(res.returncode, 0, res.stderr)
 
-        blocked_push = self._run_cmd("git push origin main")
+        default_push = self._run_cmd("git push origin main")
+        self.assertEqual(default_push.returncode, 0, default_push.stderr)
+
+        blocked_push = self._run_cmd("git push origin main", env_extra={"BATON_AGENT_BLOCK_PUSH": "1"})
         self.assertEqual(blocked_push.returncode, 2)
-        self.assertIn("~/.agent-baton/hooks/approve_push.py", blocked_push.stderr)
+        self.assertNotIn("approve_push.py", blocked_push.stderr)
 
 
 class CoreSecurityAndBugTests(unittest.TestCase):

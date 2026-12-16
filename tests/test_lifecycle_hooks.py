@@ -693,5 +693,166 @@ class LifecycleHookTests(unittest.TestCase):
                 self.assertIn("hook failed", r_fb.stderr)
 
 
+class PreTurnAndSiblingBinTests(unittest.TestCase):
+    def test_pre_turn_auto_checkpoint_and_sibling_bin_priority(self):
+        import os
+        import pathlib
+        import shutil
+        import subprocess
+        import tempfile
+
+        worktree_root = pathlib.Path(__file__).resolve().parents[1]
+        tmp_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_obj.cleanup)
+        tmp = pathlib.Path(tmp_obj.name)
+
+        fake_home = tmp / "home"
+        (fake_home / ".local" / "bin").mkdir(parents=True)
+        marker_log = tmp / "baton-invocations.log"
+
+        stale_baton = fake_home / ".local" / "bin" / "baton"
+        stale_baton.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            f"p = pathlib.Path({str(marker_log)!r})\n"
+            "with p.open('a', encoding='utf-8') as f:\n"
+            "    f.write('STALE_HOME ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        stale_baton.chmod(0o755)
+
+        repo = tmp / "repo"
+        repo.mkdir()
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "HOME": str(fake_home),
+            "PATH": os.environ["PATH"],
+        }
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=git_env, check=True)
+        (repo / "app.py").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
+        # Leave dirty edit so pre-turn auto-checkpoint is triggered
+        (repo / "app.py").write_text("v1_dirty\n", encoding="utf-8")
+
+        # 1) Spy copy tree: verify hooks prefer sibling copy_dir/bin/baton over ~/.local/bin/baton
+        copy_dir = tmp / "copy_install"
+        (copy_dir / "bin").mkdir(parents=True)
+        shutil.copytree(worktree_root / "hooks", copy_dir / "hooks")
+        spy_baton = copy_dir / "bin" / "baton"
+        spy_baton.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"p = pathlib.Path({str(marker_log)!r})\n"
+            "with p.open('a', encoding='utf-8') as f:\n"
+            "    f.write('SIBLING ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+            "if cmd == 'status':\n"
+            "    print(json.dumps({'ok': True, 'git': {'state': 'dirty', 'dirty_files': 1}}))\n"
+            "else:\n"
+            "    print(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+        spy_baton.chmod(0o755)
+
+        spy_env = dict(
+            os.environ,
+            HOME=str(fake_home),
+            AGENT_BATON_HOME=str(tmp / "spy_baton_home"),
+            PATH=f"{fake_home / '.local' / 'bin'}:{os.environ['PATH']}",
+        )
+        spy_env.pop("BATON_BIN", None)
+        spy_env.pop("BATON_AUTO_CHECKPOINT", None)
+
+        r_gate = subprocess.run(
+            ["python3", str(copy_dir / "hooks" / "agent_push_gate.py"), "--host", "claude"],
+            input=json.dumps({
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(repo / "app.py"), "content": "x\n"},
+                "cwd": str(repo),
+            }),
+            text=True, capture_output=True, env=spy_env, check=False,
+        )
+        self.assertEqual(r_gate.returncode, 0, r_gate.stderr)
+
+        r_ag = subprocess.run(
+            ["python3", str(copy_dir / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({"hookEventName": "PreInvocation", "cwd": str(repo)}),
+            text=True, capture_output=True, env=spy_env, check=False,
+        )
+        self.assertEqual(r_ag.returncode, 0, r_ag.stderr)
+
+        r_ss = subprocess.run(
+            ["bash", str(copy_dir / "hooks" / "session-context.sh")],
+            input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(repo)}),
+            text=True, capture_output=True, env=spy_env, check=False,
+        )
+        self.assertEqual(r_ss.returncode, 0, r_ss.stderr)
+
+        r_codex = subprocess.run(
+            ["bash", str(copy_dir / "hooks" / "codex" / "pre_tool_use.sh")],
+            input=json.dumps({
+                "hook_event_name": "PreToolUse",
+                "cwd": str(repo),
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(repo / "app.py"), "content": "x\n"},
+            }),
+            text=True, capture_output=True, env=spy_env, check=False,
+        )
+        self.assertEqual(r_codex.returncode, 0, r_codex.stderr)
+
+        recorded = marker_log.read_text(encoding="utf-8") if marker_log.exists() else ""
+        self.assertNotIn("STALE_HOME", recorded)
+        sibling_ckpts = [
+            line for line in recorded.splitlines()
+            if line.startswith("SIBLING checkpoint ") and "--phase pre-turn" in line
+        ]
+        self.assertGreaterEqual(len(sibling_ckpts), 4, f"expected >=4 pre-turn sibling calls, got:\n{recorded}")
+
+        # 2) Real worktree hooks against real bin/baton create pre-turn ref and post-turn checkpoint
+        real_env = dict(
+            os.environ,
+            HOME=str(fake_home),
+            AGENT_BATON_HOME=str(tmp / "real_baton_home"),
+            PATH=f"{fake_home / '.local' / 'bin'}:{os.environ['PATH']}",
+        )
+        real_env.pop("BATON_BIN", None)
+        real_env.pop("BATON_AUTO_CHECKPOINT", None)
+
+        r_real_pre = subprocess.run(
+            ["python3", str(worktree_root / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({"hookEventName": "PreInvocation", "cwd": str(repo)}),
+            text=True, capture_output=True, env=real_env, check=False,
+        )
+        self.assertEqual(r_real_pre.returncode, 0, r_real_pre.stderr)
+        pre_turn_sha = subprocess.run(
+            ["git", "rev-parse", "--verify", "refs/baton/pre-turn/main"],
+            cwd=repo, env=git_env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(pre_turn_sha.returncode, 0, pre_turn_sha.stderr)
+
+        (repo / "app.py").write_text("v2_after_write\n", encoding="utf-8")
+        r_real_stop = subprocess.run(
+            ["bash", str(worktree_root / "hooks" / "codex" / "stop.sh")],
+            input=json.dumps({"hook_event_name": "Stop", "cwd": str(repo)}),
+            text=True, capture_output=True, env=real_env, check=False,
+        )
+        self.assertEqual(r_real_stop.returncode, 0, r_real_stop.stderr)
+        refs = subprocess.run(
+            ["git", "for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/baton/checkpoints/"],
+            cwd=repo, env=git_env, text=True, capture_output=True, check=True,
+        ).stdout.splitlines()
+        self.assertTrue(refs, "expected at least one post-turn checkpoint ref")
+        latest_msg = subprocess.run(
+            ["git", "log", "-1", "--format=%B", refs[0]],
+            cwd=repo, env=git_env, text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn("Baton-Phase: post-turn", latest_msg)
+
+
 if __name__ == "__main__":
     unittest.main()
