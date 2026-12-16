@@ -164,9 +164,13 @@ def run(root: Path, vault: Path, state: Path, *, now: dt.datetime | None = None,
             raise ValueError("checkpoint is ahead of the current due date")
         format_refresh = bool(checkpoint) and checkpoint.get("format_version") != FORMAT_VERSION
         store = store_factory(root)
-        # An unavailable canonical history is not an empty memory snapshot,
-        # even on a same-day no-op. Validate before any page/checkpoint write.
+        # An unavailable source is not an empty snapshot, even on a same-day
+        # no-op. Validate every source this job reads — the service memory
+        # snapshot and the BATON business partitions — before any page or
+        # checkpoint write, so a corrupt workbench/archive/project log can never
+        # be hidden behind an up-to-date checkpoint.
         memory_pages = store.render_memory_index(now.isoformat(), strict=True)
+        store.all_events(strict=True)
         if cursor == due and not format_refresh and all(check_target(vault, rel).exists() for rel in tracked):
             return {"status": "up-to-date", "through": str(due), "model_writeback": False}
         if checkpoint:

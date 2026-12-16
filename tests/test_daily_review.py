@@ -3,11 +3,14 @@ import datetime as dt
 import importlib.util
 import json
 import pathlib
+import socket
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
+
+from conftest import is_memory_service_target
 
 SPEC = importlib.util.spec_from_file_location(
     "baton_daily_review", pathlib.Path(__file__).resolve().parents[1] / "scripts/baton_daily_review.py")
@@ -109,6 +112,10 @@ class DailyReviewTests(unittest.TestCase):
     def test_archive_project_and_registry_failures_do_not_publish(self):
         project = (self.base / 'project').resolve()
         subprocess.run(['git', 'init', '-q', str(project)], check=True)
+        state = project / '.agent-baton'
+        state.mkdir()
+        (state / 'events.jsonl').write_bytes(b'')
+        self.store.register_project(project)
         self.store.remember('test', 'project-item', 'lesson', 'project memory', project=project)
         archive = self.root / 'archive'
         archive.mkdir()
@@ -140,8 +147,15 @@ class DailyReviewTests(unittest.TestCase):
 
     def test_frontmatter_layout_private_filter_and_no_memory_writeback(self):
         original = (self.root / "workbench.jsonl").read_bytes()
+        # The local memory service is not "the network": only the port's own
+        # loopback endpoint is allowed through.
+        real_connect = socket.socket.connect
+        def loopback_only(sock, address, *args, **kwargs):
+            if not is_memory_service_target(address):
+                raise AssertionError("network")
+            return real_connect(sock, address, *args, **kwargs)
         with mock.patch.object(daily.Store, "remember", side_effect=AssertionError("memory writeback")), \
-             mock.patch("socket.socket.connect", side_effect=AssertionError("network")):
+             mock.patch("socket.socket.connect", loopback_only):
             result = self.run_job()
         self.assertFalse(result["model_writeback"])
         self.assertEqual(original, (self.root / "workbench.jsonl").read_bytes())

@@ -4261,13 +4261,19 @@ class FleetManager:
             ]
         elif is_git:
             facts = self.store.git_facts(project)
-            memories = self.store.recall(project=project, limit=5)
+            try:
+                memories = self.store.recall(project=project, limit=5)
+            except Exception:
+                memories = []
             header_lines = [
                 f"- **Project Root**: `{project}`",
                 f"- **Git Branch / HEAD**: `{facts.get('branch') or 'HEAD'}` @ `{(facts.get('head') or '')[:10]}` (`{facts.get('state', 'unknown')}`)",
             ]
         else:
-            memories = self.store.recall(project=None, limit=5)
+            try:
+                memories = self.store.recall(project=None, limit=5)
+            except Exception:
+                memories = []
             header_lines = [
                 f"- **Workspace**: `{project}` (non-git, read-only)",
             ]

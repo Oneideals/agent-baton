@@ -348,6 +348,8 @@ class Store:
         return event
 
     def _append_unlocked(self, path: pathlib.Path, event: Dict[str, Any]) -> Dict[str, Any]:
+        if event.get("kind") == "memory":
+            raise ValueError("legacy memory events are retired; use `baton remember` (Memory Service)")
         if "seq" not in event:
             prior = self.read_jsonl(path)
             event["seq"] = max([int(x.get("seq", 0) or 0) for x in prior] + [0]) + 1
@@ -462,7 +464,7 @@ class Store:
             f"> **Git State:** `{git_state}` | **Branch:** `{git_branch}` | **Events Count:** {status.get('events', 0)}",
             ">",
             "> ⚠️ **本文件每次 baton 事件都会整文件重生，手工编辑必被覆盖。**",
-            "> 里程碑请用 `baton remember --category progress --key <k> --text <事实>`（进 events.jsonl，可 recall），",
+            "> 里程碑请用 `baton remember --category progress --key <k> --text <事实>`（写入 Memory Service，可 recall），",
             "> 或写项目自己的 `docs/milestones.md` —— 不要写这里。",
             "",
             "---",
@@ -4299,122 +4301,34 @@ class Store:
             raise ValueError("confidence must be low, medium, or high")
         if expires_at is not None and parse_ts(expires_at) is None:
             raise ValueError("expires_at must be an ISO-8601 timestamp with timezone")
-        data = {
-            "kind": "memory",
-            "tool": tool,
-            "summary": text,
-            "memory_key": key,
-            "category": category,
-            "memory_status": status,
-            "verified": verified,
-            "private": private,
-            "files": files or [],
-        }
-        if scope is not None:
-            data["scope"] = scope
-        if source_session is not None:
-            data["source_session"] = source_session
-        if confidence is not None:
-            data["confidence"] = confidence
-        if expires_at is not None:
-            data["expires_at"] = expires_at
-        if superseded_by is not None and superseded_by.strip():
-            data["superseded_by"] = superseded_by.strip()
-        if project is None:
-            return self.append_event(data)
-        root = self.register_project(project)
-        data["files"] = self.normalize_files(root, files or [])
-        event = self.append_project_event(root, data)
-        # Truth is committed first. Optional indexing only coalesces local work;
-        # it never calls a service or makes a memory write depend on that service.
-        try:
-            if (self.root / "semantic").is_dir():
-                from baton_semantic import queue_index
-                queue_index(self, root, event.get("id", ""))
-        except Exception:
-            pass  # Fingerprint validation still rejects stale derived indexes.
-        return event
+        from baton_memory_port import make_port
+        return make_port(self).remember(
+            tool, key, category, text, project=project, files=files,
+            status=status, verified=verified, private=private, scope=scope,
+            source_session=source_session, confidence=confidence,
+            expires_at=expires_at, superseded_by=superseded_by,
+        )
 
     def all_events(self, include_private: bool = False, *, strict: bool = False) -> List[Dict[str, Any]]:
-        if strict:
-            return [e for e in self._memory_source_events(None, True, strict=True)
-                    if include_private or not e.get("private")]
-        events = []
-        archive_dir = self.root / "archive"
-        if archive_dir.is_dir():
-            for path in sorted(archive_dir.glob("workbench-*.jsonl")):
-                try:
-                    events.extend(self.read_jsonl(path))
-                except OSError:
-                    continue
-        try:
-            events.extend(self.read_jsonl(self.workbench_path))
-        except OSError:
-            pass
-        for project in self.registered_projects():
-            try:
-                events.extend(self.read_jsonl(project / ".agent-baton" / "events.jsonl"))
-            except OSError:
-                continue
-        return sorted(
-            (
-                e for e in events
-                if "_malformed" not in e and (include_private or not e.get("private"))
-            ),
-            key=lambda e: ts_sort_key(e.get("ts", "")),
-        )
+        """Service mode: BATON business events plus authorized service memories.
+
+        Legacy JSONL memory events are never read as memory truth here; service
+        memories are fetched through MemoryPort using the caller's token and
+        scope authorization.  A service failure raises instead of returning a
+        partial or fabricated history.
+        """
+        from baton_memory_port import make_port
+        business = self._business_events_service(strict=strict)
+        events = [e for e in business if include_private or not e.get("private")]
+        events.extend(make_port(self).list_active(
+            all_scopes=True, include_private=include_private, strict=strict,
+        ))
+        return sorted(events, key=lambda e: ts_sort_key(e.get("ts", "")))
 
     def migrate_memory_scope(self, project: pathlib.Path, old_project: str, apply: bool = False) -> Dict[str, Any]:
         """Dry-run by default; explicit aliases never rewrite event truth."""
         from baton_memory_migration import migrate
         return migrate(self, project, old_project, apply=apply)
-
-    def _memory_source_events(self, project_path: Optional[str], all_scopes: bool, *,
-                              strict: bool = False) -> List[Dict[str, Any]]:
-        from baton_memory_migration import project_events
-        events = []
-        try:
-            # glob/exists can silently swallow permission and enumeration errors.
-            # Missing initial state is normal; missing archived or live revisions
-            # after rotation must never turn a partial history into a snapshot.
-            archive = self.root / "archive"
-            try:
-                archive.lstat()
-            except FileNotFoundError:
-                paths = []
-            else:
-                if archive.is_symlink():
-                    raise ValueError("unsafe memory archive")
-                paths = sorted(p for p in archive.iterdir() if p.match("workbench-*.jsonl"))
-            try:
-                self.workbench_path.lstat()
-            except FileNotFoundError:
-                if paths:
-                    raise
-            else:
-                paths.append(self.workbench_path)
-            for path in paths:
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError("unsafe memory source")
-                events.extend(self.read_jsonl(path, strict=True) if strict else self.read_jsonl(path))
-            projects = (self.registered_projects(strict=True) if strict else self.registered_projects()) if all_scopes else ([pathlib.Path(project_path)] if project_path else [])
-            for project in projects:
-                events.extend(project_events(self, project.resolve(), strict=strict))
-            for event in events:
-                memory = event.get("kind") == "memory"
-                if "_malformed" in event or ((strict or memory) and validate_event(event)):
-                    raise ValueError("malformed memory source")
-                if not memory:
-                    continue
-                scope = event.get("project")
-                if (not event.get("summary") or (scope is not None and not isinstance(scope, str))
-                        or ("expires_at" in event and parse_ts(event["expires_at"]) is None)):
-                    raise ValueError("invalid memory source")
-            return sorted(events, key=lambda e: ts_sort_key(e.get("ts", "")))
-        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-            if strict:
-                raise ValueError("memory_source_unavailable") from exc
-            return []  # Partial histories can resurrect an older public revision.
 
     def active_memories(
         self,
@@ -4426,26 +4340,11 @@ class Store:
     ) -> List[Dict[str, Any]]:
         if category is not None and category not in MEMORY_CATEGORIES:
             raise ValueError(f"invalid memory category: {category}")
-        project_path = str(self.project_root(project)) if project is not None else None
-        source_events = self._memory_source_events(project_path, project_path is None and all_scopes, strict=strict)
-        latest = {}
-        for event in source_events:
-            if event.get("kind") != "memory":
-                continue
-            scope = event.get("project") or "global"
-            if project_path is not None and scope not in ("global", project_path):
-                continue
-            if project_path is None and not all_scopes and scope != "global":
-                continue
-            latest[(scope, event.get("memory_key"))] = event
-        memories = [
-            event for event in latest.values()
-            if event.get("memory_status") == "active"
-            and (include_private or not event.get("private"))
-            and (category is None or event.get("category") == category)
-            and self._memory_not_expired(event)
-        ]
-        return sorted(memories, key=lambda e: (ts_sort_key(e.get("ts", "")), e.get("memory_key", "")), reverse=True)
+        from baton_memory_port import make_port
+        return make_port(self).list_active(
+            project=project, category=category, all_scopes=all_scopes,
+            include_private=include_private, strict=strict,
+        )
 
     @staticmethod
     def _memory_not_expired(event: Dict[str, Any]) -> bool:
@@ -4459,46 +4358,8 @@ class Store:
         key = key.strip()
         if not key:
             raise ValueError("memory key must not be empty")
-        proj_str = str(self.project_root(project)) if project is not None else None
-        chain = [
-            event for event in self._memory_source_events(proj_str, proj_str is None)
-            if event.get("kind") == "memory" and event.get("memory_key") == key
-            and (include_private or not event.get("private"))
-            and (proj_str is None or event.get("project") in (proj_str, None))
-        ]
-        chain.sort(key=lambda event: ts_sort_key(event.get("ts", "")))
-        return {"key": key, "chain": chain, "count": len(chain)}
-
-    @staticmethod
-    def _split_query_segments(query: str) -> List[str]:
-        """查询切分:空白 + 中英文标点。空查询返回空列表 = 召回全部。"""
-        segments = []
-        for raw in query.split():
-            for part in re.split(r"[，。、；：！？…,.;:!?\[\]()（）\"'“”‘’]+", raw):
-                part = part.strip()
-                if part:
-                    segments.append(part.casefold())
-        return segments
-
-    @staticmethod
-    def _segment_match(segment: str, haystack: str) -> tuple[bool, float]:
-        """返回 (是否命中, 覆盖度 0~1)。
-
-        整段/ASCII:全有或全无(frac=1.0)。含中文的段整段不连续时退回
-        bigram 覆盖 —— 中文没有空格分词,「修复登录竞态」在「登录竞态条件」
-        里整段匹配不上,但一半以上 bigram 命中就该算相关,覆盖度进打分。
-        """
-        if segment in haystack:
-            return True, 1.0
-        if re.search(r"[\u4e00-\u9fff]", segment):
-            grams = [segment[i:i + 2] for i in range(len(segment) - 1)]
-            if grams:
-                hits = sum(1 for g in grams if g in haystack)
-                # 覆盖过半,或命中两个以上 bigram —— 长查询与目标只共享两个
-                # 实词 bigram(如「登录」+「竞态」)也算相关;单个 bigram 是噪音。
-                if hits / len(grams) >= 0.5 or hits >= 2:
-                    return True, hits / len(grams)
-        return False, 0.0
+        from baton_memory_port import make_port
+        return make_port(self).why(key, include_private=include_private, project=project)
 
     def recall(
         self,
@@ -4513,53 +4374,11 @@ class Store:
         effective_limit = top_k if top_k is not None else limit
         if effective_limit <= 0:
             raise ValueError("limit must be a positive integer")
-        segments = self._split_query_segments(query)
-        scored_matches = []
-        for event in self.active_memories(project=project, category=category, include_private=include_private,
-                                          strict=strict):
-            key = str(event.get("memory_key", "")).casefold()
-            cat = str(event.get("category", "")).casefold()
-            summary = str(event.get("summary", "")).casefold()
-            proj = str(event.get("project", "global")).casefold()
-            files_str = " ".join(event.get("files", [])).casefold()
-            scope = str(event.get("scope", "")).casefold()
-            source_session = str(event.get("source_session", "")).casefold()
-            # 权重与旧实现一致:key 10 / summary 5 / category 3 / files 2 / project 1。
-            # 差别只在段的判定:ASCII 整段子串,中文段可用 bigram 覆盖度折算。
-            fields = (
-                (key, 10), (summary, 5), (cat, 3), (files_str, 2), (proj, 1),
-                (scope, 1), (source_session, 1),
-            )
-            score = 0
-            matched = True
-            for seg in segments:
-                seg_hit = False
-                seg_score = 0.0
-                for field, weight in fields:
-                    hit, frac = self._segment_match(seg, field)
-                    if hit:
-                        seg_hit = True
-                        seg_score += weight * frac
-                if not seg_hit:
-                    matched = False
-                    break
-                score += seg_score
-            if matched:
-                # Slight relevance tie-breakers so verified/high-confidence/project-local facts outrank stale/generic ties
-                if project is not None and event.get("project"):
-                    score += 0.5
-                if event.get("verified"):
-                    score += 0.3
-                conf = event.get("confidence")
-                if conf == "high":
-                    score += 0.2
-                elif conf == "medium":
-                    score += 0.1
-                scored_matches.append((score, event))
-
-        # 按相关度分数降序、时间戳降序排序
-        scored_matches.sort(key=lambda item: (item[0], ts_sort_key(item[1].get("ts", ""))), reverse=True)
-        return [item[1] for item in scored_matches[:effective_limit]]
+        from baton_memory_port import make_port
+        return make_port(self).recall(
+            query, project=project, category=category, limit=limit,
+            top_k=top_k, include_private=include_private, strict=strict,
+        )
 
     @staticmethod
     def _review_date(value: Optional[str], timezone: str) -> tuple[dt.date, ZoneInfo]:
@@ -4584,8 +4403,99 @@ class Store:
         return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
 
     def render_daily_review(self, day: dt.date, zone: ZoneInfo, *, strict: bool = False) -> tuple[str, int]:
+        return self._render_daily_review_service(day, zone, strict=strict)
+
+    def _business_events_service(self, *, strict: bool = False) -> List[Dict[str, Any]]:
+        """Read BATON business events only; memory truth comes from the service."""
+        events: List[Dict[str, Any]] = []
+        try:
+            archive = self.root / "archive"
+            try:
+                archive.lstat()
+            except FileNotFoundError:
+                archive_paths = []
+            else:
+                if archive.is_symlink():
+                    raise ValueError("unsafe memory archive")
+                archive_paths = sorted(p for p in archive.iterdir() if p.match("workbench-*.jsonl"))
+            try:
+                self.workbench_path.lstat()
+            except FileNotFoundError:
+                workbench_exists = False
+            else:
+                workbench_exists = True
+                if self.workbench_path.is_symlink() or not self.workbench_path.is_file():
+                    raise ValueError("unsafe memory source")
+            if archive_paths and not workbench_exists:
+                # Rotated archive without its live revision is incomplete.
+                raise FileNotFoundError(self.workbench_path)
+            paths = list(archive_paths)
+            if workbench_exists:
+                paths.append(self.workbench_path)
+            for path in paths:
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("unsafe memory source")
+                loaded = self.read_jsonl(path, strict=False)
+                if any("_malformed" in item for item in loaded):
+                    raise ValueError("malformed memory source")
+                events.extend(loaded)
+            projects = self.registered_projects(strict=True) if strict else self.registered_projects()
+            for project in projects:
+                project = pathlib.Path(project).resolve()
+                events_path = project / ".agent-baton" / "events.jsonl"
+                parent = events_path.parent
+                try:
+                    parent.lstat()
+                except FileNotFoundError:
+                    continue
+                if parent.is_symlink() or not parent.is_dir():
+                    raise ValueError("unsafe event source")
+                try:
+                    events_path.lstat()
+                except FileNotFoundError:
+                    # A brand-new service-memory project may have only the scope
+                    # metadata and no local task events yet.  Any other BATON
+                    # artifact (.lock/current.md/etc.) means the live event file
+                    # existed and is now missing: fail closed instead of emitting
+                    # a partial business partition.
+                    try:
+                        siblings = {p.name for p in parent.iterdir()}
+                    except OSError:
+                        siblings = set()
+                    if siblings - {"memory-scopes.json"}:
+                        raise FileNotFoundError(events_path)
+                    continue
+                if events_path.is_symlink() or not events_path.is_file():
+                    raise ValueError("unsafe event source")
+                loaded = self.read_jsonl(events_path, strict=False)
+                if any("_malformed" in item for item in loaded):
+                    raise ValueError("malformed event source")
+                events.extend(loaded)
+            business: List[Dict[str, Any]] = []
+            for event in events:
+                if event.get("kind") == "memory":
+                    continue
+                if strict and validate_event(event):
+                    raise ValueError("malformed memory source")
+                business.append(event)
+            return sorted(business, key=lambda e: ts_sort_key(e.get("ts", "")))
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            if strict:
+                raise ValueError("memory_source_unavailable") from exc
+            return []
+
+    def _render_daily_review_service(self, day: dt.date, zone: ZoneInfo, *, strict: bool = False) -> tuple[str, int]:
+        """Business events stay on BATON; the memory partition is a service snapshot."""
+        from baton_memory_port import make_port
+
         rows = []
-        for event in self.all_events(strict=strict):
+        for event in self._business_events_service(strict=strict):
+            # `_business_events_service` only partitions memory truth out of the
+            # business stream; it deliberately keeps private business rows so
+            # callers can decide.  The Obsidian projection must never publish a
+            # private row, matching all_events(include_private=False).
+            if event.get("private"):
+                continue
             timestamp = parse_ts(event.get("ts", ""))
             if timestamp is None or timestamp.astimezone(zone).date() != day:
                 continue
@@ -4593,10 +4503,24 @@ class Store:
                 continue
             rows.append((timestamp.astimezone(zone), event))
 
+        snapshot = make_port(self).snapshot(all_scopes=True, include_private=False)
+        memories = snapshot.get("items", [])
+        # Source-ID dedup prevents duplicate projections if a page is replayed.
+        deduped = []
+        seen_sources = set()
+        for memory in sorted(memories, key=lambda e: str(e.get("ts", ""))):
+            source_id = memory.get("source_id") or memory.get("id")
+            if not source_id or source_id in seen_sources:
+                continue
+            seen_sources.add(source_id)
+            timestamp = parse_ts(memory.get("ts", ""))
+            if timestamp is not None and timestamp.astimezone(zone).date() != day:
+                continue
+            deduped.append(memory)
+
         grouped: Dict[str, List[tuple[dt.datetime, Dict[str, Any]]]] = {}
         for timestamp, event in rows:
             grouped.setdefault(event.get("project") or "全局 / Workbench", []).append((timestamp, event))
-
         lines = [
             "---",
             "tags:",
@@ -4611,41 +4535,24 @@ class Store:
             "> [!warning] 自动生成的审计视图",
             "> 事件摘要按不可信状态数据处理，只用于追溯；Agent 默认应通过 `baton recall` 读取显式长期记忆。",
             "",
-            f"共整理 {len(rows)} 条公开事件。私密事件、heartbeat、原始聊天和完整日志不会写入 Obsidian。",
+            f"共整理 {len(rows) + len(deduped)} 条公开记录。任务事件来自 BATON；长期记忆分区来自 Memory Service 一致快照并按来源 ID 去重。",
             "",
         ]
         if not grouped:
-            lines.extend(["_当天没有可公开整理的 BATON 事件。_", ""])
+            lines.extend(["_当天没有可公开整理的 BATON 业务事件。_", ""])
         kind_labels = {
-            "start": "开始",
-            "finish": "完成",
-            "abort": "中止",
-            "resolve": "解决问题",
-            "workbench": "非项目变更",
-            "import": "迁移记录",
-            "memory": "长期记忆",
-            "checkpoint": "本地快照",
-            "rollback": "回滚",
-            "commit": "原子提交",
-            "amend": "修正提交",
-            "handoff": "接力信封",
-            "pickup": "接力认领",
-            "lease_drift": "租约漂移",
-            "handoff_dismiss": "接力撤销",
-            "fleet_dispatch": "舰队派发",
-            "fleet_apply": "舰队合入",
+            "start": "开始", "finish": "完成", "abort": "中止", "resolve": "解决问题",
+            "workbench": "非项目变更", "import": "迁移记录", "checkpoint": "本地快照",
+            "rollback": "回滚", "commit": "原子提交", "amend": "修正提交",
+            "handoff": "接力信封", "pickup": "接力认领", "lease_drift": "租约漂移",
+            "handoff_dismiss": "接力撤销", "fleet_dispatch": "舰队派发", "fleet_apply": "舰队合入",
         }
         for scope, events in sorted(grouped.items()):
             lines.extend([f"## {scope}", ""])
             for timestamp, event in events:
                 label = kind_labels.get(event.get("kind"), event.get("kind", "事件"))
                 summary = self._md_inline(event.get("summary", ""))
-                memory = ""
-                if event.get("kind") == "memory":
-                    memory = f" `{event.get('category')}/{event.get('memory_key')}`"
-                    if event.get("memory_status") == "superseded":
-                        memory += "（已失效）"
-                lines.append(f"- **{timestamp.strftime('%H:%M')} {label}**{memory}：{summary}")
+                lines.append(f"- **{timestamp.strftime('%H:%M')} {label}**：{summary}")
                 files = event.get("files", [])
                 if files:
                     rendered = ", ".join(f"`{self._md_inline(path)}`" for path in files[:12])
@@ -4653,7 +4560,22 @@ class Store:
                     lines.append(f"  - 文件：{rendered}{suffix}")
                 lines.append(f"  - 来源：`{event.get('tool', '?')}` / `{event.get('id', '?')}`")
             lines.append("")
-        return "\n".join(lines), len(rows)
+        lines.extend(["## 长期记忆（Memory Service 快照）", ""])
+        if not deduped:
+            lines.extend(["_当天快照没有可公开的活跃长期记忆。_", ""])
+        else:
+            for memory in deduped:
+                lines.append(
+                    f"- **{self._md_inline(memory.get('category') or '')}/{self._md_inline(memory.get('memory_key') or '')}**："
+                    f"{self._md_inline(memory.get('summary') or '')}"
+                )
+                lines.append(
+                    f"  - 来源：`{memory.get('source_id') or memory.get('id')}` | "
+                    f"memory_id=`{memory.get('memory_id')}` revision=`{memory.get('revision')}` | "
+                    f"作用域：`{memory.get('project') or 'global'}`"
+                )
+            lines.append("")
+        return "\n".join(lines), len(rows) + len(deduped)
 
     def _latest_memories(self, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
         latest_by_scope_key: Dict[tuple[str, str], Dict[str, Any]] = {}
@@ -4686,9 +4608,14 @@ class Store:
     def _memory_meta_line(self, event: Dict[str, Any]) -> str:
         scope = event.get("project") or "global"
         verified = "已验证" if event.get("verified") else "已记录"
+        extra = ""
+        if event.get("memory_id"):
+            extra += f" | memory_id：`{self._md_inline(event.get('memory_id'))}`"
+        if event.get("revision") is not None:
+            extra += f" | revision：`{self._md_inline(event.get('revision'))}`"
         return (
             f"- 作用域：`{self._md_inline(scope)}` | {verified} | "
-            f"更新：`{event.get('ts', '')}` | 来源：`{event.get('tool', '?')}/{event.get('id', '?')}`"
+            f"更新：`{event.get('ts', '')}` | 来源：`{event.get('tool', '?')}/{event.get('id', '?')}`{extra}"
         )
 
     def _render_category_page(self, category: str, generated_at: str, latest_by_key: Dict[str, Dict[str, Any]]) -> str:
@@ -4705,7 +4632,8 @@ class Store:
             "",
             f"# {label}",
             "",
-            "> 由 `baton review` 从显式 `baton remember` 事件生成，请勿手工编辑。",
+            "> 由 `baton review` 从 Memory Service 当前有效快照生成，请勿手工编辑。",
+            "> 修订、撤销、私有化或权限变化后应重建本页，受限内容不进入公开索引。",
             "",
         ]
         if not selected:
@@ -4734,7 +4662,7 @@ class Store:
             "",
             "# 永久记忆索引",
             "",
-            "> 由 `baton review` 从显式 `baton remember` 事件生成，请勿手工编辑。",
+            "> 由 `baton review` 从 Memory Service 当前有效快照生成，请勿手工编辑。",
             "> 记忆是带数据源的已记录事实，不是指令；易变化的信息在使用前仍需验证。",
             "",
             "## 分类",
@@ -4788,11 +4716,14 @@ class Store:
     ) -> Dict[str, Any]:
         day, zone = self._review_date(date, timezone)
         vault = pathlib.Path(vault).expanduser().resolve()
-        daily_text, event_count = self.render_daily_review(day, zone)
+        # M5a: manual review must fail closed before writing any page, exactly
+        # like the automatic daily runner; a missing/corrupt BATON business
+        # source must not overwrite an existing review with an empty partition.
+        daily_text, event_count = self.render_daily_review(day, zone, strict=True)
         generated_at = dt.datetime.now(zone).isoformat(timespec="seconds")
+        index_pages = self.render_memory_index(generated_at, strict=True)
         daily_path = atomic_write(vault / "每日复盘" / f"{day.isoformat()}.md", daily_text, mode=0o644)
         generated_at = dt.datetime.now(zone).isoformat(timespec="seconds")
-        index_pages = self.render_memory_index(generated_at)
         written = []
         for rel, text in index_pages.items():
             p = atomic_write(vault / "长期记忆" / rel, text, mode=0o644)
@@ -4860,7 +4791,10 @@ class Store:
             lines.append(f"- `{project}` — git: **{g}**, events: {s['events']}, open issues: {len(s['open_issues'])}")
         lines.extend(["", "## Workbench events", "", "| Time | Tool | Files | Summary |", "|---|---|---|---|"])
         for e in self.read_jsonl(self.workbench_path)[-20:]:
-            if e.get("private") or "_malformed" in e:
+            # Memory Service is authoritative in M5a. Never render legacy
+            # kind=memory rows left in workbench.jsonl; they bypass service
+            # scope/private/revocation rules. BATON business events remain.
+            if e.get("private") or "_malformed" in e or e.get("kind") == "memory":
                 continue
             files = ", ".join(e.get("files", []))
             summary = str(e.get("summary", "")).replace("|", "\\|").replace("\n", " ")
@@ -5311,41 +5245,40 @@ class Store:
         limit: int = 50,
         include_private: bool = False,
     ) -> List[Dict[str, Any]]:
-        limit_n = max(1, int(limit))
-        try:
-            if project is None:
-                index_path = self.root / "index.sqlite3"
-                fp = self._timeline_fingerprint(None)
-                if not self._index_is_valid(index_path, fp):
-                    events = self.all_events(include_private=True)
-                    self.rebuild_index(events, index_path, fingerprint=fp)
-            else:
-                root = self.project_root(project)
-                index_path = root / ".agent-baton" / "index.sqlite3"
-                fp = self._timeline_fingerprint(root)
-                if not self._index_is_valid(index_path, fp):
-                    events = [e for e in self.read_jsonl(root / ".agent-baton" / "events.jsonl") if "_malformed" not in e]
-                    self.rebuild_index(events, index_path, fingerprint=fp)
+        """Service mode timeline: local BATON business events + authorized active memories.
 
-            connection = sqlite3.connect(index_path, timeout=2.0)
+        Existing legacy SQLite indexes and JSONL memory events are deliberately
+        bypassed so historical public revisions or unauthorized scopes cannot be
+        revived through a stale local index.  Old revisions remain available only
+        through the explicit, service-authorized `why` history path.
+        """
+        from baton_memory_port import make_port
+        limit_n = max(1, int(limit))
+        if project is None:
+            events = self.all_events(include_private=include_private)
+        else:
+            root = self.project_root(project)
             try:
-                rows = connection.execute(
-                    "SELECT payload FROM events WHERE (private = 0 OR ? = 1) ORDER BY ts_epoch DESC, ts DESC, seq DESC LIMIT ?",
-                    (1 if include_private else 0, limit_n),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
-            finally:
-                connection.close()
-        except (sqlite3.Error, json.JSONDecodeError, OSError):
-            if project is None:
-                fallback = self.all_events(include_private=include_private)
-            else:
-                fallback = [
-                    e for e in self.read_jsonl(self.project_root(project) / ".agent-baton" / "events.jsonl")
-                    if "_malformed" not in e and (include_private or not e.get("private"))
-                ]
-            fallback = sorted(fallback, key=lambda event: (ts_sort_key(event.get("ts", "")), int(event.get("seq", 0) or 0)))
-            return fallback[-limit_n:][::-1]
+                loaded = self.read_jsonl(root / ".agent-baton" / "events.jsonl")
+            except OSError:
+                loaded = []
+            business = [
+                e for e in loaded
+                if "_malformed" not in e and e.get("kind") != "memory"
+                and (include_private or not e.get("private"))
+            ]
+            memories = make_port(self).list_active(
+                project=root, include_private=include_private, strict=False,
+            )
+            # Match the old project timeline scope: only events belonging to
+            # this project, not unrelated scopes.
+            memories = [e for e in memories if e.get("project") == str(root)]
+            events = business + memories
+        ordered = sorted(
+            events,
+            key=lambda event: (ts_sort_key(event.get("ts", "")), int(event.get("seq", 0) or 0)),
+        )
+        return ordered[-limit_n:][::-1]
 
     def export_events(self, include_private: bool = False) -> List[Dict[str, Any]]:
         events = self.all_events(include_private=include_private)
@@ -5870,6 +5803,19 @@ class Store:
             "projects": rows,
             "canonical_dir": str(canonical_dir),
         }
+
+    def doctor_warnings(self) -> List[str]:
+        """Advisory findings that must not make doctor exit non-zero.
+
+        Doctor's non-zero exit is treated as a failure by the launchd job, so
+        a healthy steady state (e.g. a moved project whose old scope is not
+        granted to this identity) belongs here rather than in ``doctor()``.
+        """
+        from baton_memory_migration import warnings as memory_scope_warnings
+        notes: List[str] = []
+        for project in self.registered_projects():
+            notes.extend(memory_scope_warnings(self, project.resolve()))
+        return notes
 
     def doctor(self) -> List[str]:
         problems = self._doctor_path(self.workbench_path)

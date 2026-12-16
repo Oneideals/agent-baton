@@ -7,8 +7,10 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "lib"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from baton_core import Store
 import baton_semantic as semantic
+from service_test_support import identities
 
 
 class EvidenceSearchTests(unittest.TestCase):
@@ -60,7 +62,9 @@ class EvidenceSearchTests(unittest.TestCase):
         good = events[-1]
         result = semantic.search(self.store, "What is the Redis timeout?", project=self.project, semantic=True)
         self.backend.recall.assert_called_once()
-        self.assertEqual(result["memories"], [good])
+        # The service records its own source, so compare identity rather than
+        # the write-time tool/verified/files envelope.
+        self.assertEqual(identities(result["memories"]), identities([good]))
         details = result["retrieval"]
         self.assertEqual(details["mode"], "hybrid")
         self.assertTrue(details["answer_sufficient"])

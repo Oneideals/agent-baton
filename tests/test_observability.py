@@ -46,7 +46,14 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = json.loads(r.stdout)
         self.assertEqual([row["summary"] for row in rows], ["Keep local", "first"])
-        self.assertTrue(all("seq" in row and "ts" in row for row in rows))
+        # Business rows carry the local JSONL envelope (seq/ts); service memory
+        # rows project Memory API v1 and carry ts plus memory_id/revision/
+        # source_id instead of a local seq.
+        business = [row for row in rows if row.get("kind") != "memory"]
+        memories = [row for row in rows if row.get("kind") == "memory"]
+        self.assertTrue(business and memories)
+        self.assertTrue(all("seq" in row and "ts" in row for row in business))
+        self.assertTrue(all("ts" in row and "memory_id" in row for row in memories))
 
     def test_export_redacts_secrets_and_private_events_by_default(self):
         self.run_cli("workbench", "--tool", "codex", "--summary", "token sk-abcdefghijklmnop", "--private")
@@ -85,24 +92,30 @@ class ObservabilityTests(unittest.TestCase):
         index = self.repo / ".agent-baton" / "index.sqlite3"
         self.assertTrue(index.exists())
         index.unlink()
+        # M6's timeline reads business JSONL plus the service, so it neither
+        # needs nor recreates the disposable index.
         r = self.run_cli("timeline", "--project", str(self.repo), "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(index.exists())
+        self.assertFalse(index.exists())
         self.assertIn("index me", r.stdout)
 
-        # Appending another event invalidates stale index and updates SQLite query result
+        # Appending another event is visible immediately; the stale index is
+        # never consulted, so correctness never depends on a rebuild.
         self.run_cli("finish", "--project", str(self.repo), "--tool", "claude",
                      "--summary", "second indexed", "--session", "s1")
         r2 = self.run_cli("timeline", "--project", str(self.repo), "--json")
         self.assertEqual(len(json.loads(r2.stdout)), 2)
 
-        # Global timeline stores index directly under $AGENT_BATON_HOME/index.sqlite3
+        # An explicit rebuild still indexes the current business events.
+        self.run_cli("index", "rebuild", "--project", str(self.repo))
+        self.assertTrue(index.exists())
+
+        # The global timeline is a list too, and a corrupt index never breaks it.
         rg = self.run_cli("timeline", "--json")
         self.assertEqual(rg.returncode, 0, rg.stderr)
-        self.assertTrue((self.home / ".agent-baton" / "index.sqlite3").exists())
+        self.assertIsInstance(json.loads(rg.stdout), list)
         self.assertFalse((self.home / ".agent-baton" / ".agent-baton").exists())
 
-        # Corrupt index.sqlite3 triggers automatic rebuild without crashing timeline()
         (self.home / ".agent-baton" / "index.sqlite3").write_bytes(b"not a valid sqlite database")
         rg2 = self.run_cli("timeline", "--json")
         self.assertEqual(rg2.returncode, 0, rg2.stderr)

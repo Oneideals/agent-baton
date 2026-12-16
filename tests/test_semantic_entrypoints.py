@@ -21,8 +21,38 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin" / "baton"
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import baton_core
 import baton_mcp
+from conftest import is_memory_service_target
+from service_test_support import identities
+
+
+def _guard(real, pick):
+    def call(*args, **kwargs):
+        if is_memory_service_target(pick(args, kwargs)):
+            return real(*args, **kwargs)
+        raise AssertionError("entrypoint test attempted networking")
+
+    return call
+
+
+def _first(args, kwargs):
+    return args[0] if args else (kwargs.get("address") or kwargs.get("url"))
+
+
+def _second(args, kwargs):
+    return args[1] if len(args) > 1 else kwargs.get("address")
+
+
+# A plain function patched in as a class attribute binds like a method, so
+# socket.socket.connect still receives the socket instance; a MagicMock would
+# swallow it and the real call would fail with a descriptor TypeError.
+NETWORK_GUARDS = (
+    ("socket.create_connection", lambda real: _guard(real, _first)),
+    ("socket.socket.connect", lambda real: _guard(real, _second)),
+    ("urllib.request.urlopen", lambda real: _guard(real, _first)),
+)
 
 
 @contextlib.contextmanager
@@ -47,15 +77,52 @@ def load_cli():
 
 # Inline bootstrap also forbids network access in subprocess tests. It injects a
 # module double for opted-in calls, so tests do not depend on engine availability.
+# M6 routes memory through the local Memory API v1, so the one loopback service
+# this test session started stays reachable; every other host is refused.
 SUBPROCESS_BOOTSTRAP = """
-import builtins, runpy, socket, sys, types, urllib.request
+import builtins, os, runpy, socket, sys, types, urllib.parse, urllib.request
 
-def no_network(*args, **kwargs):
+def _service_address():
+    parsed = urllib.parse.urlsplit(os.environ.get('BATON_MEMORY_URL') or '')
+    try:
+        return (parsed.hostname, int(parsed.port))
+    except (TypeError, ValueError):
+        return None
+
+SERVICE = _service_address()
+
+def _is_service(target):
+    if SERVICE is None or not isinstance(target, tuple) or len(target) < 2:
+        return False
+    try:
+        return (str(target[0]), int(target[1])) == SERVICE
+    except (TypeError, ValueError):
+        return False
+
+_real_create_connection = socket.create_connection
+_real_socket_connect = socket.socket.connect
+_real_urlopen = urllib.request.urlopen
+
+def create_connection(address, *args, **kwargs):
+    if _is_service(address):
+        return _real_create_connection(address, *args, **kwargs)
     raise AssertionError('entrypoint test attempted networking')
 
-socket.create_connection = no_network
-socket.socket.connect = no_network
-urllib.request.urlopen = no_network
+def socket_connect(self, address, *args, **kwargs):
+    if _is_service(address):
+        return _real_socket_connect(self, address, *args, **kwargs)
+    raise AssertionError('entrypoint test attempted networking')
+
+def urlopen(request, *args, **kwargs):
+    target = getattr(request, 'full_url', request)
+    parsed = urllib.parse.urlsplit(target) if isinstance(target, str) else None
+    if parsed is not None and SERVICE is not None and (parsed.hostname, parsed.port) == SERVICE:
+        return _real_urlopen(request, *args, **kwargs)
+    raise AssertionError('entrypoint test attempted networking')
+
+socket.create_connection = create_connection
+socket.socket.connect = socket_connect
+urllib.request.urlopen = urlopen
 mode, path, *args = sys.argv[1:]
 if mode == 'default':
     original_import = builtins.__import__
@@ -94,8 +161,13 @@ class SemanticEntrypointTests(unittest.TestCase):
         env_patch = mock.patch.dict(os.environ, self.env)
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        for target in ("socket.create_connection", "socket.socket.connect", "urllib.request.urlopen"):
-            patcher = mock.patch(target, side_effect=AssertionError("entrypoint test attempted networking"))
+        real_targets = {
+            "socket.create_connection": socket.create_connection,
+            "socket.socket.connect": socket.socket.connect,
+            "urllib.request.urlopen": urllib.request.urlopen,
+        }
+        for target, build in NETWORK_GUARDS:
+            patcher = mock.patch(target, new=build(real_targets[target]))
             patcher.start()
             self.addCleanup(patcher.stop)
         with forbid_semantic_import():
@@ -158,7 +230,9 @@ class SemanticEntrypointTests(unittest.TestCase):
         self.assertEqual(out, expected.getvalue())
         self.assertEqual(err, "")
         with forbid_semantic_import():
-            code, out, err = self.invoke("recall", "missing-memory")
+            # The service matches on shared tokens, so an unrelated key must not
+            # share any term with the stored memory to prove the empty path.
+            code, out, err = self.invoke("recall", "absent-key-xyzzy")
         self.assertEqual((code, out, err), (0, "no matching memory\n", ""))
 
     def test_default_cli_subprocess_never_imports_semantic_and_preserves_shape(self):
@@ -255,8 +329,12 @@ class SemanticEntrypointTests(unittest.TestCase):
         engine = importlib.import_module("baton_semantic")
         query = "Who must approve release?"
         event = self.store.remember("test", "release-policy", "lesson", "对外发布必须取得人类批准。")
+        # The service's lexical retriever shares tokens across languages
+        # ("approve release" vs 对外发布…批准), so the same query is answered in
+        # default, semantic and evidence modes; nothing falls back to the
+        # backend and CLI/MCP must agree.
         expected = self.store.recall(query)
-        self.assertEqual(expected, [])
+        self.assertEqual([e["memory_key"] for e in expected], ["release-policy"])
         with mock.patch.dict(sys.modules, {"baton_semantic": engine}), \
                 mock.patch.object(engine, "Client", side_effect=AssertionError("network")):
             for flag, argument in [("--semantic", "semantic"), ("--evidence", "evidence")]:
@@ -267,7 +345,7 @@ class SemanticEntrypointTests(unittest.TestCase):
                     response = self.mcp_call({"query": query, argument: True})
                     self.assertFalse(response["isError"])
                     self.assertEqual(json.loads(response["content"][0]["text"]), result)
-                    self.assertEqual(result["memories"], [event] if argument == "semantic" else [])
+                    self.assertEqual([e["memory_key"] for e in result["memories"]], ["release-policy"])
                     self.assertTrue(result["retrieval"]["backend_skipped"])
                     self.assertFalse(result["retrieval"]["answer_sufficient"])
             code, out, err = self.invoke("recall", query, "--json")
@@ -293,7 +371,7 @@ class SemanticEntrypointTests(unittest.TestCase):
                     response = self.mcp_call({"query": case["query"], "semantic": True})
                     self.assertFalse(response["isError"])
                     self.assertEqual(json.loads(response["content"][0]["text"]), result)
-                    self.assertEqual(result["memories"], [events[0]])
+                    self.assertEqual(identities(result["memories"]), identities([events[0]]))
                     self.assertFalse(result["retrieval"]["answer_sufficient"])
                     self.assertTrue(result["retrieval"]["backend_skipped"])
                     with forbid_semantic_import():
@@ -316,13 +394,14 @@ class SemanticEntrypointTests(unittest.TestCase):
                     response = self.mcp_call({"query": case["query"], "semantic": True})
                     self.assertFalse(response["isError"])
                     self.assertEqual(json.loads(response["content"][0]["text"]), result)
-                    self.assertEqual(result["memories"], [event] if case["accepted"] else [])
+                    self.assertEqual(identities(result["memories"]),
+                                     identities([event] if case["accepted"] else []))
                     self.assertFalse(result["retrieval"]["answer_sufficient"])
                     self.assertTrue(result["retrieval"]["backend_skipped"])
                     with forbid_semantic_import():
                         code, out, err = self.invoke("recall", case["query"], "--json")
                     self.assertEqual((code, err), (0, ""))
-                    self.assertEqual(json.loads(out), [event])
+                    self.assertEqual(identities(json.loads(out)), identities([event]))
         self.assertFalse((self.store.root / "semantic").exists())
 
     def test_remaining_general_false_hits_match_cli_mcp_while_default_is_unchanged(self):
@@ -377,7 +456,8 @@ class SemanticEntrypointTests(unittest.TestCase):
                         self.assertEqual(json.loads(response["content"][0]["text"]), result)
                         self.assertEqual(result["retrieval"]["evidence_status"], status)
                         self.assertEqual(result["retrieval"]["answer_sufficient"], status == "supported")
-                        self.assertEqual(result["memories"], [event] if status == "supported" else [])
+                        self.assertEqual(identities(result["memories"]),
+                                         identities([event] if status == "supported" else []))
                         if status == "supported":
                             self.assertEqual({p["value"] for p in result["retrieval"]["proofs"]}, {"9"})
                         else:
@@ -408,14 +488,15 @@ class SemanticEntrypointTests(unittest.TestCase):
                         self.assertEqual(json.loads(response["content"][0]["text"]), result)
                         self.assertEqual(result["retrieval"]["evidence_status"], status)
                         self.assertEqual(result["retrieval"]["answer_sufficient"], status == "supported")
-                        self.assertEqual(result["memories"], [event] if status == "supported" else [])
+                        self.assertEqual(identities(result["memories"]),
+                                         identities([event] if status == "supported" else []))
                         self.assertEqual({p["value"] for p in result["retrieval"]["proofs"]}, values)
                         for proof in result["retrieval"]["proofs"]:
                             self.assertEqual(proof["quote"], text[proof["start"]:proof["end"]])
                         with forbid_semantic_import():
                             default_code, default_out, default_err = self.invoke("recall", query, "--json")
                         self.assertEqual((default_code, default_err), (0, ""))
-                        self.assertEqual(json.loads(default_out), [event])
+                        self.assertEqual(identities(json.loads(default_out)), identities([event]))
         self.assertFalse((self.store.root / "semantic").exists())
 
     def test_real_shared_engine_handles_low_information_keys_in_cli_and_mcp(self):
@@ -600,7 +681,10 @@ class SemanticEntrypointTests(unittest.TestCase):
                 recall.assert_called_once_with("q", self.home, "lesson", 8, top_k=2, include_private=True)
         with forbid_semantic_import():
             response = self.mcp_call({})
-        self.assertEqual(json.loads(response["content"][0]["text"]), self.memories)
+        # An empty query is the authorized active-list path, so the service adds
+        # its score to every row; compare identity, not transport extras.
+        self.assertEqual(identities(json.loads(response["content"][0]["text"])),
+                         identities(self.memories))
 
     def test_opted_in_mcp_forwards_filters_and_returns_search_object(self):
         for semantic, evidence in ((True, False), (False, True), (True, True)):

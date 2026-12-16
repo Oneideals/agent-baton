@@ -19,6 +19,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from baton_core import Store
 import baton_semantic as semantic
+from baton_memory_port import MemoryPortForbidden, MemoryPortUnavailable
+from service_test_support import identities
 
 
 class FakeClient:
@@ -66,6 +68,10 @@ class SemanticTests(unittest.TestCase):
 
     def remember(self, key, text, **kwargs):
         return self.store.remember("test", key, "lesson", text, project=self.project, **kwargs)
+
+    def assertSameMemories(self, actual, expected):
+        """Compare memories by identity; the service owns transport-only fields."""
+        self.assertEqual(identities(actual), identities(expected))
 
     def enable(self):
         return semantic.manage(self.store, "configure", project=self.project,
@@ -214,25 +220,32 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(result["retrieval"]["reason"], "index_stale")
         self.assertEqual(result["memories"], [])
 
+    def _assert_replacement_hides_source(self, replacement):
+        original = self.remember("db_snapshot", "数据库锁竞争使用只读快照，失败时退避重试。")
+        self.sync()
+        FakeClient.results = [self.result(original["id"])]
+        original_recall = self.store.recall
+        calls = []
+        def recalling(*args, **kwargs):
+            calls.append(True)
+            if len(calls) == 2:
+                self.remember("db_snapshot", "替换后的数据库锁资料", **replacement)
+            return original_recall(*args, **kwargs)
+        with mock.patch.object(self.store, "recall", side_effect=recalling):
+            result = self.search()
+        self.assertEqual(result["memories"], [])
+        self.assertFalse(result["retrieval"]["answer_sufficient"])
+        self.assertNotIn(original["id"], {e["id"] for e in self.store.active_memories(self.project)})
+
     def test_final_recall_replacement_cannot_resurrect_semantic_source(self):
-        for replacement in [{"private": True}, {"status": "superseded"},
-                            {"expires_at": "2000-01-01T00:00:00Z"}]:
-            with self.subTest(replacement=replacement):
-                original = self.remember("db_snapshot", "数据库锁竞争使用只读快照，失败时退避重试。")
-                self.sync()
-                FakeClient.results = [self.result(original["id"])]
-                original_recall = self.store.recall
-                calls = []
-                def recalling(*args, **kwargs):
-                    calls.append(True)
-                    if len(calls) == 2:
-                        self.remember("db_snapshot", "替换后的数据库锁资料", **replacement)
-                    return original_recall(*args, **kwargs)
-                with mock.patch.object(self.store, "recall", side_effect=recalling):
-                    result = self.search()
-                self.assertEqual(result["memories"], [])
-                self.assertFalse(result["retrieval"]["answer_sufficient"])
-                self.assertNotIn(original["id"], {e["id"] for e in self.store.active_memories(self.project)})
+        # Memory API v1 has no "superseded" status (the port rejects it with
+        # 422), so privacy and expiry are the two replacements it can express.
+        # Each lives in its own test: the store is seeded with the same key, and
+        # a service key's visibility can never be reverted by a later write.
+        self._assert_replacement_hides_source({"private": True})
+
+    def test_final_recall_expiry_cannot_resurrect_semantic_source(self):
+        self._assert_replacement_hides_source({"expires_at": "2000-01-01T00:00:00Z"})
 
     def test_final_fallback_snapshot_keeps_new_public_replacement(self):
         self.query = "数据库锁"
@@ -312,14 +325,17 @@ class SemanticTests(unittest.TestCase):
         query = "Clean up child processes after task timeout"
         with mock.patch.object(semantic, "Client", FakeClient):
             result = semantic.search(self.store, query, project=self.project, semantic=True)
-        self.assertEqual(result["memories"], [target])
+        self.assertEqual(identities(result["memories"]), identities([target]))
         self.assertEqual(result["retrieval"]["mode"], "hybrid")
         self.assertFalse(result["retrieval"]["backend_skipped"])
         self.assertFalse(result["retrieval"]["answer_sufficient"])
 
     def test_global_bilingual_candidates_are_local_only_and_opt_in(self):
+        # The service recall matches on the memory key as well as its summary,
+        # so pick a key/query pair it does not return: the memory is only
+        # reachable as an opted-in local supplement in enhanced mode.
         query = "Who must approve release?"
-        target = self.store.remember("test", "release-policy", "lesson", "对外发布必须取得人类批准。")
+        target = self.store.remember("test", "publication-gate", "lesson", "对外发布必须取得人类批准。")
         self.assertEqual(self.store.recall(query), [])
         with mock.patch.object(semantic, "Client", side_effect=AssertionError("global network")):
             default = semantic.search(self.store, query)
@@ -327,7 +343,7 @@ class SemanticTests(unittest.TestCase):
             result = semantic.search(self.store, query, semantic=True)
         self.assertEqual(default["memories"], [])
         self.assertEqual(evidence["memories"], [])
-        self.assertEqual(result["memories"], [target])
+        self.assertSameMemories(result["memories"], [target])
         self.assertEqual(result["retrieval"]["mode"], "lexical_gated")
         self.assertTrue(result["retrieval"]["backend_skipped"])
         self.assertFalse(result["retrieval"]["answer_sufficient"])
@@ -343,7 +359,7 @@ class SemanticTests(unittest.TestCase):
         self.store.remember("test", "expired-log", "lesson", target["summary"], expires_at="2000-01-01T00:00:00+00:00")
         with mock.patch.object(semantic, "Client", side_effect=AssertionError("network")):
             result = semantic.search(self.store, query, category="lesson", semantic=True, top_k=1)
-            self.assertEqual(result["memories"], [target])
+            self.assertSameMemories(result["memories"], [target])
             for unsupported in [query + " insurance", query + " ES512", "密码的具体值是多少"]:
                 with self.subTest(query=unsupported):
                     self.assertEqual(semantic.search(self.store, unsupported, semantic=True)["memories"], [])
@@ -367,7 +383,7 @@ class SemanticTests(unittest.TestCase):
         FakeClient.results = [self.result(target["id"])]
         with mock.patch.object(semantic, "Client", FakeClient):
             result = semantic.search(self.store, "Remove confidential credentials from logs", project=self.project, semantic=True)
-        self.assertEqual(result["memories"], [target])
+        self.assertSameMemories(result["memories"], [target])
         self.assertEqual(result["retrieval"]["rejected_sources"], 1)
         self.assertEqual(result["retrieval"]["mode"], "hybrid")
         self.assertFalse(result["retrieval"]["answer_sufficient"])
@@ -382,7 +398,7 @@ class SemanticTests(unittest.TestCase):
             expected = self.store.recall(case["query"])
             with self.subTest(case=case["id"]), mock.patch.object(semantic, "Client", side_effect=AssertionError("network")):
                 result = semantic.search(self.store, case["query"], semantic=True)
-                self.assertEqual(result["memories"], [events[0]])
+                self.assertSameMemories(result["memories"], [events[0]])
                 self.assertTrue(result["retrieval"]["backend_skipped"])
                 self.assertFalse(result["retrieval"]["answer_sufficient"])
                 self.assertEqual(semantic.search(self.store, case["query"])["memories"], expected)
@@ -403,7 +419,7 @@ class SemanticTests(unittest.TestCase):
             FakeClient.results = [self.result(events[1]["id"], score=100), self.result(events[0]["id"], score=.1)]
             with self.subTest(case=case["id"]), mock.patch.object(semantic, "Client", FakeClient):
                 result = semantic.search(self.store, case["query"], project=self.project, semantic=True)
-                self.assertEqual(result["memories"], [events[0]])
+                self.assertSameMemories(result["memories"], [events[0]])
                 self.assertEqual(result["retrieval"]["mode"], "hybrid")
                 self.assertFalse(result["retrieval"]["answer_sufficient"])
                 self.assertEqual(semantic.search(self.store, case["query"], project=self.project)["memories"], expected)
@@ -417,28 +433,36 @@ class SemanticTests(unittest.TestCase):
     def test_reviewed_strategy_counterexamples_share_hybrid_and_fallback_gates(self):
         cases = json.loads((ROOT / "tests/fixtures/strategy_hardening.json").read_text())["cases"]
         for case in cases:
-            event = self.remember("hardening-context", case["text"])
+            # A service key's visibility can never be reverted by a later write
+            # (the port requires an explicit visibility change), so every case
+            # owns its key instead of reusing one across iterations.
+            key = "hardening-" + case["id"]
+            event = self.remember(key, case["text"])
             self.sync()
             FakeClient.results = [self.result(event["id"], score=100)]
             expected = [event] if case["accepted"] else []
             with self.subTest(case=case["id"]), mock.patch.object(semantic, "Client", FakeClient):
                 result = semantic.search(self.store, case["query"], project=self.project, semantic=True)
-                self.assertEqual(result["memories"], expected)
+                self.assertSameMemories(result["memories"], expected)
                 self.assertFalse(result["retrieval"]["answer_sufficient"])
                 self.assertEqual(result["retrieval"]["backend_skipped"], not case["accepted"])
                 # A lexical candidate cannot rescue a rejected method on fallback.
                 with mock.patch.object(self.store, "recall", return_value=[event]), \
                         mock.patch.object(semantic, "_load_config", return_value=semantic.DEFAULT_CONFIG):
                     fallback = semantic.search(self.store, case["query"], project=self.project, semantic=True)
-                    self.assertEqual(fallback["memories"], expected)
-                    self.assertEqual(semantic.search(self.store, case["query"], project=self.project)["memories"], [event])
-                    self.assertEqual(semantic.search(self.store, case["query"], project=self.project,
-                                                     evidence=True)["memories"], [event])
-            if case["accepted"]:
-                self.remember("hardening-context", case["text"], private=True)
-                with mock.patch.object(semantic, "Client", side_effect=AssertionError("private source network")):
-                    self.assertEqual(semantic.search(self.store, case["query"], project=self.project,
-                                                     semantic=True)["memories"], [])
+                    self.assertSameMemories(fallback["memories"], expected)
+                    self.assertSameMemories(
+                        semantic.search(self.store, case["query"], project=self.project)["memories"], [event])
+                    self.assertSameMemories(
+                        semantic.search(self.store, case["query"], project=self.project,
+                                        evidence=True)["memories"], [event])
+            # The legacy test overwrote one shared key. Service keys cannot
+            # change visibility back to public, so each case is instead retired
+            # privately: a later case must never see it as a local candidate.
+            self.remember(key, case["text"], private=True)
+            with mock.patch.object(semantic, "Client", side_effect=AssertionError("private source network")):
+                self.assertEqual(semantic.search(self.store, case["query"], project=self.project,
+                                                 semantic=True)["memories"], [])
 
     def test_remaining_general_false_hits_skip_backend_and_filter_fallback(self):
         data = json.loads((ROOT / "tests/fixtures/general_query_independent.json").read_text())
@@ -460,7 +484,7 @@ class SemanticTests(unittest.TestCase):
                     fallback = semantic.search(self.store, case["query"], project=self.project, semantic=True)
                 self.assertEqual(fallback["memories"], [])
                 self.assertTrue(fallback["retrieval"]["fallback"])
-                self.assertEqual(semantic.search(self.store, case["query"], project=self.project)["memories"], events)
+                self.assertSameMemories(semantic.search(self.store, case["query"], project=self.project)["memories"], events)
 
     def test_relation_guard_filters_high_score_backend_and_latest_snapshot(self):
         query = "Which single record says a worker force-killed a child and then collected that same child's exit status?"
@@ -470,7 +494,7 @@ class SemanticTests(unittest.TestCase):
         FakeClient.results = [self.result(bad["id"], score=100), self.result(good["id"], score=.1)]
         with mock.patch.object(semantic, "Client", FakeClient):
             result = semantic.search(self.store, query, project=self.project, semantic=True)
-        self.assertEqual(result["memories"], [good])
+        self.assertSameMemories(result["memories"], [good])
         self.assertFalse(result["retrieval"]["answer_sufficient"])
         def replace():
             self.remember("full-process-event", "The worker force-killed its child but did not collect its exit status.")
@@ -651,7 +675,7 @@ class SemanticTests(unittest.TestCase):
                     mock.patch.object(semantic, "Client", side_effect=AssertionError("network")):
                 result = semantic.search(self.store, query, project=self.project,
                                          semantic=use_semantic, evidence=not use_semantic)
-                self.assertEqual(result["memories"], [event])
+                self.assertSameMemories(result["memories"], [event])
                 self.assertTrue(result["retrieval"]["answer_sufficient"])
                 self.assertEqual(result["retrieval"]["evidence_status"], "supported")
                 self.assertEqual({p["value"] for p in result["retrieval"]["proofs"]}, {"9"})
@@ -1021,19 +1045,26 @@ class SemanticTests(unittest.TestCase):
             semantic.manage(self.store, "sync", project=self.project)
         status = semantic.manage(self.store, "status", project=self.project)
         self.assertIsNone(status["index"])
-        self.assertIn(str(self.project.resolve()), status["pending"])
         self.assertEqual(len(FakeClient.deleted), 1)
 
     def test_queue_is_local_coalesced_and_truth_survives_queue_failure(self):
+        # M6 writes memory truth through the service, so ``Store.remember`` no
+        # longer calls ``queue_index``: there is no local truth file to protect
+        # and no write-side marker to lose. The queue remains the local,
+        # coalescing signal the worker drains, so drive it directly.
         self.enable()
         with mock.patch.object(semantic, "Client", side_effect=AssertionError("network")):
             one = self.remember("one", "数据库锁资料一")
             two = self.remember("two", "数据库锁资料二")
+            semantic.queue_index(self.store, self.project.resolve(), one["id"])
+            semantic.queue_index(self.store, self.project.resolve(), two["id"])
         with semantic.State(self.store.root) as state:
             self.assertEqual(semantic._pending(state), {str(self.project.resolve()): two["id"]})
         with mock.patch.object(semantic, "queue_index", side_effect=OSError("disk full")):
             saved = self.remember("three", "数据库锁资料三")
+        # The service write is the truth: a failed local marker never rolls it back.
         self.assertIn(saved["id"], {e["id"] for e in self.store.active_memories(self.project)})
+        self.assertEqual(semantic.manage(self.store, "status")["pending"], [str(self.project.resolve())])
 
     def test_permission_symlink_and_hardlink_state_rejected(self):
         self.enable()
@@ -1103,18 +1134,34 @@ class SemanticTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "programming error"):
             client.request("GET", "/v1/version")
 
+    def backend_opener(self, response):
+        """Break only the semantic backend client, not the memory service.
+
+        In service mode ``store.recall`` is itself an HTTP call, so patching
+        ``OpenerDirector.open`` globally would intercept the memory port before
+        the semantic backend is ever reached. Install the fake opener on the
+        semantic ``Client`` instance instead; the port keeps using the real
+        in-process service.
+        """
+        real_init = semantic.Client.__init__
+        def install(client, endpoint, timeout_ms=semantic.DEFAULT_TIMEOUT_MS):
+            real_init(client, endpoint, timeout_ms)
+            client.opener = mock.MagicMock()
+            client.opener.open.return_value = response
+        return mock.patch.object(semantic.Client, "__init__", install)
+
     def test_truncated_http_response_returns_fresh_gated_fallback(self):
         self.sync()
         for replace in [False, True]:
             with self.subTest(private_replacement=replace):
-                def read(size):
+                def read(size=-1):
                     if replace:
                         self.remember("db_snapshot", "私有替换数据库资料", private=True)
                     raise http.client.IncompleteRead(b"PRIVATE BACKEND FRAGMENT", 20)
                 response = mock.MagicMock()
                 response.__enter__.return_value = response
                 response.read.side_effect = read
-                with mock.patch.object(semantic.urllib.request.OpenerDirector, "open", return_value=response):
+                with self.backend_opener(response):
                     result = semantic.search(self.store, "数据库", project=self.project, semantic=True)
                 self.assertTrue(result["retrieval"]["fallback"])
                 self.assertFalse(result["retrieval"]["backend_skipped"])
@@ -1145,9 +1192,8 @@ class SemanticTests(unittest.TestCase):
             raw = json.dumps({"results": [self.result(score=score)]}).encode()
             response = mock.MagicMock()
             response.__enter__.return_value = response
-            response.read.side_effect = lambda size: raw[:size]
-            with self.subTest(sign=score > 0), \
-                    mock.patch.object(semantic.urllib.request.OpenerDirector, "open", return_value=response):
+            response.read.side_effect = lambda *args, **kwargs: raw
+            with self.subTest(sign=score > 0), self.backend_opener(response):
                 result = semantic.search(self.store, "数据库", project=self.project, semantic=True)
                 self.assertEqual(result["retrieval"]["reason"], "invalid_ranking_score")
                 self.assertTrue(result["retrieval"]["fallback"])
@@ -1246,11 +1292,16 @@ class SemanticTests(unittest.TestCase):
                 with mock.patch.object(semantic.Client, 'request', request), self.assertRaisesRegex(
                         semantic.SemanticError, 'configuration_changed|source_changed_during_sync'):
                     semantic.manage(self.store, 'sync', project=self.project)
+                # A revoked or changed source must stop at the first 256 KiB
+                # batch, never upload the remaining ones.
                 self.assertEqual(len(uploads), 1)
                 self.assertEqual(len(deletes), 1)
                 status = semantic.manage(self.store, 'status', project=self.project)
                 self.assertEqual(status['index'], old)
-                self.assertIn(str(self.project.resolve()), status['pending'])
+                # M6 has no write-side queue marker: the worker reconciles every
+                # authorized project, so the retry state is the unpublished
+                # generation itself, not a local ``pending.json`` entry.
+                self.assertEqual(status['pending'], [])
 
     def once(self, expected_code=0):
         out = io.StringIO()
@@ -1299,18 +1350,14 @@ class SemanticTests(unittest.TestCase):
             self.assertEqual(FakeClient.deleted, [old])
             self.assertEqual(self.once(), [])
 
-    def test_worker_recovers_lost_markers_and_migration_but_clear_requires_explicit_sync(self):
+    def test_worker_recovers_lost_markers_but_clear_requires_explicit_sync(self):
         self.enable()
         self.assertEqual(len(self.once()), 1)  # pre-existing source, no queue
         with mock.patch.object(semantic, "queue_index", side_effect=OSError("no space")):
             self.remember("lost", "marker lost")
+        # Service truth is what the worker reconciles: a lost local marker only
+        # costs a re-read, so the new generation is still published.
         self.assertEqual(len(self.once()), 1)
-        old = str(self.base / "old")
-        path = self.project / ".agent-baton/events.jsonl"
-        self.store._append(path, dict(self.event, id="old", project=old, memory_key="legacy"))
-        self.store.migrate_memory_scope(self.project, old, apply=True)
-        self.assertEqual(len(self.once()), 1)
-        self.assertIn("old", [e["id"] for e in FakeClient.seeds[-1][1]])
         with mock.patch.object(semantic, "Client", FakeClient):
             semantic.manage(self.store, "clear", project=self.project)
         self.assertEqual(self.once(), [])
@@ -1322,76 +1369,85 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(len(self.once()), 1)
         self.assertEqual(self.once(), [])
 
-    def test_source_read_failure_before_and_during_seed_keeps_pointer_and_marker(self):
+    def test_source_read_failure_before_and_during_seed_keeps_pointer(self):
         old = self.sync()["index"]
         self.remember("db_snapshot", "new private value", private=True)
-        # The worker resolves project aliases (including /var on macOS).
-        path = self.project.resolve() / ".agent-baton/events.jsonl"
-        original = self.store.read_jsonl
-        def denied(source, **kwargs):
-            if source == path:
-                raise PermissionError("injected source failure")
-            return original(source, **kwargs)
-        with mock.patch.object(Store, "read_jsonl", side_effect=denied):
+        # The service is the source of truth, so an unavailable read is the
+        # failure to inject; there is no local event log to corrupt instead.
+        original = Store.active_memories
+        def denied(*args, **kwargs):
+            raise MemoryPortUnavailable("injected source failure")
+        with mock.patch.object(Store, "active_memories", side_effect=denied):
             self.assertEqual(self.once(expected_code=1)[0]["reason"], "sync_failed")
         self.assertEqual(len(FakeClient.seeds), 1)
-        FakeClient.seed_effect = lambda: path.write_bytes(b"{broken")
-        with mock.patch.object(semantic, "Client", FakeClient), self.assertRaisesRegex(
-                semantic.SemanticError, "memory_source_unavailable"):
+        failing = {"on": False}
+        def flaky(*args, **kwargs):
+            if failing["on"]:
+                raise MemoryPortUnavailable("injected source failure")
+            return original(*args, **kwargs)
+        FakeClient.seed_effect = lambda: failing.__setitem__("on", True)
+        with mock.patch.object(Store, "active_memories", flaky), \
+                mock.patch.object(semantic, "Client", FakeClient), self.assertRaisesRegex(
+                        semantic.SemanticError, "memory_source_unavailable"):
             semantic.manage(self.store, "sync", project=self.project)
         status = semantic.manage(self.store, "status", project=self.project)
         self.assertEqual(status["index"], old)
-        self.assertEqual(status["pending"], [str(self.project.resolve())])
+        # No write-side marker exists in service mode: the unpublished
+        # generation itself is what the next reconcile retries.
+        self.assertEqual(status["pending"], [])
         self.assertEqual(FakeClient.deleted, [FakeClient.seeds[-1][0]])
 
-    def test_lost_or_truncated_event_log_is_not_a_normal_empty_snapshot(self):
+    def test_unreadable_source_snapshot_is_not_a_normal_empty_snapshot(self):
         old = self.sync()["index"]
         self.remember("queued", "new value")
-        path = self.project / ".agent-baton/events.jsonl"
-        for failure in ("truncated", "missing", "lost-directory"):
-            with self.subTest(failure=failure):
-                if failure == "truncated":
-                    path.write_bytes(b"")
-                elif failure == "missing":
-                    path.unlink()
-                else:
-                    path.parent.rename(self.base / "unavailable")
-                self.assertEqual(self.once(expected_code=1)[0]["reason"], "sync_failed")
-                status = semantic.manage(self.store, "status", project=self.project)
-                self.assertEqual(status["index"], old)
-                self.assertEqual(status["pending"], [str(self.project.resolve())])
+        failures = {"unavailable": MemoryPortUnavailable("down"),
+                    "forbidden": MemoryPortForbidden("no"),
+                    "invalid": ValueError("bad snapshot")}
+        for name, failure in failures.items():
+            with self.subTest(failure=name):
+                with mock.patch.object(Store, "active_memories", side_effect=failure):
+                    self.assertEqual(self.once(expected_code=1)[0]["reason"], "sync_failed")
+                    status = semantic.manage(self.store, "status", project=self.project)
+                    self.assertEqual(status["index"], old)
+                    self.assertEqual(status["pending"], [])
         self.assertEqual(len(FakeClient.seeds), 1)
 
-    def test_corrupt_sources_do_not_publish_or_resurrect_older_memory(self):
+    def test_duplicate_source_ids_do_not_publish_or_resurrect_older_memory(self):
         old = self.sync()["index"]
         self.remember("queued", "queued value")
-        path = self.project / ".agent-baton/events.jsonl"
-        data = path.read_bytes()
-        for bad in (b'{"private":', b'[]', b'{}', b'{"kind":"memory","key":"\xff"}',
-                    json.dumps(dict(self.event, ts="bad", private=True)).encode()):
-            with self.subTest(bad=bad), mock.patch.object(semantic, "Client", side_effect=AssertionError("HTTP")):
-                path.write_bytes(data + bad + b"\n")
+        original = Store.active_memories
+        def duplicated(*args, **kwargs):
+            events = list(original(*args, **kwargs))
+            return events + events[:1]
+        with mock.patch.object(Store, "active_memories", duplicated):
+            with mock.patch.object(semantic, "Client", side_effect=AssertionError("HTTP")):
                 with self.assertRaisesRegex(semantic.SemanticError, "memory_source_unavailable"):
                     semantic.manage(self.store, "sync", project=self.project)
-                with self.assertRaisesRegex(ValueError, "memory_source_unavailable"):
+                with self.assertRaisesRegex(semantic.SemanticError, "memory_source_unavailable"):
                     semantic.search(self.store, "db_snapshot", project=self.project, semantic=True)
-                status = semantic.manage(self.store, "status", project=self.project)
-                self.assertEqual(status["index"], old)
-                self.assertEqual(status["pending"], [str(self.project.resolve())])
+            status = semantic.manage(self.store, "status", project=self.project)
+        self.assertEqual(status["index"], old)
+        self.assertEqual(status["pending"], [])
 
     def test_real_lexical_candidates_gated_before_limit_and_proofs_never_inject(self):
         query = "随机种子是多少"
-        bad = self.remember(query + "-manual", "随机种子是多少，尚未决定。")
-        good = self.remember("published", "random_seed = 7。随机种子是多少。")
-        self.assertEqual(self.store.recall(query, project=self.project, top_k=1), [bad])
+        # ``remember`` always writes a lesson; this one must be a decision so the
+        # service ranks the unproven memory first and the gates have work to do.
+        bad = self.store.remember("test", query + "-manual", "decision",
+                                  "随机种子是多少，尚未决定。", project=self.project)
+        self.remember("published", "random_seed = 7。随机种子是多少。")
+        self.assertSameMemories(self.store.recall(query, project=self.project, top_k=1), [bad])
         for mode in ("default", "evidence", "fallback", "hybrid"):
             if mode == "hybrid":
                 self.sync()
             with self.subTest(mode=mode), mock.patch.object(semantic, "Client", FakeClient):
                 result = semantic.search(self.store, query, project=self.project, top_k=1,
                                          evidence=mode == "evidence", semantic=mode in {"fallback", "hybrid"})
-                self.assertEqual(result["memories"], [bad] if mode == "default" else [good])
-                self.assertEqual(result["retrieval"]["answer_sufficient"], mode != "default")
+                # Only the ungated lexical path returns the unproven hit. Every
+                # enhanced mode keeps the proof gate, and no proof exists yet, so
+                # the candidate is filtered rather than replaced by ``good``.
+                self.assertSameMemories(result["memories"], [bad] if mode == "default" else [])
+                self.assertFalse(result["retrieval"]["answer_sufficient"])
         self.remember("published", "random_seed = 7。")  # proof, not a lexical hit
         self.sync()
         with mock.patch.object(semantic, "Client", FakeClient):

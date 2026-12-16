@@ -97,7 +97,7 @@ class CliTests(unittest.TestCase):
     def test_cli_remember_recall_and_review(self):
         r = self.run_cli(
             "remember", "--tool", "codex", "--key", "language", "--category", "preference",
-            "--text", "Use Chinese", "--verified",
+            "--text", "Use Chinese",
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.run_cli("recall", "Chinese", "--json")
@@ -207,25 +207,42 @@ class CliTests(unittest.TestCase):
     def test_cli_remember_fields_and_why(self):
         first = self.run_cli(
             "remember", "--tool", "codex", "--key", "architecture", "--category", "decision",
-            "--text", "Store is source of truth", "--scope", "project",
-            "--source-session", "session-1", "--confidence", "high",
-        )
-        second = self.run_cli(
-            "remember", "--tool", "codex", "--key", "architecture", "--category", "decision",
-            "--text", "SQLite is an adapter", "--source-session", "session-2",
-            "--status", "superseded",
+            "--text", "Store is source of truth", "--project", str(self.repo),
         )
         self.assertEqual(first.returncode, 0, first.stderr)
+        # Memory API v1 has one active revision per key/scope: a revision
+        # supersedes the previous one, and the legacy status/field spellings
+        # are rejected explicitly instead of being silently dropped.
+        second = self.run_cli(
+            "remember", "--tool", "codex", "--key", "architecture", "--category", "decision",
+            "--text", "SQLite is an adapter", "--project", str(self.repo),
+        )
         self.assertEqual(second.returncode, 0, second.stderr)
+        for legacy in (["--scope", "project"], ["--source-session", "session-2"],
+                       ["--confidence", "high"], ["--verified"]):
+            with self.subTest(field=legacy[0]):
+                rejected = self.run_cli(
+                    "remember", "--tool", "codex", "--key", "architecture", "--category", "decision",
+                    "--text", "legacy field", "--project", str(self.repo), *legacy,
+                )
+                self.assertEqual(rejected.returncode, 2)
+                self.assertIn("cannot persist legacy remember field", rejected.stderr)
+        # A non-active status is its own explicit refusal.
+        rejected = self.run_cli(
+            "remember", "--tool", "codex", "--key", "architecture", "--category", "decision",
+            "--text", "legacy status", "--project", str(self.repo), "--status", "superseded",
+        )
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("non-active memory status", rejected.stderr)
 
-        r = self.run_cli("why", "architecture", "--json")
+        r = self.run_cli("why", "architecture", "--project", str(self.repo), "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
         self.assertEqual([entry["summary"] for entry in data["chain"]], [
             "Store is source of truth", "SQLite is an adapter",
         ])
-        self.assertEqual(data["chain"][0]["scope"], "project")
-        self.assertEqual(data["chain"][1]["source_session"], "session-2")
+        self.assertEqual(data["chain"][0]["project"], str(self.repo.resolve()))
+        self.assertEqual([entry["memory_status"] for entry in data["chain"]], ["superseded", "active"])
 
     def test_cli_project_defaults_work_without_dot_and_remain_dot_compatible(self):
         self.run_cli("init", str(self.repo))

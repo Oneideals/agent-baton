@@ -202,14 +202,30 @@ if root:
                 pass
 
     try:
+        recall_env = dict(os.environ)
+        recall_env["BATON_MEMORY_CONTEXT_TIMEOUT_MS"] = "200"
+        recall_env["BATON_MEMORY_TIMEOUT_MS"] = "200"
+        recall_env["BATON_MEMORY_RETRIES"] = "0"
         rc_r = subprocess.run(
             [baton_bin, "recall", "--project", root, "--limit", "8"],
             capture_output=True, text=True, errors="replace", timeout=5,
+            env=recall_env,
         )
-        if rc_r.stdout.strip():
-            recall_part = "[活跃记忆:全局 + 本项目]\n" + rc_r.stdout.strip() + "\n"
+        text_out = rc_r.stdout.strip()
+        if rc_r.returncode == 0 and text_out and text_out != "no matching memory":
+            recall_part = "[活跃记忆:全局 + 本项目]\n" + text_out + "\n"
+        elif rc_r.returncode == 0:
+            recall_part = "[活跃记忆:全局 + 本项目]\n无匹配的公开活跃记忆（无命中，不代表不存在）。\n"
+        else:
+            err = (rc_r.stderr or "").lower()
+            if "timeout" in err or "timed out" in err:
+                recall_part = "[活跃记忆暂不可用:请求超时] 未在短时限内取得快照，不阻塞会话，不自动写入。\n"
+            elif "not configured" in err:
+                recall_part = "[活跃记忆缺失或未配置] 未读取到快照，不代表没有记忆；请显式 recall 核对，不自动写入。\n"
+            else:
+                recall_part = "[活跃记忆暂不可用] 未读取到快照，不代表没有记忆；请显式 recall 核对。\n"
     except Exception:
-        pass
+        recall_part = "[活跃记忆暂不可用] 启动上下文读取异常，不阻塞会话，不自动写入。\n"
 
     rule = (
         f"本会话若修改文件:动手前 `baton start --project <root> --tool {tool_arg} --session <id> --summary <任务> --file <path>` 登记租约;"
@@ -224,14 +240,30 @@ if root:
 else:
     priority_parts.append(f"当前不在 Git 项目内 (cwd: {cwd})\n")
     try:
+        recall_env = dict(os.environ)
+        recall_env["BATON_MEMORY_CONTEXT_TIMEOUT_MS"] = "200"
+        recall_env["BATON_MEMORY_TIMEOUT_MS"] = "200"
+        recall_env["BATON_MEMORY_RETRIES"] = "0"
         rc_r = subprocess.run(
             [baton_bin, "recall", "--limit", "8"],
             capture_output=True, text=True, errors="replace", timeout=5,
+            env=recall_env,
         )
-        if rc_r.stdout.strip():
-            recall_part = "[活跃全局记忆]\n" + rc_r.stdout.strip() + "\n"
+        text_out = rc_r.stdout.strip()
+        if rc_r.returncode == 0 and text_out and text_out != "no matching memory":
+            recall_part = "[活跃全局记忆]\n" + text_out + "\n"
+        elif rc_r.returncode == 0:
+            recall_part = "[活跃全局记忆]\n无匹配的公开活跃记忆（无命中，不代表不存在）。\n"
+        else:
+            err = (rc_r.stderr or "").lower()
+            if "timeout" in err or "timed out" in err:
+                recall_part = "[活跃记忆暂不可用:请求超时] 未在短时限内取得快照，不阻塞会话，不自动写入。\n"
+            elif "not configured" in err:
+                recall_part = "[活跃记忆缺失或未配置] 未读取到快照，不代表没有记忆；请显式 recall 核对，不自动写入。\n"
+            else:
+                recall_part = "[活跃记忆暂不可用] 未读取到快照，不代表没有记忆；请显式 recall 核对。\n"
     except Exception:
-        pass
+        recall_part = "[活跃记忆暂不可用] 启动上下文读取异常，不阻塞会话，不自动写入。\n"
     rule = f"本会话若修改任何文件:因不在 Git 项目内,不走租约,但必须记录 `baton workbench --tool {tool_arg} --file <绝对路径> --summary <改了什么/为什么>`。"
 
 priority_text = "\n".join(priority_parts)

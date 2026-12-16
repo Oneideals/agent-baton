@@ -28,6 +28,7 @@ import uuid
 
 from baton_memory_evidence import check as check_evidence
 from baton_memory_topic import check as check_topic
+from baton_memory_port import MemoryPortError, service_mode
 
 MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_TIMEOUT_MS = 750
@@ -357,7 +358,9 @@ def _sources(store, project, category=None, include_private=False):
     scope = str(project) if project is not None else None
     try:
         events = store.active_memories(project=project, include_private=include_private, strict=True)
-    except (OSError, ValueError) as exc:
+    except (MemoryPortError, OSError, ValueError) as exc:
+        # Service mode has no partial local truth to fall back to: an
+        # unavailable or forbidden read must never look like an empty index.
         raise SemanticError("memory_source_unavailable") from exc
     eligible = {}
     for event in events:
@@ -379,9 +382,11 @@ def _project_snapshot(snapshot, project):
 
 def _project_sources(store, project, *, require_history=False):
     sources = _project_snapshot(_sources(store, project), project)
-    if require_history and not sources:
+    if require_history and not sources and not service_mode():
         # A never-used Git root can lack a log. A previously populated one
-        # needs a readable history even when every memory has expired.
+        # needs a readable history even when every memory has expired. Service
+        # mode has no such log: its strict snapshot is the complete truth, so a
+        # previously indexed project that expires everything is a real empty set.
         try:
             (project / ".agent-baton" / "events.jsonl").lstat()
         except OSError as exc:

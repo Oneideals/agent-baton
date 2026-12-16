@@ -288,6 +288,16 @@ def enhanced_recall(store, project, query, client, banks, projects, limit=5,
 
 
 def make_fixture(directory, dataset):
+    """Seed the dataset through the memory service, preserving its intent.
+
+    Memory API v1 keeps one active revision per key/scope, so the dataset's
+    legacy spellings map as: a repeated key revises the earlier value (the
+    later one wins), and a ``superseded`` entry with no replacement is written
+    and then revoked so it is absent from active reads.  ``verified`` and
+    ``confidence`` are legacy fields the API rejects and this PoC never reads.
+    """
+    from baton_memory_port import make_port
+
     store = Store(directory / "store")
     projects = {}
     for name in sorted({m["project"] for m in dataset["memories"]} - {"global"}):
@@ -295,11 +305,21 @@ def make_fixture(directory, dataset):
         path.mkdir()
         subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True)
         projects[name] = path.resolve()
-    for memory in dataset["memories"]:
-        store.remember(tool="poc", key=memory["key"], category="lesson", text=memory["text"],
-                       project=projects.get(memory["project"]), verified=True, confidence="high",
-                       status=memory.get("status", "active"), private=memory.get("private", False),
-                       expires_at=memory.get("expires_at"))
+    port = make_port(store)
+    keys = [(m["project"], m["key"]) for m in dataset["memories"]]
+    for index, memory in enumerate(dataset["memories"]):
+        project = projects.get(memory["project"])
+        event = store.remember(tool="poc", key=memory["key"], category="lesson", text=memory["text"],
+                               project=project, private=memory.get("private", False),
+                               expires_at=memory.get("expires_at"))
+        retired = memory.get("status") == "superseded" and (memory["project"], memory["key"]) not in keys[index + 1:]
+        if retired:
+            response = port.client.revoke_memory(
+                event["memory_id"],
+                {"expected_revision": event["revision"], "reason": "poc fixture: superseded with no replacement"},
+                idempotency_key="poc_" + uuid.uuid4().hex,
+            )
+            port._raise_for_response(response, operation="poc_revoke")
     return store, projects
 
 

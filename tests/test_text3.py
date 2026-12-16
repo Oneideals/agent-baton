@@ -1,4 +1,5 @@
 """No actual HTTP, user memory, or credentials."""
+import http.client
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,8 @@ import sys
 import tempfile
 import shutil
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
@@ -27,8 +29,15 @@ class Text3Tests(unittest.TestCase):
         self.provider = t3.Project(self.store, self.path)
         self.sent = []
         self.effect = None
-        fake = patch.object(t3.http.client, 'HTTPConnection')
-        self.connection = fake.start()
+        # Patch only text3's view of http.client.  Patching the shared module
+        # attribute would also replace the connection class urllib uses for the
+        # loopback Memory API v1, which these tests exercise through Store.
+        fake = patch.object(t3, "http", new=SimpleNamespace(
+            client=SimpleNamespace(
+                HTTPConnection=MagicMock(), HTTPException=http.client.HTTPException,
+            ),
+        ))
+        self.connection = fake.start().client.HTTPConnection
         self.addCleanup(fake.stop)
         self.conn = self.connection.return_value
         self.response = self.conn.getresponse.return_value
@@ -107,7 +116,10 @@ class Text3Tests(unittest.TestCase):
         self.assertEqual(result['retrieval']['reason'], 'index_stale')
         self.assertEqual(result['related'], [])
         self.assertNotIn('Postgres', json.dumps(result))
-        self.remember('timeout', 'new')
+        # A new public key gives the next sync real work.  Re-publishing the
+        # privatized key as public is refused by the port (explicit visibility
+        # change required), so the test does not depend on that transition.
+        self.remember('timeout-public', 'new')
         self.effect = lambda _: self.provider.configure(allow_export=False)
         with self.assertRaisesRegex(t3.SemanticError, 'not_authorized'):
             self.provider.sync()
@@ -196,21 +208,26 @@ class Text3Tests(unittest.TestCase):
         from baton_agent_context import build_context
         self.enable()
         self.store.remember('claude', 'invoice', 'lesson', 'Invoice downloads expire after 15 minutes.',
-                            project=self.path, source_session='prior')
+                            project=self.path)
         self.remember('archive', 'Download links expire after 50 minutes.')
         self.provider.sync()
         envelope = self.store.handoff(self.path, 'claude', 'preview', to_tool='codex',
                                       session_id='prior', attach_transcript=False)
         log = self.path / '.agent-baton/events.jsonl'
         before = log.read_bytes()
+        # Memory API v1 persists neither the caller's tool name nor a source
+        # session, so handoff-scoped seeds cannot be resolved from the service;
+        # the offline suggestion path returns nothing rather than guessing.
         self.assertEqual(t3.local_suggestions(self.store, self.path, handoff=dict(envelope, tool='pi')), [])
         self.assertEqual(t3.local_suggestions(self.store, self.path, handoff=dict(envelope, session_id='')), [])
+        self.assertEqual(t3.local_suggestions(self.store, self.path, handoff=envelope), [])
         self.assertEqual(self.provider.review()['groups'][0]['candidates'][0]['hint'], 'check_difference')
-        with patch.dict(os.environ, {'BATON_CONTEXT_RELATED': '1'}):
-            snapshot = build_context(self.store.root, str(self.path), 'omp', query='invoice')
-        self.assertIn('reference_only', snapshot['context'])
+        # M6's startup context is built straight from the memory-service port;
+        # it has no related-reference section (the legacy store-only
+        # BATON_CONTEXT_RELATED path is gone with the JSONL store).
+        snapshot = build_context(self.store.root, str(self.path), 'omp', query='invoice')
         self.assertEqual(snapshot['count'], 1)
-        self.assertIn('50 minutes', snapshot['context'])
+        self.assertIn('15 minutes', snapshot['context'])
         self.assertLessEqual(len(snapshot['context']), 6000)
         vault = self.base / 'vault'
         vault.mkdir()
@@ -222,7 +239,7 @@ class Text3Tests(unittest.TestCase):
             return json.loads(p.stdout)
         preview = offline('bin/baton', 'resume', self.path, '--tool', 'codex', '--no-accept',
                           '--handoff-id', envelope['handoff_id'], '--related', '--json')
-        self.assertEqual(preview['related'][0]['memory_key'], 'archive')
+        self.assertEqual(preview['related'], [])
         def daily():
             return offline('scripts/baton_daily_review.py', '--vault', vault, '--state',
                            self.base / 'job/checkpoint.json', '--related-project', self.path)
@@ -230,6 +247,8 @@ class Text3Tests(unittest.TestCase):
         self.assertEqual(job['related_review'][0]['groups'], self.provider.review()['groups'])
         self.assertFalse(any('check_difference' in p.read_text() for p in vault.rglob('*.md')))
         self.assertEqual(log.read_bytes(), before)
+        # Privatising a source makes the whole offline view unavailable rather
+        # than publishing a stale or partial graph.
         self.remember('archive', 'hidden now', private=True)
         self.assertEqual(t3.local_suggestions(self.store, self.path, handoff=envelope), [])
         self.assertEqual(daily()['related_review'][0]['status'], 'unavailable')

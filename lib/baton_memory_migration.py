@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import os
 import pathlib
+import re
 import stat
 import uuid
 
 NAME = "memory-scopes.json"
 MAX_METADATA = 256 * 1024
+SCOPE_ID_RE = re.compile(r"proj_[0-9a-f]{24}\Z")
 
 
 def _scope(value):
@@ -81,6 +84,9 @@ def _validate_metadata(data, host, project):
             or not isinstance(data.get("old_projects"), list)
             or len(data["old_projects"]) > 1024):
         raise ValueError("invalid or wrong-host memory scope metadata")
+    scope_id = data.get("scope_id")
+    if scope_id is not None and (not isinstance(scope_id, str) or not SCOPE_ID_RE.fullmatch(scope_id)):
+        raise ValueError("invalid memory scope id metadata")
     old = data["old_projects"]
     for scope in old:
         _scope(scope)
@@ -151,6 +157,7 @@ def project_events(store, project, *, strict=False):
 
 
 def problems(store, project):
+    from baton_memory_port import service_mode
     path = project / ".agent-baton" / "events.jsonl"
     if not path.exists() and not os.path.lexists(path.parent / NAME):
         return []
@@ -160,7 +167,11 @@ def problems(store, project):
         try:
             with _directory(project) as fd:
                 aliases = set(_metadata(fd, project)["old_projects"])
-                _read(fd, "events.jsonl", errors="replace")
+                if not service_mode():
+                    # A service project keeps its memory truth in the service and
+                    # need not have a legacy event log; requiring one would report
+                    # every healthy project as broken.
+                    _read(fd, "events.jsonl", errors="replace")
         except (OSError, ValueError) as exc:
             errors.append(f"invalid memory scope metadata: {project}: {exc}")
     scopes = {e.get("project") for e in store.read_jsonl(path)
@@ -168,6 +179,41 @@ def problems(store, project):
     for scope in sorted(scopes - aliases - {str(project)}):
         errors.append(f"unmapped memory scope: {project}: {scope}; use migrate-memory --from explicitly")
     return errors
+
+
+def warnings(store, project):
+    """Advisory diagnostics that must never make doctor exit non-zero.
+
+    A moved project keeps an alias in ``memory-scopes.json``, but production
+    grants are built from the *current* project scope ids, so the alias is
+    normally not authorized.  Reads skip it (correctly), which means the old
+    scope's memory stops appearing without an error.  That is the steady
+    state, not a fault: doctor's non-zero exit is treated as a failure by the
+    launchd job, so this is reported as a warning instead.
+    """
+    path = project / ".agent-baton" / NAME
+    if not os.path.lexists(path):
+        return []
+    notes = []
+    try:
+        aliases = project_aliases(project)
+    except (OSError, ValueError):
+        return []  # `problems()` already reports unusable metadata.
+    if not aliases:
+        return []
+    try:
+        from baton_memory_port import make_port
+        port = make_port(store, context=False)
+    except Exception:
+        return []  # Service not configured or unreachable; nothing to compare.
+    if port.allowed_scope_ids is None:
+        return []
+    for alias in sorted(aliases):
+        scope_id = project_scope_id(pathlib.Path(alias))
+        if scope_id not in port.allowed_scope_ids:
+            notes.append(f"unauthorized memory scope alias: {project}: {alias} ({scope_id}); "
+                         "reads skip it until the identity is granted the scope")
+    return notes
 
 
 def _write(fd, data):
@@ -202,8 +248,93 @@ def _write(fd, data):
             pass
 
 
+def _derived_scope_id(project):
+    return "proj_" + hashlib.sha256(str(project).encode("utf-8")).hexdigest()[:24]
+
+
+def project_scope_id(project):
+    """Return the stable project scope id without creating or modifying state.
+
+    Existing metadata must be valid and host-bound.  A project without metadata
+    receives a deterministic fallback id; remember() persists it after the first
+    successful service write so later moves keep the same identity.
+    """
+    project = pathlib.Path(project).expanduser().resolve()
+    try:
+        with _directory(project) as fd:
+            data = _metadata(fd, project)
+    except FileNotFoundError:
+        return _derived_scope_id(project)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return _derived_scope_id(project)
+        raise ValueError("memory scope metadata is unavailable") from exc
+    return data.get("scope_id") or _derived_scope_id(project)
+
+
+def bind_project_scope_id(project, scope_id=None):
+    """Persist the stable scope id for a project after a successful service write."""
+    project = pathlib.Path(project).expanduser().resolve()
+    scope_id = scope_id or project_scope_id(project)
+    if not isinstance(scope_id, str) or not SCOPE_ID_RE.fullmatch(scope_id):
+        raise ValueError("invalid memory scope id")
+    state_dir = project / ".agent-baton"
+    if not state_dir.exists():
+        if state_dir.is_symlink():
+            raise ValueError("unsafe memory scope directory")
+        state_dir.mkdir(mode=0o700)
+    with _directory(project) as fd:
+        try:
+            data = _metadata(fd, project)
+        except FileNotFoundError:
+            data = {"version": 1, "project": str(project), "old_projects": []}
+        existing = data.get("scope_id")
+        if existing is not None and existing != scope_id:
+            raise ValueError("conflicting memory scope id metadata")
+        if existing == scope_id:
+            return project / ".agent-baton" / NAME
+        data = dict(data, scope_id=scope_id)
+        _write(fd, data)
+    return project / ".agent-baton" / NAME
+
+
+def _service_memories(store, scope_id):
+    """Memories for one project scope; the service is the memory truth.
+
+    Addressed by scope id so a path that no longer exists (the old host of a
+    moved project) can still be inspected without recreating it.  Private
+    memories count: the preview reports what identity the scope holds, not what
+    an unprivileged read would return.
+    """
+    from baton_memory_port import make_port
+    port = make_port(store)
+    scope = {"tenant_id": port.tenant_id, "scope_id": scope_id, "scope_type": "project"}
+    port._require_authorized([scope])
+    return port._snapshot_raw([scope], include_private=True)
+
+
+def project_aliases(project):
+    """Validated old-scope aliases for a project; raises on unsafe metadata.
+
+    Reads are host-bound: metadata recorded for another host, a reappeared or
+    retargeted source, or an unsafe file raises instead of quietly widening the
+    project's identity.
+    """
+    project = pathlib.Path(project).expanduser().resolve()
+    try:
+        with _directory(project) as fd:
+            return list(_metadata(fd, project)["old_projects"])
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return []
+        raise ValueError("memory scope metadata is unavailable") from exc
+
+
 def migrate(store, project, old, apply=False):
     from baton_core import atomic_write, fcntl, locked, now_utc
+    from baton_memory_port import service_mode
     project = store.project_root(project)
     old = _scope(old)
     if old == str(project) or _source_conflicts(old, project):
@@ -225,22 +356,52 @@ def migrate(store, project, old, apply=False):
             previous_project = data["project"]
             rehosting = previous_project != str(project)
             reset_aliases = sorted(data["old_projects"]) if rehosting else []
+            # The stored scope id is the project's memory identity and survives a
+            # move: the service memories were written under it and must stay
+            # reachable from the new host.
+            stable_scope_id = data.get("scope_id") or _derived_scope_id(previous_project)
+            if old == previous_project:
+                source_scope_id = stable_scope_id
+            else:
+                source_scope_id = project_scope_id(pathlib.Path(old))
+            data = dict(data, scope_id=stable_scope_id)
             if rehosting:
                 # This is only an in-memory plan until all checks pass and apply
                 # publishes it. Prior aliases confer no identity on the new host.
                 data = dict(data, project=str(project), old_projects=[])
-            events = _events(_read(fd, "events.jsonl", errors="replace"))
+            try:
+                events = _events(_read(fd, "events.jsonl", errors="replace"))
+            except FileNotFoundError:
+                if not service_mode():
+                    raise
+                # Service mode may have no legacy event log at all.
+                events = []
             if any("_malformed" in e for e in events):
                 raise ValueError("malformed events; refusing memory scope migration")
             memories = [e for e in events if e.get("kind") == "memory"]
             selected = [e for e in memories if e.get("project") == old]
-            if not selected:
+            if service_mode():
+                # Service mode keeps memory truth in the service, addressed by
+                # scope id. The old host need not (and after a move cannot) have
+                # a legacy event log, so the source is the old scope itself.
+                selected = _service_memories(store, source_scope_id)
+                if not selected:
+                    raise ValueError("source memory scope is not present in the memory service")
+                # The current host is the same scope whenever the source is the
+                # recorded host, so it contributes no *other* identity to compare.
+                current = ([] if source_scope_id == stable_scope_id
+                           else _service_memories(store, stable_scope_id))
+            elif not selected:
                 raise ValueError("source memory scope is not present in target event file")
             for other in store.registered_projects():
                 if other.resolve() == project:
                     continue
-                if any(e.get("kind") == "memory" and e.get("project") == old
-                       for e in store.read_jsonl(other / ".agent-baton" / "events.jsonl")):
+                if not service_mode() and any(
+                        e.get("kind") == "memory" and e.get("project") == old
+                        for e in store.read_jsonl(other / ".agent-baton" / "events.jsonl")):
+                    # Service memories are addressed by scope id, never by
+                    # another project's event log, so only legacy logs can
+                    # duplicate a scope that way.
                     raise ValueError("ambiguous memory scope also present in another project")
                 if os.path.lexists(other / ".agent-baton" / NAME):
                     try:
@@ -251,11 +412,18 @@ def migrate(store, project, old, apply=False):
                     if old in other_data["old_projects"]:
                         raise ValueError("memory scope is already owned by another project")
             source_keys = {e.get("memory_key") for e in selected}
-            current_keys = {e.get("memory_key") for e in memories
-                            if e.get("project") in ({str(project), *data["old_projects"]} - {old})}
+            if service_mode():
+                # ``project`` is resolved through the scope map, which cannot
+                # know a host path that no longer exists; the two groups above
+                # are already the source and the currently accepted identities.
+                current_keys = {e.get("memory_key") for e in current}
+            else:
+                current_keys = {e.get("memory_key") for e in memories
+                                if e.get("project") in ({str(project), *data["old_projects"]} - {old})}
             already = old in data["old_projects"]
             report = {"project": str(project), "from": old, "source_events": len(selected),
                       "source_keys": len(source_keys), "shared_keys": len(source_keys & current_keys),
+                      "scope_id": stable_scope_id,
                       "applied": bool(apply), "already_mapped": already,
                       "rehosting": rehosting, "previous_project": previous_project,
                       "aliases_reset": reset_aliases,

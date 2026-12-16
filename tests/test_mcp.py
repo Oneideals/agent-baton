@@ -248,10 +248,14 @@ class McpSurfaceTests(unittest.TestCase):
         self.assertEqual(json.loads(res_prev["result"]["content"][0]["text"])["status"], "pending_preview")
 
         # Added MCP tools: why, timeline, checkpoints, doctor + owner private resource channel
-        self.store.remember("codex", "mcp-why-k", "decision", "v1", project=self.project, status="superseded", superseded_by="mcp-why-k2")
-        r_why = bm.handle_request({"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "why", "arguments": {"key": "mcp-why-k"}}}, self.store)
+        # Memory API v1 supersedes through a revision, not a legacy status field.
+        self.store.remember("codex", "mcp-why-k", "decision", "v1", project=self.project)
+        self.store.remember("codex", "mcp-why-k", "decision", "v2", project=self.project)
+        r_why = bm.handle_request({"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "why", "arguments": {"key": "mcp-why-k", "project": str(self.project)}}}, self.store)
         self.assertFalse(r_why["result"]["isError"])
-        self.assertEqual(json.loads(r_why["result"]["content"][0]["text"])["chain"][0]["superseded_by"], "mcp-why-k2")
+        chain = json.loads(r_why["result"]["content"][0]["text"])["chain"]
+        self.assertEqual([entry["summary"] for entry in chain], ["v1", "v2"])
+        self.assertEqual([entry["memory_status"] for entry in chain], ["superseded", "active"])
         r_tl = bm.handle_request({"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "timeline", "arguments": {"project": str(self.project)}}}, self.store)
         self.assertFalse(r_tl["result"]["isError"])
         r_doc = bm.handle_request({"jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": {"name": "doctor", "arguments": {}}}, self.store)

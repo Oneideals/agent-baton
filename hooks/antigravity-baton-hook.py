@@ -49,6 +49,14 @@ def _find_baton() -> str:
     return ""
 
 
+def _recall_env() -> Dict[str, str]:
+    """Startup recall must not stall a pre-invocation hook on a slow service."""
+    env = dict(os.environ)
+    env["BATON_MEMORY_TIMEOUT_MS"] = "200"
+    env["BATON_MEMORY_RETRIES"] = "0"
+    return env
+
+
 def _normalize_ws_path(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
@@ -353,6 +361,7 @@ def main() -> None:
             recall_res = subprocess.run(
                 [baton_bin, "recall", "--project", root, "--limit", "8"],
                 capture_output=True, text=True, errors="replace", timeout=6,
+                env=_recall_env(),
             )
             if recall_res.stdout.strip():
                 recall_part = "[活跃记忆: 全局 + 本项目]\n" + recall_res.stdout.strip() + "\n"
@@ -377,6 +386,7 @@ def main() -> None:
             recall_res = subprocess.run(
                 [baton_bin, "recall", "--limit", "8"],
                 capture_output=True, text=True, errors="replace", timeout=6,
+                env=_recall_env(),
             )
             if recall_res.stdout.strip():
                 recall_part = "[活跃全局记忆]\n" + recall_res.stdout.strip() + "\n"

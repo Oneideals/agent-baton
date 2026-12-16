@@ -1666,7 +1666,11 @@ def main(argv: List[str] = None) -> int:
                 events = st.read_jsonl(proj / ".agent-baton" / "events.jsonl")
             else:
                 events = st.read_jsonl(st.workbench_path)
-            events = [e for e in events if "_malformed" not in e and (not args.kind or e.get("kind") == args.kind)]
+            # M5a service mode: memory truth lives in Memory Service; do not
+            # expose residual local JSONL memory events through the BATON log.
+            events = [e for e in events if "_malformed" not in e
+                      and e.get("kind") != "memory"
+                      and (not args.kind or e.get("kind") == args.kind)]
             events = events[-args.limit:][::-1] if args.limit > 0 else events[::-1]
             if args.json:
                 print(json.dumps(events, ensure_ascii=False, indent=2))
@@ -1730,7 +1734,7 @@ def main(argv: List[str] = None) -> int:
                 return 0
             problems = st.doctor()
             fixed = []
-            warnings = []
+            warnings = list(st.doctor_warnings())
             if args.fix:
                 fixed = st.doctor_fix(pathlib.Path("."), source_root=HERE.parent, warnings=warnings)
                 problems = st.doctor()

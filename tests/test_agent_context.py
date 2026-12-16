@@ -12,6 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import baton_agent_context as context
+import baton_memory_port as memory_port
 from baton_core import Store
 
 spec = importlib.util.spec_from_file_location("context_installer", ROOT / "scripts" / "install_agent_context.py")
@@ -62,34 +63,44 @@ class AgentContextTests(unittest.TestCase):
         self.assertFalse(result["model_writeback"])
 
     def test_source_failures_are_unavailable_not_partial_or_empty_success(self):
-        self.store.remember("codex", "global-fact", "preference", "RETIRED", private=True)
-        self.store.archive(retain=1)
-        archived = next((self.root / "archive").iterdir())
-        project = self.repo / ".agent-baton/events.jsonl"
-        original = Store.read_jsonl
-        for source in (archived, self.store.workbench_path, project):
-            def denied(store, path, **kwargs):
-                if path == source:
-                    raise PermissionError("read failed")
-                return original(store, path, **kwargs)
-            with self.subTest(path=source), mock.patch.object(Store, "read_jsonl", denied):
-                self.assertEqual(self.snapshot(), context.unavailable("pi"))
-                self.assertEqual(self.store.recall(project=self.repo), [])
-        with project.open("ab") as stream:
-            stream.write(b'{"private":true')
-        self.assertEqual(self.snapshot(), context.unavailable("pi"))
-        self.assertEqual(json.loads(self.cli("{}").stdout)["status"], "unavailable")
+        # Memory truth is the service: a failing read must be reported, never
+        # softened into a confident "nothing matched".
+        failures = [(memory_port.MemoryPortTimeout("slow"), "timeout"),
+                    (memory_port.MemoryPortUnavailable("down"), "unavailable"),
+                    (memory_port.MemoryPortError("bad response"), "unavailable")]
+        for failure, status in failures:
+            with self.subTest(failure=type(failure).__name__), \
+                 mock.patch.object(memory_port, "make_port", side_effect=failure):
+                result = self.snapshot()
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["count"], 0)
+                self.assertNotIn("PROJECT_FACT", result["context"])
+        # The CLI is fail-open too: an unreachable service yields unavailable.
+        result = self.cli(json.dumps({"cwd": str(self.repo)}), extra={
+            "BATON_MEMORY_URL": "http://127.0.0.1:1", "BATON_MEMORY_CONTEXT_TIMEOUT_MS": "50"})
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["status"], "unavailable")
 
     def test_invalid_alias_does_not_revive_current_path_public_revision(self):
         path = self.repo / ".agent-baton/events.jsonl"
-        event = self.store.read_jsonl(path)[0]
         old = str(self.home / "old")
-        self.store._append(path, dict(event, id="private", private=True, project=old))
+        (self.home / "old").mkdir()
+        subprocess.run(["git", "init", "-q", old], check=True)
+        self.store.remember("codex", "project-fact", "project", "OLD_PRIVATE", project=Path(old),
+                            private=True)
+        shutil.rmtree(old)
         self.store.migrate_memory_scope(self.repo, old, apply=True)
-        self.assertNotIn("PROJECT_FACT", self.snapshot()["context"])
+        # The alias scope holds a private revision for the same key; the public
+        # read still shows the current host's own public value exactly once.
+        rows = [json.loads(line) for line in self.snapshot()["context"].splitlines()[1:]]
+        matched = [r for r in rows if r.get("key") == "project-fact"]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["text"], "PROJECT_FACT")
         (path.parent / "memory-scopes.json").write_text("{broken")
         self.assertEqual(self.snapshot(), context.unavailable("pi"))
-        self.assertNotIn(event, self.store.recall(project=self.repo))
+        # Corrupt scope metadata fails closed on the read path too.
+        with self.assertRaises(ValueError):
+            self.store.recall(project=self.repo)
 
     def test_non_git_scope_is_global_only(self):
         result = context.build_context(self.root, str(self.home), "omp")
@@ -114,10 +125,14 @@ class AgentContextTests(unittest.TestCase):
     def test_expired_and_superseded_memories_are_not_injected(self):
         self.store.remember("codex", "expired", "project", "EXPIRED_SENTINEL", project=self.repo,
                             expires_at="2000-01-01T00:00:00+00:00")
-        self.store.remember("codex", "superseded", "project", "SUPERSEDED_SENTINEL", status="superseded")
+        # A newer revision supersedes the old value instead of writing a
+        # non-active status, which Memory API v1 rejects.
+        self.store.remember("codex", "superseded", "project", "SUPERSEDED_SENTINEL", project=self.repo)
+        self.store.remember("codex", "superseded", "project", "CURRENT_SENTINEL", project=self.repo)
         text = self.snapshot()["context"]
         for sentinel in ["EXPIRED_SENTINEL", "SUPERSEDED_SENTINEL"]:
             self.assertNotIn(sentinel, text)
+        self.assertIn("CURRENT_SENTINEL", text)
 
     def test_query_has_no_unrelated_fallback(self):
         result = self.snapshot(query="does-not-exist")
