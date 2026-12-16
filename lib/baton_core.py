@@ -6877,11 +6877,8 @@ class Store:
             return "full"
         if req != "auto":
             raise ValueError(f"unsupported commit tier {requested_tier!r}; use auto, compact, or full")
-        prefix_part = header_line.split(":", 1)[0]
         if (
-            commit_type.lower() in FULL_COMMIT_TYPES
-            or "!" in prefix_part
-            or TIER2_SUBJECT_TAG_RE.search(header_line)
+            TIER2_SUBJECT_TAG_RE.search(header_line)
             or has_full_args
         ):
             return "full"
@@ -7902,7 +7899,7 @@ class Store:
         rollback: Optional[str] = None,
         *,
         commit_type: Optional[str] = None,
-        tier: str = "full",
+        tier: str = "auto",
         why: Optional[str] = None,
         problem: Optional[str] = None,
         cause: Optional[str] = None,
@@ -8120,7 +8117,7 @@ class Store:
         risks: Optional[List[str]] = None,
         rollback: Optional[str] = None,
         commit_type: Optional[str] = None,
-        tier: str = "full",
+        tier: str = "auto",
         why: Optional[str] = None,
         problem: Optional[str] = None,
         cause: Optional[str] = None,
@@ -8188,13 +8185,16 @@ class Store:
 
             summary_text = (summary or "").strip() or "Update project state"
             pre_type = self._infer_commit_type(
-                summary_text, change_info, commit_type, default_code_type="feat",
+                summary_text,
+                change_info,
+                commit_type,
+                default_code_type="feat" if str(tier or "").lower() in ("2", "full", "tier2") else "fix",
             )
             pre_tier = self._resolve_commit_tier(
                 pre_type,
                 summary_text.splitlines()[0].strip(),
                 tier,
-                default_tier="full",
+                default_tier="auto",
                 has_full_args=any([root_causes, problem, cause, solution, tradeoff, release_notes, compat, risks, rollback]),
             )
             eff_risks = list(risks or [])
@@ -8226,7 +8226,7 @@ class Store:
                 status=status,
                 commit_type=commit_type,
                 requested_tier=tier,
-                default_tier="full",
+                default_tier="auto",
                 why=why,
                 problem=problem,
                 cause=cause,

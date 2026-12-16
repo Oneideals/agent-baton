@@ -102,7 +102,7 @@ class CommitBodyTests(unittest.TestCase):
         self.assertIn("💡 解决方案", body)
 
     def test_new_five_sections_keep_explicit_placeholders(self):
-        body = self.sync()
+        body = self.sync(tier="full")
         for heading in [
             "## 1. 变更摘要",
             "## 2. 根因与决策",

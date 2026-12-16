@@ -170,7 +170,7 @@ def test_lint_rejects_merge_prefix_lookalike_wip_mojibake_and_misplaced_markers(
     assert "Traceback" not in res.stderr
 
 
-@pytest.mark.parametrize("ctype", ["docs", "test", "chore", "style", "ci", "build", "refactor", "fix"])
+@pytest.mark.parametrize("ctype", ["docs", "test", "chore", "style", "ci", "build", "refactor", "fix", "feat", "perf", "revert"])
 def test_tier1_compact_commit_accepts_substantive_body_and_rejects_oneliners(ctype):
     good = f"{ctype}(cli): tighten arg parsing [DONE]\n\n变更动机：统一校验输入路径并防止空参数。\n\nBaton-Trace: refs/notes/baton\n"
     assert lint_message(good) == (True, [])
@@ -217,3 +217,15 @@ def test_fix_with_five_section_headings_still_checked_under_tier2():
     ok, v = lint_message(incomplete)
     assert ok is False
     assert any("缺少第 2 段" in x for x in v)
+
+
+def test_daily_feat_compact_and_release_tag_requires_five_sections():
+    feat_compact = "feat(core): 新增双锚点快照\n\n变更动机：支持改前安全回退。\n"
+    assert lint_message(feat_compact) == (True, [])
+    assert lint_mod.classify_tier(feat_compact) == "compact"
+
+    release_bad = "feat(core): 发版 [RELEASE]\n\n只有一行说明\n"
+    ok_rel, v_rel = lint_message(release_bad)
+    assert ok_rel is False
+    assert v_rel
+    assert lint_mod.classify_tier(release_bad) == "full"

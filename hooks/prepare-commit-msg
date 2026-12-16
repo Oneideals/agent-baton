@@ -1,0 +1,4 @@
+#!/bin/sh
+# Git prepare-commit-msg hook: strip AI co-authors and enrich commit body cleanly.
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+/usr/bin/env python3 "$DIR/commit_msg_prepare.py" "$@" || exit 0

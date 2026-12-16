@@ -179,7 +179,9 @@ def add_commit_targeting_args(x, *, default_tier: Optional[str] = "auto") -> Non
     x.add_argument("--type", dest="commit_type", choices=sorted(VALID_COMMIT_TYPES), default=None,
                    help="Conventional Commit 类型（docs/test/chore/style/ci/build/refactor/fix/feat/perf/revert）")
     x.add_argument("--tier", choices=["auto", "compact", "full", "1", "2"], default=default_tier,
-                   help="提交体格式分级: auto (按类型自动选 Tier 1/2)、compact (Tier 1 紧凑)、full (Tier 2 五段式)")
+                   help="提交体格式分级: auto (日常默认紧凑)、compact (Tier 1 紧凑)、full (Tier 2 五段式)")
+    x.add_argument("--release", action="store_true",
+                   help="按 Tier 2 正式发版五段式生成提交体（等价于 --tier full）")
     x.add_argument("--file", action="append", default=[], help="仅提交指定文件（可重复；支持保护其他已暂存文件）")
     x.add_argument("--lease", dest="lease_id", default=None, help="按指定租约 session_id 关联的 files 范围暂存并记录溯源")
     x.add_argument("--from-context", action="store_true", help="自动从活跃租约、checkpoint 快照与 open issues 汇总摘要和动机")
@@ -225,12 +227,16 @@ def _build_commit_kwargs_from_args(st: Store, args: Any, *, has_all_flag: bool =
     m_issues = [dict(x) for x in (manifest.get("issues") or []) if isinstance(x, dict)]
     m_files = [str(x).strip() for x in (manifest.get("files") or []) if str(x).strip()]
 
+    raw_tier = _pick_str(getattr(args, "tier", None), "tier")
+    is_release = bool(getattr(args, "release", False) or manifest.get("release", False))
+    explicit_tier = "full" if is_release else raw_tier
+    tier_val = "full" if is_release else (raw_tier or "auto")
     target_files = list(dict.fromkeys(m_files + list(getattr(args, "file", None) or [])))
     kwargs: Dict[str, Any] = {
         "summary": _pick_str(getattr(args, "summary", None), "summary"),
         "commit_type": _pick_str(getattr(args, "commit_type", None), "commit_type", "type"),
-        "explicit_tier": _pick_str(getattr(args, "tier", None), "tier"),
-        "tier": _pick_str(getattr(args, "tier", None), "tier") or "auto",
+        "explicit_tier": explicit_tier,
+        "tier": tier_val,
         "why": _pick_str(getattr(args, "why", None), "why"),
         "problem": _pick_str(getattr(args, "problem", None), "problem"),
         "cause": _pick_str(getattr(args, "cause", None), "cause"),
@@ -434,7 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
     sq_sync.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
-    add_commit_targeting_args(x, default_tier="full")
+    add_commit_targeting_args(x, default_tier="auto")
 
     x = sub.add_parser("commit", help="create an atomic local commit with tiered structured body & provenance note (never pushes)")
     add_project_arg(x)

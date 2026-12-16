@@ -20,8 +20,11 @@ EXEMPT_FIRST_LINE = re.compile(
 )
 
 HEADER_PREFIX_RE = re.compile(r"^([a-zA-Z]+)(?:\([^\)]+\))?(!)?:\s+\S")
-COMPACT_TYPES = frozenset({"docs", "test", "tests", "chore", "style", "ci", "build", "refactor", "fix"})
-FULL_TYPES = frozenset({"feat", "perf", "revert"})
+COMPACT_TYPES = frozenset({
+    "docs", "test", "tests", "chore", "style", "ci", "build", "refactor", "fix",
+    "feat", "perf", "revert",
+})
+FULL_TYPES = frozenset()
 KNOWN_TRAILER_RE = re.compile(
     r"^(?:Signed-off-by|Co-Authored-By|Baton-Trace|Change-Id|Reviewed-by|Acked-by):\s+",
     re.IGNORECASE,
@@ -72,8 +75,8 @@ NEXT_SECTION_HEADING = re.compile(r"^\s*## [0-9]+\.")
 
 HEADER = "❌ [COMMIT REJECTED] Commit Message 未通过 Baton 分级规范校验！"
 HINT = (
-    "📋 Tier 1（docs/test/chore/style/ci/build/refactor/fix）需 Conventional 标题 + 实质正文；"
-    "Tier 2（feat/perf/revert/!/[RELEASE]）需完整【5段式提交规范】且禁止 `未提供` 占位。"
+    "📋 Tier 1（docs/test/chore/style/ci/build/refactor/fix/feat/perf/revert）需 Conventional 标题 + 实质正文；"
+    "Tier 2（[RELEASE] / --release）需完整【5段式提交规范】且禁止 `未提供` 占位。"
     "详见 AGENTS.md / PROTOCOL.md，或直接使用 `baton commit`。"
 )
 
@@ -185,8 +188,7 @@ def classify_tier(cleaned_message: str) -> str:
     has_five_section_heading = any(ANY_FIVE_SECTION_HEADING.match(line) for line in lines[1:])
     if m:
         ctype = m.group(1).lower()
-        breaking = bool(m.group(2))
-        if ctype in FULL_TYPES or breaking or "[RELEASE]" in first_line.upper() or has_five_section_heading:
+        if "[RELEASE]" in first_line.upper() or has_five_section_heading:
             return "full"
         if ctype in COMPACT_TYPES:
             return "compact"

@@ -124,8 +124,15 @@ class SecretAbortRestoreTests(OptimizeBase):
         git(self.project, "add", "user.py")
         (self.project / "key.py").write_text('API_KEY = "sk-'+ "A"*20 + '"\n')
         (self.project / "a.txt").write_text("modified\n")
+        # In ref mode, secret files are isolated cleanly without disturbing pre-staged files
+        ref_res = self.store.checkpoint(self.project, tool="t", summary="snap ref", mode="ref")
+        self.assertEqual(ref_res.get("excluded_secret_files"), ["key.py"])
+        staged_after_ref = git(self.project, "diff", "--cached", "--name-only").stdout.split()
+        self.assertIn("user.py", staged_after_ref)
+
+        # In legacy commit mode, secret aborts cleanly and restores pre-staged files
         with self.assertRaises(ValueError) as ctx:
-            self.store.checkpoint(self.project, tool="t", summary="snap")
+            self.store.checkpoint(self.project, tool="t", summary="snap", mode="commit")
         self.assertIn("SECURITY ALERT", str(ctx.exception))
         staged = git(self.project, "diff", "--cached", "--name-only").stdout.split()
         self.assertIn("user.py", staged, "用户中止前的暂存被弄丢")

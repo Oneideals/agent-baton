@@ -263,9 +263,12 @@ class CommitRedesignTests(unittest.TestCase):
             ["other_staged.py"],
         )
 
-        # Tier 2 fails fast when missing --release-note / --verification
+        # Tier 2 fails fast when [RELEASE] / --release is requested without --release-note / --verification
         with self.assertRaises(ValueError) as ctx_err:
-            self.store.commit(self.repo, tool="codex", commit_type="feat", summary="incomplete feat", why="only why")
+            self.store.commit(
+                self.repo, tool="codex", commit_type="feat",
+                summary="release milestone [RELEASE]", why="only why",
+            )
         self.assertIn("--release-note", str(ctx_err.exception))
 
         # Tier 2 via --manifest succeeds cleanly through real commit-msg lint with zero placeholders
