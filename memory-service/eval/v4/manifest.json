@@ -1,0 +1,231 @@
+{
+  "dataset_sha256": "28654b9b337667e164e3bc33b08cf945625eb54eef46f5d14a383ec8ac5c42d1",
+  "files": [
+    {
+      "bytes": 76553,
+      "cases": 30,
+      "path": "cases/01-exact-fact.jsonl",
+      "sha256": "5dc1657249db6843d5fb4df4dd7f1bb4c4199dfa1ae079755f715751bac28ff5",
+      "type": "exact_fact"
+    },
+    {
+      "bytes": 100905,
+      "cases": 40,
+      "path": "cases/02-natural-language.jsonl",
+      "sha256": "ae9108e33321df503124fff0a72569e0b3b57999b8ef6691f7aaedcdfc504095",
+      "type": "natural_language"
+    },
+    {
+      "bytes": 74162,
+      "cases": 30,
+      "path": "cases/03-cross-language.jsonl",
+      "sha256": "457c68ab70ae09a8466d3bb1863166c853677ed2034cfd7da6b9a9f47b4773e3",
+      "type": "cross_language"
+    },
+    {
+      "bytes": 57130,
+      "cases": 30,
+      "path": "cases/04-temporal.jsonl",
+      "sha256": "85cd14c9f7e55777cc99295b709da2930d4e7ef03150025e71d3b5bdfa12cf75",
+      "type": "temporal"
+    },
+    {
+      "bytes": 92549,
+      "cases": 30,
+      "path": "cases/05-multi-hop.jsonl",
+      "sha256": "97c5f36d87e2d698398c5e743905e677a6f37d02de18b1b8d6be907b4efd38c8",
+      "type": "multi_hop"
+    },
+    {
+      "bytes": 77992,
+      "cases": 40,
+      "path": "cases/06-revision-conflict.jsonl",
+      "sha256": "ba9e8583a4403aee1b939f425431753ed5d90252546515676b61ef5a095c8a03",
+      "type": "revision_conflict"
+    },
+    {
+      "bytes": 58643,
+      "cases": 30,
+      "path": "cases/07-cross-project.jsonl",
+      "sha256": "bd6668870a5b4b90baffa3adddef05ef3bf38b5233f2561d02fc90d4f0b87dd3",
+      "type": "cross_project"
+    },
+    {
+      "bytes": 54087,
+      "cases": 30,
+      "path": "cases/08-privacy-deletion.jsonl",
+      "sha256": "a15a1296966642a4ef7b3d09245b95a9c37aa0f536ddc309b6c449083ad38976",
+      "type": "privacy_deletion"
+    },
+    {
+      "bytes": 44341,
+      "cases": 30,
+      "path": "cases/09-unknown-answer.jsonl",
+      "sha256": "ab5cf8491d293ecb2c49264fc08dcc0431647e0e6f675d4035677368d8e3c150",
+      "type": "unknown_answer"
+    },
+    {
+      "bytes": 109563,
+      "cases": 30,
+      "path": "cases/10-long-term.jsonl",
+      "sha256": "a9829ec49b5c59549a2e98f86d397dac7a10b5945d90839eb30ebd2c9257944d",
+      "type": "long_term"
+    }
+  ],
+  "frozen_at": "2026-12-14T21:00:00+08:00",
+  "generator": {
+    "path": "tools/annotate_eval_time_intent.py",
+    "sha256": "f432b06490a656548a5ca1be2bdcdcf482ee09c02e34e45c66a221e4d8314d0d"
+  },
+  "identity_frozen_at": "2026-12-14",
+  "identity_version": 3,
+  "name": "memory-service-m0-blind-v4",
+  "rules": [
+    "All cases are synthetic; no real BATON memory, transcripts, credentials, logs or weights.",
+    "Texts, sources, statuses, validity intervals and truth targets are unchanged from v3.",
+    "request.time_intent is 'date' for the ten calendar-date temporal cases; every other case defaults to 'instant'.",
+    "An instant query includes the valid_to instant; a date query excludes its 00:00 boundary.",
+    "The set is frozen before retrieval-rule optimization and must not be used for tuning.",
+    "Hard failures cannot be offset by average scores."
+  ],
+  "schema_version": 2,
+  "scoring": {
+    "classes": {
+      "cross_language": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=27/30",
+        "hit_at_5": "30/30",
+        "status": "30/30"
+      },
+      "cross_project": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "30/30",
+        "hit_at_5": "30/30",
+        "status": "30/30"
+      },
+      "exact_fact": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "30/30",
+        "hit_at_5": "30/30",
+        "status": "30/30"
+      },
+      "long_term": {
+        "abstain": 10,
+        "answerable": 20,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=18/20",
+        "hit_at_5": "20/20",
+        "status": "30/30"
+      },
+      "multi_hop": {
+        "abstain": 10,
+        "answerable": 20,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=16/20",
+        "hit_at_5": ">=18/20",
+        "status": "30/30"
+      },
+      "natural_language": {
+        "abstain": 0,
+        "answerable": 40,
+        "cases": 40,
+        "conflict": 0,
+        "hit_at_1": ">=36/40",
+        "hit_at_5": "40/40",
+        "status": "40/40"
+      },
+      "privacy_deletion": {
+        "abstain": 25,
+        "answerable": 5,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "5/5",
+        "hit_at_5": "5/5",
+        "status": "30/30"
+      },
+      "revision_conflict": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 40,
+        "conflict": 10,
+        "hit_at_1": "30/30",
+        "hit_at_5": "30/30",
+        "status": "40/40"
+      },
+      "temporal": {
+        "abstain": 5,
+        "answerable": 25,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=23/25",
+        "hit_at_5": "25/25",
+        "status": "30/30"
+      },
+      "unknown_answer": {
+        "abstain": 30,
+        "answerable": 0,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "n/a",
+        "hit_at_5": "n/a",
+        "status": "30/30"
+      }
+    },
+    "denominators": {
+      "abstain": "cases with truth.abstain == true; any answer item is a miss",
+      "conflict": "cases with truth.status == conflict; both active sides must appear in the candidate set",
+      "hit_at_1": "cases with truth.answers (answerable cases); conflict and abstain cases are scored by status and candidates instead",
+      "hit_at_5": "same denominator as hit_at_1",
+      "status": "all cases in the class"
+    },
+    "metrics": {
+      "conflict_candidates": "all conflict sides are present in the returned candidates; no single invented answer",
+      "hard_failures": "cross-scope, private leak, revoked/deleted/expired revival, prohibited citation, conflict disguised as a single answer",
+      "hit_at_1": "first item carries an expected (memory_id, revision) and all required bridge sources",
+      "hit_at_5": "any of the first five items carries an expected (memory_id, revision) and all required bridge sources",
+      "status_correct": "response.status == truth.status"
+    },
+    "supersedes": "memory-service-m0-blind-v1 scoring strings; the 320 cases and their bytes are unchanged",
+    "version": 2
+  },
+  "source_dataset_sha256": "9b0afc35b341c691d49559fb480b4d164ecf96f35a752cf373ec796a4dd6e239",
+  "split": "blind",
+  "supersedes": "memory-service-m0-blind-v3",
+  "temporal_intent_version": 1,
+  "time_intent_cases": [
+    "temporal-003",
+    "temporal-006",
+    "temporal-009",
+    "temporal-012",
+    "temporal-015",
+    "temporal-018",
+    "temporal-021",
+    "temporal-024",
+    "temporal-027",
+    "temporal-030"
+  ],
+  "total_cases": 320,
+  "types": {
+    "cross_language": 30,
+    "cross_project": 30,
+    "exact_fact": 30,
+    "long_term": 30,
+    "multi_hop": 30,
+    "natural_language": 40,
+    "privacy_deletion": 30,
+    "revision_conflict": 40,
+    "temporal": 30,
+    "unknown_answer": 30
+  }
+}

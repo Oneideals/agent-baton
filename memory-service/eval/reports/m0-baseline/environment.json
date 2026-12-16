@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T09:30:07Z",
+  "platform": {
+    "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "python": "3.13.18",
+    "node": "v24.18.0"
+  },
+  "resources": {
+    "memory_bytes": 17179869184,
+    "disk_total": "228Gi",
+    "disk_available": "64Gi"
+  },
+  "tools": {
+    "python3": "<python3>",
+    "node": "<node>",
+    "docker": "/usr/local/bin/docker",
+    "psql": null,
+    "postgres": null,
+    "sqlite3": "/usr/bin/sqlite3",
+    "git": "/usr/bin/git"
+  },
+  "source_baton": {
+    "head": "2c32479ea3601fd2cdf8c17784bf3a218f1e6f5d",
+    "origin": "https://github.com/Oneideals/agent-baton.git",
+    "dirty_entries": 87,
+    "tracked_files": 93,
+    "untracked_source_files": 91
+  }
+}

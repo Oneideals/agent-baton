@@ -1,0 +1,28 @@
+{
+  "status": "conflict",
+  "reason": "两个有效修订对默认端口给出不同值",
+  "retrieval": "hybrid",
+  "coverage": "partial",
+  "items": [],
+  "assumptions": [],
+  "conflicts": [
+    {
+      "key": "project.agent_baton.memory_service.port",
+      "candidates": [
+        {
+          "memory_id": "mem_11",
+          "revision": 2,
+          "source_id": "session:2026-12-10",
+          "text": "默认端口是 8001。"
+        },
+        {
+          "memory_id": "mem_12",
+          "revision": 1,
+          "source_id": "session:2026-12-12",
+          "text": "默认端口是 8002。"
+        }
+      ]
+    }
+  ],
+  "request_id": "req_0004"
+}

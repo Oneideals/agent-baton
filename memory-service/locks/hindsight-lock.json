@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "package": {
+    "name": "hindsight-api-slim",
+    "version": "1.3.2"
+  },
+  "models": [
+    {
+      "repo": "intfloat/multilingual-e5-small",
+      "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+      "role": "embedding"
+    },
+    {
+      "repo": "hindsight-ai/hs-rerank-1",
+      "revision": "6bc7caf42bfcd5873ed76309cd0785cb1f550f51",
+      "role": "rerank"
+    }
+  ],
+  "files": [
+    {
+      "path": "e5/onnx/config.json",
+      "bytes": 653,
+      "sha256": "bbb7c1333fc4b3e27fbc9cd5d2070aabcc1d4dfb99917c3633e772f97545a6b6"
+    },
+    {
+      "path": "e5/onnx/model.onnx",
+      "bytes": 470268510,
+      "sha256": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
+    },
+    {
+      "path": "e5/onnx/sentencepiece.bpe.model",
+      "bytes": 5069051,
+      "sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865"
+    },
+    {
+      "path": "e5/onnx/special_tokens_map.json",
+      "bytes": 167,
+      "sha256": "d05497f1da52c5e09554c0cd874037a083e1dc1b9cfd48034d1c717f1afc07a7"
+    },
+    {
+      "path": "e5/onnx/tokenizer.json",
+      "bytes": 17082730,
+      "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+    },
+    {
+      "path": "e5/onnx/tokenizer_config.json",
+      "bytes": 443,
+      "sha256": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b"
+    },
+    {
+      "path": "e5/sentence_bert_config.json",
+      "bytes": 57,
+      "sha256": "948201d8329907aae938fa62f9ceeed53f5694dacc2b87b9f3b78b37ee986529"
+    },
+    {
+      "path": "rerank/config.json",
+      "bytes": 1748,
+      "sha256": "e251098b9dd6498b2086bb1c21934a755cb41459001b80ffc19b9a6d9c030747"
+    },
+    {
+      "path": "rerank/config_sentence_transformers.json",
+      "bytes": 84,
+      "sha256": "8ae371aa07dc802a7d5f038544eb7d48d4bd6e75043c6242fd4d9a5336e2885d"
+    },
+    {
+      "path": "rerank/onnx/model.onnx",
+      "bytes": 160582339,
+      "sha256": "c866580692c6bf274b11ca622db4329f4cbfd6f08f96af964badc31d748ef243"
+    },
+    {
+      "path": "rerank/sentence_bert_config.json",
+      "bytes": 55,
+      "sha256": "23aa234ef6021d513cdf56947c07aaa6977000d85dcd1fd423f650b3382a39ca"
+    },
+    {
+      "path": "rerank/tokenizer.json",
+      "bytes": 34363188,
+      "sha256": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f"
+    },
+    {
+      "path": "rerank/tokenizer_config.json",
+      "bytes": 524,
+      "sha256": "57a9e0f1129870478cb711c8a0b3734f04a1b8467d54ffe71563c2a1c7cd4589"
+    }
+  ],
+  "total_bytes": 687369549
+}

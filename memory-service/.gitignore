@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+.DS_Store
+
+# Local test fixtures (large / third-party copies; reproduced outside git)
+tests/fixtures/baton-dev-copy/
+tests/fixtures/baton-service-copy/
+tests/fixtures/upstream-hindsight/
+
+# Defensive ignores if the retired m0 layout is restored for rollback
+m0/hindsight-venv/
+m0/hindsight-models/
+m0/hindsight-venv-prev-*/
+m0/hindsight-venv.swap-in-progress
+m0/*.log
+m0/*.pid
+
+# Personal authorization and maintenance-window records stay local; the public
+# repository keeps only docs/private/README.md.
+docs/private/*
+!docs/private/README.md
+PROGRESS.md

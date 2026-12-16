@@ -1,0 +1,20 @@
+{
+  "snapshot_id": "snap_01",
+  "watermark": "wal_000123",
+  "items": [
+    {
+      "memory_id": "mem_20",
+      "revision": 1,
+      "key": "project.agent_baton.branch",
+      "text": "当前验证分支是 poc/hindsight-recall。",
+      "source_id": "session:2026-12-14:m0",
+      "evidence": [
+        {
+          "source_id": "session:2026-12-14:m0",
+          "revision": 1
+        }
+      ]
+    }
+  ],
+  "complete": true
+}

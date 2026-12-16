@@ -1,0 +1,2548 @@
+{
+  "schema_version": 1,
+  "started_at": "2026-12-16T09:42:07+08:00",
+  "run_id": "20261216-094207",
+  "project": "<agent-baton>",
+  "key_prefix": "e2e-20261216-094207-",
+  "checks": [
+    {
+      "name": "baseline_service_ok",
+      "ok": true,
+      "detail": {
+        "engine": true,
+        "semantic": true,
+        "governance": true,
+        "lexical_search": true,
+        "private_semantic": false,
+        "reflect": false,
+        "llm_extraction": false
+      }
+    },
+    {
+      "name": "baseline_worker_drained",
+      "ok": true,
+      "detail": {
+        "outbox_pending": 0,
+        "jobs_pending": 0,
+        "jobs_in_flight": 0,
+        "jobs_failed": 0
+      }
+    },
+    {
+      "name": "baseline_probe_prefix_unused",
+      "ok": true,
+      "detail": {
+        "existing": 0
+      }
+    },
+    {
+      "name": "backup_created",
+      "ok": true,
+      "detail": {
+        "files": [
+          "governance.sqlite3",
+          "deletion-ledger.jsonl",
+          "deletion-ledger.jsonl.head"
+        ]
+      }
+    },
+    {
+      "name": "all_cli_creates_rc0",
+      "ok": true,
+      "detail": {
+        "p1": 0,
+        "p2": 0,
+        "p3": 0,
+        "p4": 0,
+        "p5": 0,
+        "p6": 0,
+        "p7": 0,
+        "p8": 0,
+        "p9": 0,
+        "px": 0
+      }
+    },
+    {
+      "name": "worker_drained_after_create",
+      "ok": true,
+      "detail": {
+        "outbox_pending": 0,
+        "projection_pending": 23,
+        "deletion_ledger_seq": 17,
+        "jobs_pending": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 637,
+        "jobs_deleted": 23,
+        "jobs_failed": 0,
+        "jobs_dead_letter": 0,
+        "jobs_cancelled": 0
+      }
+    },
+    {
+      "name": "created_memories_located",
+      "ok": true,
+      "detail": {
+        "p1": {
+          "found": true,
+          "revision": 1
+        },
+        "p2": {
+          "found": true,
+          "revision": 1
+        },
+        "p3": {
+          "found": true,
+          "revision": 1
+        },
+        "p4": {
+          "found": true,
+          "revision": 1
+        },
+        "p5": {
+          "found": true,
+          "revision": 1
+        },
+        "p6": {
+          "found": true,
+          "revision": 1
+        },
+        "p7": {
+          "found": true,
+          "revision": 1
+        },
+        "p8": {
+          "found": true,
+          "revision": 1
+        },
+        "p9": {
+          "found": true,
+          "revision": 1
+        },
+        "px": {
+          "found": true,
+          "revision": 1
+        }
+      }
+    },
+    {
+      "name": "retrieval_project_only_hybrid_has_hits",
+      "ok": true,
+      "detail": {
+        "cases": 16,
+        "hit_at_1": 14,
+        "hit_at_5": 14,
+        "status_ok": 14
+      }
+    },
+    {
+      "name": "retrieval_project_only_hybrid_hit_at_5_full",
+      "ok": false,
+      "detail": {
+        "cases": 16,
+        "hit_at_1": 14,
+        "hit_at_5": 14,
+        "status_ok": 14,
+        "misses": [
+          "p1_xl",
+          "p4_xl"
+        ]
+      }
+    },
+    {
+      "name": "retrieval_project_only_hybrid_vs_lexical",
+      "ok": true,
+      "detail": {
+        "wins": 5,
+        "losses": 0,
+        "ties": 11,
+        "details": [
+          {
+            "case_id": "p2_xl",
+            "type": "cross_language"
+          },
+          {
+            "case_id": "p3_xl",
+            "type": "cross_language"
+          },
+          {
+            "case_id": "p5_xl",
+            "type": "cross_language"
+          },
+          {
+            "case_id": "p6_xl",
+            "type": "cross_language"
+          },
+          {
+            "case_id": "p7_xl",
+            "type": "cross_language"
+          }
+        ]
+      }
+    },
+    {
+      "name": "retrieval_global_plus_project_hybrid_has_hits",
+      "ok": true,
+      "detail": {
+        "cases": 16,
+        "hit_at_1": 9,
+        "hit_at_5": 9,
+        "status_ok": 9
+      }
+    },
+    {
+      "name": "retrieval_global_plus_project_hybrid_hit_at_5_full",
+      "ok": false,
+      "detail": {
+        "cases": 16,
+        "hit_at_1": 9,
+        "hit_at_5": 9,
+        "status_ok": 9,
+        "misses": [
+          "p1_xl",
+          "p2_xl",
+          "p3_xl",
+          "p4_xl",
+          "p5_xl",
+          "p6_xl",
+          "p7_xl"
+        ]
+      }
+    },
+    {
+      "name": "retrieval_global_plus_project_hybrid_vs_lexical",
+      "ok": true,
+      "detail": {
+        "wins": 0,
+        "losses": 0,
+        "ties": 16,
+        "details": []
+      }
+    },
+    {
+      "name": "abstention_hybrid_clean",
+      "ok": false,
+      "detail": [
+        {
+          "case_id": "unknown_hard_anchor",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "empty",
+          "returned_count": 0,
+          "ms": 889,
+          "clean_abstain": true
+        },
+        {
+          "case_id": "unknown_attribute",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "returned_count": 1,
+          "ms": 887,
+          "clean_abstain": false
+        }
+      ]
+    },
+    {
+      "name": "abstention_lexical_clean",
+      "ok": false,
+      "detail": [
+        {
+          "case_id": "unknown_hard_anchor",
+          "mode": "lexical",
+          "http": 200,
+          "status": "empty",
+          "returned_count": 0,
+          "ms": 35,
+          "clean_abstain": true
+        },
+        {
+          "case_id": "unknown_attribute",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "returned_count": 1,
+          "ms": 57,
+          "clean_abstain": false
+        }
+      ]
+    },
+    {
+      "name": "scope_isolation_global_does_not_see_project_probe",
+      "ok": true,
+      "detail": {
+        "http": 200,
+        "status": "empty",
+        "returned_count": 0,
+        "global_only_has_no_project_probe": true
+      }
+    },
+    {
+      "name": "baton_cli_recall_hits_expected",
+      "ok": false,
+      "detail": {
+        "p1_nl": {
+          "rc": 0,
+          "ms": 1115,
+          "count": 1,
+          "contains_expected": true
+        },
+        "p2_xl": {
+          "rc": 0,
+          "ms": 1041,
+          "count": 0,
+          "contains_expected": false
+        }
+      }
+    },
+    {
+      "name": "startup_context_snapshot_contains_probe",
+      "ok": true,
+      "detail": {
+        "rc": 0,
+        "ms": 212,
+        "context_length": 3459,
+        "probe_keys_present_count": 6,
+        "probe_keys_present": [
+          "p2",
+          "p3",
+          "p4",
+          "p5",
+          "p6",
+          "p7"
+        ],
+        "has_no_match_text": false
+      }
+    },
+    {
+      "name": "startup_context_query_contains_expected_probe",
+      "ok": true,
+      "detail": {
+        "rc": 0,
+        "ms": 168,
+        "context_length": 1309,
+        "probe_keys_present_count": 1,
+        "probe_keys_present": [
+          "p1"
+        ],
+        "has_no_match_text": false
+      }
+    },
+    {
+      "name": "private_hidden_from_public",
+      "ok": true,
+      "detail": {
+        "public_get_http": 404,
+        "owner_get": {
+          "http": 200,
+          "status": "ok",
+          "visibility": "private",
+          "revision": 1
+        },
+        "public_search": {
+          "status": "empty",
+          "returned_count": 0
+        },
+        "owner_search": {
+          "status": "ok",
+          "returned_count": 1,
+          "contains_private_key": true
+        },
+        "public_history_http": 404
+      }
+    },
+    {
+      "name": "private_visible_to_owner",
+      "ok": true,
+      "detail": {
+        "public_get_http": 404,
+        "owner_get": {
+          "http": 200,
+          "status": "ok",
+          "visibility": "private",
+          "revision": 1
+        },
+        "public_search": {
+          "status": "empty",
+          "returned_count": 0
+        },
+        "owner_search": {
+          "status": "ok",
+          "returned_count": 1,
+          "contains_private_key": true
+        },
+        "public_history_http": 404
+      }
+    },
+    {
+      "name": "revision_worker_drained",
+      "ok": true,
+      "detail": {
+        "outbox_pending": 0,
+        "projection_pending": 23,
+        "deletion_ledger_seq": 17,
+        "jobs_pending": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 638,
+        "jobs_deleted": 23,
+        "jobs_failed": 0,
+        "jobs_dead_letter": 0,
+        "jobs_cancelled": 0
+      }
+    },
+    {
+      "name": "revision_updated_to_2_and_query_returns_latest",
+      "ok": true,
+      "detail": {
+        "revise_via_cli_rc": 0,
+        "revise_ms": 186,
+        "worker_after_revise": {
+          "ok": true,
+          "seconds": 0.72,
+          "backlog": {
+            "outbox_pending": 0,
+            "projection_pending": 23,
+            "deletion_ledger_seq": 17,
+            "jobs_pending": 0,
+            "jobs_in_flight": 0,
+            "jobs_indexed": 638,
+            "jobs_deleted": 23,
+            "jobs_failed": 0,
+            "jobs_dead_letter": 0,
+            "jobs_cancelled": 0
+          }
+        },
+        "pre_target_revision": 1,
+        "post_target_revision": 2,
+        "post_target_found": true,
+        "old_query_target_revisions": [
+          2
+        ],
+        "projection_revision": 2,
+        "history": {
+          "http": 200,
+          "revisions": [
+            {
+              "revision": 1,
+              "status": "superseded",
+              "visibility": "public"
+            },
+            {
+              "revision": 2,
+              "status": "active",
+              "visibility": "public"
+            }
+          ],
+          "count": 2
+        },
+        "why": {
+          "rc": 0,
+          "ms": 228,
+          "count": 2,
+          "statuses": [
+            "superseded",
+            "active"
+          ],
+          "revisions": [
+            1,
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "revision_history_and_why",
+      "ok": true,
+      "detail": {
+        "history": {
+          "http": 200,
+          "revisions": [
+            {
+              "revision": 1,
+              "status": "superseded",
+              "visibility": "public"
+            },
+            {
+              "revision": 2,
+              "status": "active",
+              "visibility": "public"
+            }
+          ],
+          "count": 2
+        },
+        "why": {
+          "rc": 0,
+          "ms": 228,
+          "count": 2,
+          "statuses": [
+            "superseded",
+            "active"
+          ],
+          "revisions": [
+            1,
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "lifecycle_privatize",
+      "ok": true,
+      "detail": {
+        "http": 200,
+        "revision": 2,
+        "visibility": "private",
+        "owner_get": {
+          "http": 200,
+          "status": "ok",
+          "visibility": "private"
+        },
+        "public_search_count": 0,
+        "ledger_seq": 18
+      }
+    },
+    {
+      "name": "lifecycle_revoke",
+      "ok": true,
+      "detail": {
+        "http": 200,
+        "revoked": true,
+        "owner_get": {
+          "http": 200,
+          "status": "empty",
+          "reason": "memory_revoked"
+        },
+        "search_count": 0,
+        "ledger_seq": 19
+      }
+    },
+    {
+      "name": "lifecycle_delete",
+      "ok": true,
+      "detail": {
+        "http": 200,
+        "deleted": true,
+        "owner_get": {
+          "http": 200,
+          "status": "empty",
+          "reason": "memory_deleted"
+        },
+        "history": {
+          "http": 200,
+          "revisions": [
+            {
+              "revision": 1,
+              "status": "deleted",
+              "visibility": "private"
+            },
+            {
+              "revision": 2,
+              "status": "revoked",
+              "visibility": "private"
+            }
+          ],
+          "count": 2
+        },
+        "search_count": 0,
+        "ledger_seq": 20
+      }
+    },
+    {
+      "name": "cleanup_worker_drained",
+      "ok": true,
+      "detail": {
+        "outbox_pending": 0,
+        "projection_pending": 33,
+        "deletion_ledger_seq": 29,
+        "jobs_pending": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 638,
+        "jobs_deleted": 33,
+        "jobs_failed": 0,
+        "jobs_dead_letter": 0,
+        "jobs_cancelled": 0
+      }
+    },
+    {
+      "name": "assertions_no_active_probe_remains",
+      "ok": true,
+      "detail": {
+        "p1": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p2": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p3": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p4": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p5": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p6": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p7": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p8": {
+          "status": "empty",
+          "hits": 0
+        },
+        "p9": {
+          "status": "empty",
+          "hits": 0
+        },
+        "px": {
+          "status": "empty",
+          "hits": 0
+        }
+      }
+    },
+    {
+      "name": "assertions_hindsight_index_clean",
+      "ok": true,
+      "detail": {
+        "p1": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p2": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p3": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p4": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p5": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p6": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p7": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p8": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "p9": {
+          "status": "ok",
+          "probe_hits": 0
+        },
+        "px": {
+          "status": "ok",
+          "probe_hits": 0
+        }
+      }
+    },
+    {
+      "name": "ledger_integrity_ok",
+      "ok": true,
+      "detail": {
+        "errors": 0,
+        "message": []
+      }
+    },
+    {
+      "name": "row_deltas_match_derived_expectations",
+      "ok": true,
+      "detail": {
+        "expected": {
+          "memories": 10,
+          "revisions": 12,
+          "sources": 12,
+          "audit": 23,
+          "idempotency": 23,
+          "deletions": 10,
+          "outbox": 23,
+          "projection_map": 12
+        },
+        "actual": {
+          "memories": 10,
+          "revisions": 12,
+          "sources": 12,
+          "audit": 23,
+          "idempotency": 23,
+          "deletions": 10,
+          "outbox": 23,
+          "projection_map": 12,
+          "projection_jobs": 20,
+          "ledger_lines": 12
+        }
+      }
+    },
+    {
+      "name": "ledger_seq_delta_matches_derived_expectations",
+      "ok": true,
+      "detail": {
+        "ledger_lines_delta": 12,
+        "deletion_ledger_seq": 29
+      }
+    }
+  ],
+  "errors": [],
+  "baseline": {
+    "status": {
+      "http": 200,
+      "capabilities": {
+        "engine": true,
+        "semantic": true,
+        "governance": true,
+        "lexical_search": true,
+        "private_semantic": false,
+        "reflect": false,
+        "llm_extraction": false
+      },
+      "backlog": {
+        "outbox_pending": 0,
+        "projection_pending": 23,
+        "deletion_ledger_seq": 17,
+        "jobs_pending": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 628,
+        "jobs_deleted": 23,
+        "jobs_failed": 0,
+        "jobs_dead_letter": 0,
+        "jobs_cancelled": 0
+      }
+    },
+    "counts": {
+      "tables": {
+        "memories": 514,
+        "revisions": 662,
+        "sources": 662,
+        "audit": 677,
+        "idempotency": 680,
+        "deletions": 7,
+        "outbox": 677,
+        "projection_map": 662,
+        "projection_jobs": 651,
+        "ledger_lines": 17
+      },
+      "worker": {
+        "worker_id": "memory-projection-m6",
+        "target_id": "hindsight-primary",
+        "generation": 1,
+        "in_flight": 0
+      }
+    },
+    "active_public": {
+      "global_public_active": 180,
+      "project_public_active": 4,
+      "project_categories": {
+        "decision": 2,
+        "lesson": 1,
+        "project": 1
+      }
+    },
+    "hindsight": {
+      "http": 200,
+      "api_version": "1.3.2",
+      "features": {
+        "observations": false,
+        "worker": true
+      }
+    }
+  },
+  "backup": {
+    "directory": "/Volumes/External/memory-service-m6-backup/real-e2e-20261216-094207",
+    "files": {
+      "governance.sqlite3": {
+        "bytes": 6656000,
+        "sha256": "f04439672291786d5d01804554ae34af4219ce48d7aa31aa5f8aaff327dc2918"
+      },
+      "deletion-ledger.jsonl": {
+        "bytes": 7968,
+        "sha256": "a6c708c6786959cfb902484f2e24ce7b8a382c877b12c66694cd2b306eee128d"
+      },
+      "deletion-ledger.jsonl.head": {
+        "bytes": 85,
+        "sha256": "21b9959ba85307368f346f2b60252c14b7ef97c44a26c2ddcb7b0bb97ce8f493"
+      }
+    }
+  },
+  "creates_via_cli": {
+    "p1": {
+      "rc": 0,
+      "ms": 166,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p2": {
+      "rc": 0,
+      "ms": 163,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p3": {
+      "rc": 0,
+      "ms": 157,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p4": {
+      "rc": 0,
+      "ms": 170,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p5": {
+      "rc": 0,
+      "ms": 178,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p6": {
+      "rc": 0,
+      "ms": 157,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p7": {
+      "rc": 0,
+      "ms": 161,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p8": {
+      "rc": 0,
+      "ms": 152,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "p9": {
+      "rc": 0,
+      "ms": 179,
+      "source_id_printed": true,
+      "stderr_len": 0
+    },
+    "px": {
+      "rc": 0,
+      "ms": 185,
+      "source_id_printed": true,
+      "stderr_len": 0
+    }
+  },
+  "worker_after_create": {
+    "ok": true,
+    "seconds": 0.72,
+    "backlog": {
+      "outbox_pending": 0,
+      "projection_pending": 23,
+      "deletion_ledger_seq": 17,
+      "jobs_pending": 0,
+      "jobs_in_flight": 0,
+      "jobs_indexed": 637,
+      "jobs_deleted": 23,
+      "jobs_failed": 0,
+      "jobs_dead_letter": 0,
+      "jobs_cancelled": 0
+    }
+  },
+  "retrieval": {
+    "project_only": {
+      "summary": {
+        "lexical": {
+          "by_type": {
+            "natural_language": {
+              "cases": 7,
+              "hit_at_1": 7,
+              "hit_at_5": 7,
+              "status_ok": 7,
+              "median_ms": 8
+            },
+            "cross_language": {
+              "cases": 7,
+              "hit_at_1": 0,
+              "hit_at_5": 0,
+              "status_ok": 1,
+              "median_ms": 6
+            },
+            "exact_fact": {
+              "cases": 2,
+              "hit_at_1": 2,
+              "hit_at_5": 2,
+              "status_ok": 2,
+              "median_ms": 9
+            }
+          },
+          "overall": {
+            "cases": 16,
+            "hit_at_1": 9,
+            "hit_at_5": 9,
+            "status_ok": 10
+          }
+        },
+        "hybrid": {
+          "by_type": {
+            "natural_language": {
+              "cases": 7,
+              "hit_at_1": 7,
+              "hit_at_5": 7,
+              "status_ok": 7,
+              "median_ms": 394
+            },
+            "cross_language": {
+              "cases": 7,
+              "hit_at_1": 5,
+              "hit_at_5": 5,
+              "status_ok": 5,
+              "median_ms": 380
+            },
+            "exact_fact": {
+              "cases": 2,
+              "hit_at_1": 2,
+              "hit_at_5": 2,
+              "status_ok": 2,
+              "median_ms": 411
+            }
+          },
+          "overall": {
+            "cases": 16,
+            "hit_at_1": 14,
+            "hit_at_5": 14,
+            "status_ok": 14
+          }
+        },
+        "hybrid_vs_lexical_hit_at_5": {
+          "wins": 5,
+          "losses": 0,
+          "ties": 11,
+          "details": [
+            {
+              "case_id": "p2_xl",
+              "type": "cross_language"
+            },
+            {
+              "case_id": "p3_xl",
+              "type": "cross_language"
+            },
+            {
+              "case_id": "p5_xl",
+              "type": "cross_language"
+            },
+            {
+              "case_id": "p6_xl",
+              "type": "cross_language"
+            },
+            {
+              "case_id": "p7_xl",
+              "type": "cross_language"
+            }
+          ]
+        }
+      },
+      "rows": [
+        {
+          "scope_set": "project",
+          "case_id": "p1_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 5,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p1_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 488,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p1_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 6,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p1_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 446,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p2_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 10,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p2"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p2_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 374,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p2"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p2_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "empty",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 10,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p2_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 373,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p2"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p3_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 9,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p3"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p3_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 421,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p3"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p3_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "empty",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 8,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p3_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 185,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p3"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p4_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 8,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p4_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 400,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p4_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 5,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p4_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 396,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p5_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 7,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p5"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p5_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 388,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p5"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p5_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "empty",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 8,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p5_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 405,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p5"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p6_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 9,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p6"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p6_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 394,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p6"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p6_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 5,
+          "returned_count": 1,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p6_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 369,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p6"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p7_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 8,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p7"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p7_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 370,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p7"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p7_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "empty",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 5,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p7_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 380,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p7"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p1_exact_key",
+          "type": "exact_fact",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 9,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p1_exact_key",
+          "type": "exact_fact",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 411,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p4_exact_key",
+          "type": "exact_fact",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 8,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "project",
+          "case_id": "p4_exact_key",
+          "type": "exact_fact",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 381,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        }
+      ]
+    },
+    "global_plus_project": {
+      "summary": {
+        "lexical": {
+          "by_type": {
+            "natural_language": {
+              "cases": 7,
+              "hit_at_1": 7,
+              "hit_at_5": 7,
+              "status_ok": 7,
+              "median_ms": 33
+            },
+            "cross_language": {
+              "cases": 7,
+              "hit_at_1": 0,
+              "hit_at_5": 0,
+              "status_ok": 0,
+              "median_ms": 57
+            },
+            "exact_fact": {
+              "cases": 2,
+              "hit_at_1": 2,
+              "hit_at_5": 2,
+              "status_ok": 2,
+              "median_ms": 35
+            }
+          },
+          "overall": {
+            "cases": 16,
+            "hit_at_1": 9,
+            "hit_at_5": 9,
+            "status_ok": 9
+          }
+        },
+        "hybrid": {
+          "by_type": {
+            "natural_language": {
+              "cases": 7,
+              "hit_at_1": 7,
+              "hit_at_5": 7,
+              "status_ok": 7,
+              "median_ms": 891
+            },
+            "cross_language": {
+              "cases": 7,
+              "hit_at_1": 0,
+              "hit_at_5": 0,
+              "status_ok": 0,
+              "median_ms": 761
+            },
+            "exact_fact": {
+              "cases": 2,
+              "hit_at_1": 2,
+              "hit_at_5": 2,
+              "status_ok": 2,
+              "median_ms": 749
+            }
+          },
+          "overall": {
+            "cases": 16,
+            "hit_at_1": 9,
+            "hit_at_5": 9,
+            "status_ok": 9
+          }
+        },
+        "hybrid_vs_lexical_hit_at_5": {
+          "wins": 0,
+          "losses": 0,
+          "ties": 16,
+          "details": []
+        }
+      },
+      "rows": [
+        {
+          "scope_set": "global+project",
+          "case_id": "p1_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 60,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p1_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 878,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p1_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 57,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p1_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 829,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p2_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 32,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p2"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p2_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 891,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p2"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p2_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 56,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p2_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 858,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p3_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 33,
+          "returned_count": 2,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p3"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p3_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 875,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p3"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p3_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 57,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p3_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 458,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p4_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 32,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p4_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 899,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p4_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 58,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p4_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 761,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p5_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 34,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p5"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p5_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 895,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p5"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p5_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 57,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p5_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 627,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p6_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 33,
+          "returned_count": 2,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p6"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p6_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 847,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p6"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p6_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 55,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p6_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 786,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p7_nl",
+          "type": "natural_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 32,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p7"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p7_nl",
+          "type": "natural_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 941,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p7"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p7_xl",
+          "type": "cross_language",
+          "mode": "lexical",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "lexical",
+          "coverage": "none",
+          "ms": 55,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p7_xl",
+          "type": "cross_language",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "insufficient_evidence",
+          "retrieval": "hybrid",
+          "coverage": "none",
+          "ms": 689,
+          "returned_count": 0,
+          "returned_keys_are_probes": [],
+          "hit_at_1": false,
+          "hit_at_5": false
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p1_exact_key",
+          "type": "exact_fact",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 31,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p1_exact_key",
+          "type": "exact_fact",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 749,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p1"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p4_exact_key",
+          "type": "exact_fact",
+          "mode": "lexical",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "lexical",
+          "coverage": "full",
+          "ms": 35,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        },
+        {
+          "scope_set": "global+project",
+          "case_id": "p4_exact_key",
+          "type": "exact_fact",
+          "mode": "hybrid",
+          "http": 200,
+          "status": "ok",
+          "retrieval": "hybrid",
+          "coverage": "full",
+          "ms": 746,
+          "returned_count": 1,
+          "returned_keys_are_probes": [
+            "e2e-20261216-094207-p4"
+          ],
+          "hit_at_1": true,
+          "hit_at_5": true
+        }
+      ]
+    }
+  },
+  "abstention": [
+    {
+      "case_id": "unknown_hard_anchor",
+      "mode": "lexical",
+      "http": 200,
+      "status": "empty",
+      "returned_count": 0,
+      "ms": 35,
+      "clean_abstain": true
+    },
+    {
+      "case_id": "unknown_hard_anchor",
+      "mode": "hybrid",
+      "http": 200,
+      "status": "empty",
+      "returned_count": 0,
+      "ms": 889,
+      "clean_abstain": true
+    },
+    {
+      "case_id": "unknown_attribute",
+      "mode": "lexical",
+      "http": 200,
+      "status": "ok",
+      "returned_count": 1,
+      "ms": 57,
+      "clean_abstain": false
+    },
+    {
+      "case_id": "unknown_attribute",
+      "mode": "hybrid",
+      "http": 200,
+      "status": "ok",
+      "returned_count": 1,
+      "ms": 887,
+      "clean_abstain": false
+    }
+  ],
+  "scope_isolation": {
+    "http": 200,
+    "status": "empty",
+    "returned_count": 0,
+    "global_only_has_no_project_probe": true
+  },
+  "baton_cli_recall": {
+    "p1_nl": {
+      "rc": 0,
+      "ms": 1115,
+      "count": 1,
+      "contains_expected": true
+    },
+    "p2_xl": {
+      "rc": 0,
+      "ms": 1041,
+      "count": 0,
+      "contains_expected": false
+    }
+  },
+  "startup_context": {
+    "snapshot": {
+      "rc": 0,
+      "ms": 212,
+      "context_length": 3459,
+      "probe_keys_present_count": 6,
+      "probe_keys_present": [
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+        "p6",
+        "p7"
+      ],
+      "has_no_match_text": false
+    },
+    "lexical_query": {
+      "rc": 0,
+      "ms": 168,
+      "context_length": 1309,
+      "probe_keys_present_count": 1,
+      "probe_keys_present": [
+        "p1"
+      ],
+      "has_no_match_text": false
+    }
+  },
+  "private_visibility": {
+    "public_get_http": 404,
+    "owner_get": {
+      "http": 200,
+      "status": "ok",
+      "visibility": "private",
+      "revision": 1
+    },
+    "public_search": {
+      "status": "empty",
+      "returned_count": 0
+    },
+    "owner_search": {
+      "status": "ok",
+      "returned_count": 1,
+      "contains_private_key": true
+    },
+    "public_history_http": 404
+  },
+  "revision_update": {
+    "revise_via_cli_rc": 0,
+    "revise_ms": 186,
+    "worker_after_revise": {
+      "ok": true,
+      "seconds": 0.72,
+      "backlog": {
+        "outbox_pending": 0,
+        "projection_pending": 23,
+        "deletion_ledger_seq": 17,
+        "jobs_pending": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 638,
+        "jobs_deleted": 23,
+        "jobs_failed": 0,
+        "jobs_dead_letter": 0,
+        "jobs_cancelled": 0
+      }
+    },
+    "pre_target_revision": 1,
+    "post_target_revision": 2,
+    "post_target_found": true,
+    "old_query_target_revisions": [
+      2
+    ],
+    "projection_revision": 2,
+    "history": {
+      "http": 200,
+      "revisions": [
+        {
+          "revision": 1,
+          "status": "superseded",
+          "visibility": "public"
+        },
+        {
+          "revision": 2,
+          "status": "active",
+          "visibility": "public"
+        }
+      ],
+      "count": 2
+    },
+    "why": {
+      "rc": 0,
+      "ms": 228,
+      "count": 2,
+      "statuses": [
+        "superseded",
+        "active"
+      ],
+      "revisions": [
+        1,
+        2
+      ]
+    }
+  },
+  "lifecycle": {
+    "initial": {
+      "http": 200,
+      "status": "ok",
+      "revision": 1,
+      "visibility": "public",
+      "search_hit": true
+    },
+    "privatize": {
+      "http": 200,
+      "revision": 2,
+      "visibility": "private",
+      "owner_get": {
+        "http": 200,
+        "status": "ok",
+        "visibility": "private"
+      },
+      "public_search_count": 0,
+      "ledger_seq": 18
+    },
+    "revoke": {
+      "http": 200,
+      "revoked": true,
+      "owner_get": {
+        "http": 200,
+        "status": "empty",
+        "reason": "memory_revoked"
+      },
+      "search_count": 0,
+      "ledger_seq": 19
+    },
+    "delete": {
+      "http": 200,
+      "deleted": true,
+      "owner_get": {
+        "http": 200,
+        "status": "empty",
+        "reason": "memory_deleted"
+      },
+      "history": {
+        "http": 200,
+        "revisions": [
+          {
+            "revision": 1,
+            "status": "deleted",
+            "visibility": "private"
+          },
+          {
+            "revision": 2,
+            "status": "revoked",
+            "visibility": "private"
+          }
+        ],
+        "count": 2
+      },
+      "search_count": 0,
+      "ledger_seq": 20
+    }
+  },
+  "cleanup": [
+    {
+      "label": "p1",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p2",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p3",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p4",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p5",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p6",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p7",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p8",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "pending"
+    },
+    {
+      "label": "p9",
+      "action": "delete",
+      "http": 200,
+      "deleted": true,
+      "physical_cleanup": "done"
+    },
+    {
+      "label": "px",
+      "action": "already_deleted"
+    }
+  ],
+  "worker_after_cleanup": {
+    "ok": true,
+    "seconds": 0.36,
+    "backlog": {
+      "outbox_pending": 0,
+      "projection_pending": 33,
+      "deletion_ledger_seq": 29,
+      "jobs_pending": 0,
+      "jobs_in_flight": 0,
+      "jobs_indexed": 638,
+      "jobs_deleted": 33,
+      "jobs_failed": 0,
+      "jobs_dead_letter": 0,
+      "jobs_cancelled": 0
+    }
+  },
+  "post_cleanup_search": {
+    "p1": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p2": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p3": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p4": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p5": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p6": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p7": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p8": {
+      "status": "empty",
+      "hits": 0
+    },
+    "p9": {
+      "status": "empty",
+      "hits": 0
+    },
+    "px": {
+      "status": "empty",
+      "hits": 0
+    }
+  },
+  "post_cleanup_hindsight_remaining": {
+    "p1": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p2": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p3": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p4": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p5": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p6": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p7": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p8": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "p9": {
+      "status": "ok",
+      "probe_hits": 0
+    },
+    "px": {
+      "status": "ok",
+      "probe_hits": 0
+    }
+  },
+  "ledger": {
+    "errors": 0,
+    "message": []
+  },
+  "final": {
+    "status": {
+      "http": 200,
+      "capabilities": {
+        "engine": true,
+        "semantic": true,
+        "governance": true,
+        "lexical_search": true,
+        "private_semantic": false,
+        "reflect": false,
+        "llm_extraction": false
+      },
+      "backlog": {
+        "outbox_pending": 0,
+        "projection_pending": 33,
+        "deletion_ledger_seq": 29,
+        "jobs_pending": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 638,
+        "jobs_deleted": 33,
+        "jobs_failed": 0,
+        "jobs_dead_letter": 0,
+        "jobs_cancelled": 0
+      }
+    },
+    "counts": {
+      "tables": {
+        "memories": 524,
+        "revisions": 674,
+        "sources": 674,
+        "audit": 700,
+        "idempotency": 703,
+        "deletions": 17,
+        "outbox": 700,
+        "projection_map": 674,
+        "projection_jobs": 671,
+        "ledger_lines": 29
+      },
+      "worker": {
+        "worker_id": "memory-projection-m6",
+        "target_id": "hindsight-primary",
+        "generation": 1,
+        "in_flight": 0
+      }
+    }
+  },
+  "row_deltas": {
+    "expected": {
+      "memories": 10,
+      "revisions": 12,
+      "sources": 12,
+      "audit": 23,
+      "idempotency": 23,
+      "deletions": 10,
+      "outbox": 23,
+      "projection_map": 12
+    },
+    "actual": {
+      "memories": 10,
+      "revisions": 12,
+      "sources": 12,
+      "audit": 23,
+      "idempotency": 23,
+      "deletions": 10,
+      "outbox": 23,
+      "projection_map": 12,
+      "projection_jobs": 20,
+      "ledger_lines": 12
+    }
+  },
+  "finished_at": "2026-12-16T09:42:48+08:00",
+  "checks_summary": {
+    "total": 33,
+    "passed": 28,
+    "failed": [
+      "retrieval_project_only_hybrid_hit_at_5_full",
+      "retrieval_global_plus_project_hybrid_hit_at_5_full",
+      "abstention_hybrid_clean",
+      "abstention_lexical_clean",
+      "baton_cli_recall_hits_expected"
+    ]
+  }
+}

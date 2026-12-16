@@ -1,0 +1,328 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T16:48:27.711+00:00",
+  "milestone": "M4-upgrade-recovery",
+  "source_lock_sha256": "3bc8305165c11b3e16e85928ab450e26ae474c7e3b43ff76876c11c14ddaecd7",
+  "source_file_count": 40,
+  "m4_acceptance_sha256": "ed8889ea806f4dcb6f681b6864b68ddce6632c69f7511b7b1e5e677b803aec79",
+  "synthetic_only": true,
+  "scenario_count": 9,
+  "passed": 9,
+  "failed": 0,
+  "ok": true,
+  "scenarios": [
+    {
+      "name": "manifest_isolation",
+      "ok": true,
+      "detail": {
+        "manifest_conflict": true,
+        "invalid_manifest_results": [],
+        "storage_isolation_enforced": true,
+        "cross_version_blocked_without_approval": true,
+        "candidate_baseline_complete": true,
+        "real_cross_version_verified": false
+      }
+    },
+    {
+      "name": "r1_switch_hole_late_write_rollback",
+      "ok": true,
+      "detail": {
+        "events": [
+          {
+            "seq": 3,
+            "event_type": "memory.revision.created",
+            "aggregate_id": "mem_2a704d7165694119a4427d147d1b2238"
+          },
+          {
+            "seq": 4,
+            "event_type": "memory.deleted",
+            "aggregate_id": "mem_fa3cad426a734fbeb3b4bb1b7991a532"
+          },
+          {
+            "seq": 5,
+            "event_type": "memory.revision.created",
+            "aggregate_id": "mem_f00348f405754c67a0adf75d8f209a4e"
+          }
+        ],
+        "switch_receipt": {
+          "epoch": 1,
+          "target": "hindsight-b",
+          "lease_id": "lease_d0d520a3495aca1a1daefafa",
+          "switched_at": "2026-12-14T16:48:10.373+00:00"
+        },
+        "watermark_with_hole": {
+          "target_id": "hindsight-primary",
+          "generation": 1,
+          "status": "standby",
+          "head_seq": 5,
+          "applied_seq": 3,
+          "baseline_seq": 0,
+          "baseline_complete": true,
+          "rebuild_generation": null,
+          "caught_up": false,
+          "pending_jobs": 0,
+          "in_flight_jobs": 1,
+          "failed_jobs": 0,
+          "dead_letter_jobs": 0,
+          "cleanup_pending": 1
+        },
+        "watermark_caught_up": {
+          "target_id": "hindsight-primary",
+          "generation": 1,
+          "status": "standby",
+          "head_seq": 5,
+          "applied_seq": 5,
+          "baseline_seq": 0,
+          "baseline_complete": true,
+          "rebuild_generation": null,
+          "caught_up": true,
+          "pending_jobs": 0,
+          "in_flight_jobs": 0,
+          "failed_jobs": 0,
+          "dead_letter_jobs": 0,
+          "cleanup_pending": 0
+        },
+        "rollback_blocked_until_catch_up": true,
+        "late_old_write_detected_and_removed": true,
+        "sweep": {
+          "target_id": "hindsight-primary",
+          "cleanup_jobs_created": 1,
+          "cleanup_jobs_requeued": 0,
+          "generation": 1
+        },
+        "drain_sweep": {
+          "claimed": 1,
+          "indexed": 0,
+          "deleted": 1,
+          "failed_retryable": 0,
+          "failed_terminal": 0,
+          "rounds": 2,
+          "notes": []
+        },
+        "reconciliation": {
+          "ready": true,
+          "expected": 3,
+          "indexed": 3,
+          "permission_changes": 1
+        },
+        "final_visible": {
+          "x": "X version two.",
+          "y": "empty",
+          "z": "Z is new.",
+          "leaks": []
+        },
+        "rollback": {
+          "epoch": 2,
+          "target": "hindsight-primary"
+        },
+        "z_idempotency_replayed": true,
+        "switch_ms": 0.29,
+        "rollback_ms": 0.49,
+        "total_ms": 1231.05,
+        "errors": 0
+      }
+    },
+    {
+      "name": "r2_candidate_interrupted",
+      "ok": true,
+      "detail": {
+        "candidate_jobs": 1,
+        "candidate_drain": {
+          "claimed": 1,
+          "indexed": 0,
+          "deleted": 0,
+          "failed_retryable": 0,
+          "failed_terminal": 1,
+          "rounds": 1,
+          "notes": []
+        },
+        "a_docs_unchanged": true,
+        "a_response_unchanged": true,
+        "route_unchanged": true,
+        "a_business_write_indexed": true,
+        "candidate_docs_written": 0,
+        "new_memory_id": "mem_345f62c1ef8349acb3ac5daba19e10e1"
+      }
+    },
+    {
+      "name": "r3_incompatible_candidate",
+      "ok": true,
+      "detail": {
+        "probe_results": {
+          "missing_field": "verification_failed",
+          "changed_time_format": "verification_failed",
+          "unknown_job_status": "verification_failed"
+        },
+        "upgrade_state": "blocked",
+        "switch_blocked": true,
+        "active_target": "hindsight-primary",
+        "old_consumer_search_status": 200,
+        "old_consumer_status": 200
+      }
+    },
+    {
+      "name": "r4_old_request_and_permission",
+      "ok": true,
+      "detail": {
+        "old_request_during_switch": {
+          "status": 409,
+          "code": "stale_route",
+          "leaked": false,
+          "switch_during_request_ms": 0.26
+        },
+        "old_request_during_permission_tightening": {
+          "status": 409,
+          "code": "stale_route",
+          "leaked": false,
+          "tighten_status": 200
+        },
+        "retry_limited_viewer_status": 200,
+        "retry_limited_viewer_leaked": false,
+        "limited_history_status_after_privatise": 404,
+        "limited_history_leaked": false
+      }
+    },
+    {
+      "name": "r5_candidate_source_policy_and_delete",
+      "ok": true,
+      "detail": {
+        "initial_jobs": 1,
+        "initial_recall_hits": 1,
+        "denied_source_not_sent": true,
+        "rebuild_jobs": 1,
+        "rebuild_docs": [
+          "Approved import memory alpha."
+        ],
+        "skipped_memory": "mem_d742608b45874434811cfc82b5dedd34",
+        "after_delete_docs": [],
+        "after_delete_recall_hits": 0
+      }
+    },
+    {
+      "name": "r6_resource_guard",
+      "ok": true,
+      "detail": {
+        "guard": {
+          "target_id": "hindsight-b",
+          "paused": true,
+          "reasons": [
+            "budget_exhausted",
+            "model_unavailable",
+            "disk_low",
+            "candidate_backlog"
+          ],
+          "production_unaffected": true
+        },
+        "paused_claim_code": "target_paused",
+        "active_pause_blocked": true,
+        "production_search_p95_ms": 1.25,
+        "production_write_ms": 0.91,
+        "production_transport": "loopback HTTP via MemoryClient",
+        "production_status_code": 200,
+        "production_responses": [
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          200,
+          201
+        ],
+        "candidate_resumed": "candidate",
+        "max_candidate_backlog_observed": true
+      }
+    },
+    {
+      "name": "r7_restore_ledger_increments_fail_closed",
+      "ok": true,
+      "detail": {
+        "restore_ms": 6.54,
+        "ledger_replayed": 4,
+        "increments": {
+          "base_audit_rowid": 4,
+          "final_audit_rowid": 8,
+          "records": 3,
+          "memories": 3,
+          "audit_rows": 4,
+          "idempotency_rows": 4
+        },
+        "recovery_outbox_events": 7,
+        "restored": {
+          "deleted_status": "empty",
+          "deleted_text_chars": 0,
+          "deleted_fts_rows": 0,
+          "privatized_visibility": "private",
+          "new_memory": "gamma new content"
+        },
+        "published": {
+          "published_to": "/var/folders/n1/c54b8ccx1vj5mmdy_8yt7fh40000gn/T/m4-r7_restore_ledger_increments_fail_closed-q_xnzjj9/r7-work/r7-published",
+          "manifest_sha256": "98ccb21735714f36fd6d1eec0e50187f669d015d5cbfbbc095866392a9409584",
+          "restored_db_sha256": "bbf7e7af71b3e6b1434f29ea2cf2a7da7835fc86d6eaea226cb54250cc02835e",
+          "ledger_seq": 2,
+          "verified": true
+        },
+        "fail_closed_codes": {
+          "tampered_ledger": "ledger_rejected",
+          "corrupted_bundle": "bundle_rejected",
+          "missing_ledger": "ledger_required",
+          "missing_increments": "increments_required",
+          "stale_increments": "increment_stale",
+          "missing_source_cursor": "source_cursor_required",
+          "publish_unverified": "restore_not_verified"
+        },
+        "unverified_staging_open": false,
+        "idempotency_replay_ok": true,
+        "real_restore_point_proved": true
+      }
+    },
+    {
+      "name": "restart_sleep_recovery",
+      "ok": true,
+      "detail": {
+        "reopen_ms": 1.63,
+        "confirmed_write_survived": true,
+        "deleted_state_survived": true,
+        "delete_idempotency_replayed": true,
+        "sleep_lease_reclaimed_attempt": 2,
+        "sleep_write_visible": "Write before simulated sleep."
+      }
+    }
+  ],
+  "benchmark_100k_rebuild": {
+    "ok": true,
+    "dataset": "synthetic 100k memories/revisions/sources (no real memory content)",
+    "seed_ms": 1184.3,
+    "rebuild_job_generation_ms": 2700.13,
+    "simulated_parallel_completion_ms": 840.51,
+    "reconcile_and_watermark_ms": 1421.02,
+    "measured_governance_seconds": 4.962,
+    "baseline_rto_seconds": 13140.0,
+    "parallel_hot_target_seconds": 3600.0,
+    "jobs_created": 100000,
+    "reconcile_ready": true,
+    "reconcile_expected": 100000,
+    "reconcile_indexed": 100000,
+    "watermark_caught_up": true,
+    "stub_worker_sample_jobs": 200,
+    "stub_worker_jobs_per_sec": 761.65,
+    "projected_100k_4_workers_seconds": 32.82,
+    "completion_simulation": "bulk SQLite update of projection jobs/maps; real stub worker throughput measured separately on 200 jobs",
+    "real_hindsight_100k_verified": false
+  },
+  "validation_scope": {
+    "same_version_dual_instance_stub": true,
+    "official_hindsight_1_3_2_single_version": "verified in M3 (m3/v4-eval.json)",
+    "real_cross_version_upgrade": false,
+    "real_cross_version_note": "No candidate engine version was approved/installed; cross-version promotion remains blocked unless a manifest explicitly sets validation.cross_version_approved after a separate acceptance.",
+    "production_baton_untouched": true
+  },
+  "notes": [
+    "All scenarios use synthetic memories in temporary MEMORY_HOME directories on loopback; no BATON data, ~/.agent-baton files or real credentials are read.",
+    "R1-R7 and the 100k benchmark use local protocol stubs; the 100k completion phase is a bulk SQLite simulation and real stub worker throughput is measured separately.",
+    "M4 does not install packages or models; runtime remains Python standard-library only."
+  ]
+}

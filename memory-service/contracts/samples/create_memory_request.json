@@ -1,0 +1,21 @@
+{
+  "scope": {
+    "tenant_id": "tenant-local",
+    "scope_id": "project-agent-baton",
+    "scope_type": "project"
+  },
+  "key": "project.agent_baton.memory_service.architecture",
+  "category": "decision",
+  "text": "独立记忆服务把治理数据库作为唯一事实源，检索引擎只作加速层。",
+  "source": {
+    "source_id": "session:2026-12-14:m0",
+    "source_type": "agent",
+    "origin_event_id": "evt-0001",
+    "content_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "captured_at": "2026-12-14T10:00:00+08:00",
+    "processing": ["extracted"]
+  },
+  "visibility": "public",
+  "event_time": "2026-12-14T10:00:00+08:00",
+  "idempotency_key": "create:project.agent_baton.memory_service.architecture:1"
+}

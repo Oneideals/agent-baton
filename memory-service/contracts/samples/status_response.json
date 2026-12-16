@@ -1,0 +1,13 @@
+{
+  "status": "degraded",
+  "version": "0.1.0-m0",
+  "capabilities": {
+    "database": true,
+    "outbox": true,
+    "engine": false
+  },
+  "latency_ms": 12.5,
+  "backlog": {
+    "pending_projections": 3
+  }
+}

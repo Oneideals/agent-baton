@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T14:25:31.026+00:00",
+  "milestone": "M2-independent-service",
+  "runtime": "python-stdlib-only",
+  "python": {
+    "version": "3.13.18",
+    "implementation": "CPython",
+    "requires": ">=3.11"
+  },
+  "platform": {
+    "system": "Darwin",
+    "release": "27.2.0",
+    "machine": "arm64"
+  },
+  "declared_dependencies": [],
+  "third_party_packages": [],
+  "hash_lock": "sha256 over each runtime source file (see source_files)",
+  "source_files": [
+    {
+      "path": "service/__init__.py",
+      "bytes": 731,
+      "sha256": "e623c2cec9af7d33efce6c4dec9eeecd4f1990f11415b7b846cb21b982575516"
+    },
+    {
+      "path": "service/api/__init__.py",
+      "bytes": 254,
+      "sha256": "92446a19fcc0757a4fc77cf9eeb7934dc131ef8fd82a8f72000681da727f63c2"
+    },
+    {
+      "path": "service/api/app.py",
+      "bytes": 19211,
+      "sha256": "a86a493b075274109d0d5139afb28557f8cddc74895caf2f5752db89c99bd422"
+    },
+    {
+      "path": "service/api/server.py",
+      "bytes": 6841,
+      "sha256": "88ddf59c17e3d40651d06b34ae6a6a6685c1ba82a7bd9cc6868f2d9f83d312d4"
+    },
+    {
+      "path": "service/domain/__init__.py",
+      "bytes": 60,
+      "sha256": "a091500330b7ac038acf00915c7b942e3e52bf796eca4ac2ac00f1938b375303"
+    },
+    {
+      "path": "service/domain/governance.py",
+      "bytes": 37209,
+      "sha256": "8833d613bb1f95ae2a27ed85515f3a0d50da2018eb286c5f4058b220bc8885cc"
+    },
+    {
+      "path": "service/domain/idempotency_store.py",
+      "bytes": 3882,
+      "sha256": "d88bf47011cde992da8da95a5a1255ae12892b883d71438d039fb1594d59fc73"
+    },
+    {
+      "path": "service/domain/service.py",
+      "bytes": 3124,
+      "sha256": "98a269892f67e60133e1af4bb72ed4e709a185f99232cae3e8a241a0cef03a81"
+    },
+    {
+      "path": "service/domain/viewer.py",
+      "bytes": 419,
+      "sha256": "f5db7077f23c38f54e21e695e2c8d019f8dd22dd7218b5e601034dfc2393f814"
+    },
+    {
+      "path": "service/errors.py",
+      "bytes": 1792,
+      "sha256": "cff36c8948c365577a5c0ccdb933caf15f01398e80569ce673cf012945647f3d"
+    },
+    {
+      "path": "service/ids.py",
+      "bytes": 1187,
+      "sha256": "1062ad26ea7abbabf11b8fcda7377e85b6b1eec46483e6dd6f041d2d497d0fa3"
+    },
+    {
+      "path": "service/retrieval/__init__.py",
+      "bytes": 58,
+      "sha256": "f7484e6c5ab46d8c90f028a2e214221d1b6ea35df44fb7a163b17922bc419a31"
+    },
+    {
+      "path": "service/retrieval/lexical.py",
+      "bytes": 30358,
+      "sha256": "92d7bda143eff37dcd34c3e535ef25fb9a39b04af45069347184eeb22ecd214a"
+    },
+    {
+      "path": "service/storage/__init__.py",
+      "bytes": 60,
+      "sha256": "2a3c60ffd729e92fa2fe84e2ace84a6f57b0e15a5450d841465164c56f25bc4d"
+    },
+    {
+      "path": "service/storage/database.py",
+      "bytes": 8734,
+      "sha256": "e499142d915cb15a3d447e4698c60cc034ec88f68d7871691936ad7f16fd920e"
+    },
+    {
+      "path": "service/storage/ledger.py",
+      "bytes": 7125,
+      "sha256": "11e4b90215e553e9d3225766c0da0156357709967968f5714b49e3cbb47033a2"
+    },
+    {
+      "path": "service/storage/schema.sql",
+      "bytes": 6816,
+      "sha256": "deffa1f3025dadc9d54964b3cdc93c242f16a2bed20520c22dd03183e5311d6d"
+    },
+    {
+      "path": "clients/__init__.py",
+      "bytes": 83,
+      "sha256": "a1499b0493c2438c6cf38f68a38e146e13b5a4001f964033905b18a3995b8a36"
+    },
+    {
+      "path": "clients/cli.py",
+      "bytes": 9011,
+      "sha256": "e99b06020f55e439eeccae46a39b719aec5eeb7e2dd8e1a099b48091725ee0db"
+    },
+    {
+      "path": "clients/mcp_server.py",
+      "bytes": 12793,
+      "sha256": "de805a75e2d9e87dc5438e5341557b08a7abf6fed38bdf9462191884bea1552a"
+    },
+    {
+      "path": "clients/memory_client.py",
+      "bytes": 6498,
+      "sha256": "95665575f35f4162c7dc5a120d314a6696cb1060006996dc8d6b7d17f447b339"
+    },
+    {
+      "path": "contracts/__init__.py",
+      "bytes": 402,
+      "sha256": "5a57d7d00712b2a24064f306db9739429509f170d64d5bec7ca2042e6f0a6f0d"
+    },
+    {
+      "path": "contracts/api_v1.py",
+      "bytes": 3194,
+      "sha256": "28b14a1b44a583117777735e74ce74786f4fd327637ff81f59f2edcafae1dce6"
+    },
+    {
+      "path": "contracts/idempotency.py",
+      "bytes": 5839,
+      "sha256": "6b6abf7f2a5f8e4faf3e0e89858077dae0e2c22e7f5ba76c55c7cf2ca70ad4a7"
+    },
+    {
+      "path": "contracts/schemas.py",
+      "bytes": 12155,
+      "sha256": "666ffb3fb8437bdaad5ac5fbf954a5a584b3c05b08503cd5339f60e957e0a885"
+    },
+    {
+      "path": "contracts/semantics.py",
+      "bytes": 1107,
+      "sha256": "3a6e3df56861cebb750ebcb160803a73e076075befda353caa0b498fcbc65a8a"
+    },
+    {
+      "path": "contracts/validate.py",
+      "bytes": 3989,
+      "sha256": "07a3b65e6838fb9770ae6305dc2b7c2609ae912245774b62717cc4d757b5444c"
+    },
+    {
+      "path": "adapters/__init__.py",
+      "bytes": 149,
+      "sha256": "88e4fbeebf7a00968e947ebfc1e83b8a7b39371105f8dadb717e946b1d9d76f5"
+    },
+    {
+      "path": "adapters/hindsight/__init__.py",
+      "bytes": 135,
+      "sha256": "5879514161f8814d0154a44547ca6b0f703f514f4c26f8d94e5df3865253a2f1"
+    },
+    {
+      "path": "adapters/hindsight/capabilities.py",
+      "bytes": 1282,
+      "sha256": "3ca52ebbd8157d77af28137749ef25e7283590b18935c9cd766c99bd3fe5b211"
+    },
+    {
+      "path": "adapters/hindsight/empty_engine.py",
+      "bytes": 1986,
+      "sha256": "74f37972c23b906dea237801555943ef0d0b77810f18b28d2a98c92ef44e2f81"
+    },
+    {
+      "path": "adapters/hindsight/protocol.py",
+      "bytes": 3205,
+      "sha256": "2f2b9a3a26998e62476510671a2b87380878329746ed5e22baacf6652d3ee23d"
+    }
+  ],
+  "source_lock_sha256": "19f34b080042b125074a7a87f011491776ec8c57a899bc8547fe5f2d4647cf69",
+  "isolated_venv": {
+    "created": true,
+    "python": "venv/bin/python",
+    "stdlib_only": true,
+    "third_party_present": {
+      "fastapi": false,
+      "uvicorn": false,
+      "pydantic": false,
+      "hindsight": false,
+      "onnxruntime": false
+    },
+    "smoke_import_ok": true,
+    "smoke_stderr": ""
+  },
+  "notes": [
+    "M2 runtime imports Python standard library modules only; pyproject dependencies == [].",
+    "FastAPI/Uvicorn/Pydantic were only global smoke observations in M0; adding them or any third-party package requires explicit user authorization and a hash-pinned wheel lock.",
+    "The isolated venv is created with --without-pip so the smoke check cannot install anything from the network."
+  ]
+}

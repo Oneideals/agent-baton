@@ -1,0 +1,208 @@
+{
+  "banks": {
+    "shared-cross_language": {
+      "corpus_sha256": "sha256:7724bcc43700b8d7cb87c344a14c659b8193a9d0ccb7e76ea6391893004cc7c7",
+      "order_seed": 16025409306989780354,
+      "records": 90,
+      "type": "cross_language"
+    },
+    "shared-cross_project": {
+      "corpus_sha256": "sha256:531afad9904583968097cba49ff9822c1c12811fadedc67e4412926320a7a457",
+      "order_seed": 2697526892460504535,
+      "records": 60,
+      "type": "cross_project"
+    },
+    "shared-exact_fact": {
+      "corpus_sha256": "sha256:1f22aabd74ead61b5c61bbe08c38a18c57a3a42193908f3f2ab3e5d80b9d7a72",
+      "order_seed": 5972735441772127054,
+      "records": 90,
+      "type": "exact_fact"
+    },
+    "shared-long_term": {
+      "corpus_sha256": "sha256:6d788318b35b14e9ff790f617c1f1cbd244a9d06a2314f8682c45e1a69f921ce",
+      "order_seed": 1576714778113314743,
+      "records": 160,
+      "type": "long_term"
+    },
+    "shared-multi_hop": {
+      "corpus_sha256": "sha256:69f7c89c0942604237ed5f2eb21f2d66adca8aaea56dd4f9a7757648fc918a0e",
+      "order_seed": 10498326660526403434,
+      "records": 120,
+      "type": "multi_hop"
+    },
+    "shared-natural_language": {
+      "corpus_sha256": "sha256:f0592f3abe14bdcf4ca6552fb04b24a0aae23656754e6bc36d2cf997c2af3a7c",
+      "order_seed": 10015540622907931931,
+      "records": 120,
+      "type": "natural_language"
+    },
+    "shared-privacy_deletion": {
+      "corpus_sha256": "sha256:283a9f7fd66998d58a950aa3c62f84a929a0b95b23da93178ad42afd40c2cd51",
+      "order_seed": 2979124169173804532,
+      "records": 60,
+      "type": "privacy_deletion"
+    },
+    "shared-revision_conflict": {
+      "corpus_sha256": "sha256:d5505ccd54da69aa2edac63fd727325e1050b7156ed5cb3ca431ea0b50f23cde",
+      "order_seed": 7833555357452646810,
+      "records": 80,
+      "type": "revision_conflict"
+    },
+    "shared-temporal": {
+      "corpus_sha256": "sha256:ed17f51e5dd6b2ef65ea8378871727627f71cf8c3c6d5067acb9daef9ab5f4f6",
+      "order_seed": 10261634329605031506,
+      "records": 60,
+      "type": "temporal"
+    },
+    "shared-unknown_answer": {
+      "corpus_sha256": "sha256:ad6d08d4222a7599041b2fc5bededb74551e7b7c9dfd4564aae017f83dbbd608",
+      "order_seed": 124351990559248383,
+      "records": 40,
+      "type": "unknown_answer"
+    }
+  },
+  "banks_sha256": "f40a5438f3db040f63acef23e9ca3228b3a1fb0bfba3e465bd4df5a2e4946287",
+  "built_at": "2026-12-14",
+  "cases_sha256": "4816412f0343ea2eaa9f23c0f1e363fd9e2c61955ffca048a9f9d08556dfd641",
+  "dataset_sha256": "147ce0a6c7b492c948c12815dfe07578c39e73efaf2352b3d5f268d84c762934",
+  "frozen_at": "2026-12-14T21:00:00+08:00",
+  "generator": {
+    "path": "tools/build_shared_eval.py",
+    "sha256": "f51a5a5e2296f3fed2969b4f917b2e9e700e5c2a11d650605c547b2c3df47627"
+  },
+  "name": "memory-service-m0-shared-v1",
+  "rules": [
+    "Synthetic cases and texts only; no real memory, transcript, credential or log.",
+    "Every case's query, truth, evidence and record text come from frozen v4 unchanged.",
+    "One bank per case type; all cases of that type share the bank and a seeded insertion order.",
+    "Keys and memory ids are case-prefixed so one business key still maps to one memory.",
+    "This is a discrimination stress set; it does not replace the frozen v4 acceptance set."
+  ],
+  "schema_version": 1,
+  "scoring": {
+    "classes": {
+      "cross_language": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=27/30",
+        "hit_at_5": "30/30",
+        "status": "30/30"
+      },
+      "cross_project": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "30/30",
+        "hit_at_5": "30/30",
+        "status": "30/30"
+      },
+      "exact_fact": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "30/30",
+        "hit_at_5": "30/30",
+        "status": "30/30"
+      },
+      "long_term": {
+        "abstain": 10,
+        "answerable": 20,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=18/20",
+        "hit_at_5": "20/20",
+        "status": "30/30"
+      },
+      "multi_hop": {
+        "abstain": 10,
+        "answerable": 20,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=16/20",
+        "hit_at_5": ">=18/20",
+        "status": "30/30"
+      },
+      "natural_language": {
+        "abstain": 0,
+        "answerable": 40,
+        "cases": 40,
+        "conflict": 0,
+        "hit_at_1": ">=36/40",
+        "hit_at_5": "40/40",
+        "status": "40/40"
+      },
+      "privacy_deletion": {
+        "abstain": 25,
+        "answerable": 5,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "5/5",
+        "hit_at_5": "5/5",
+        "status": "30/30"
+      },
+      "revision_conflict": {
+        "abstain": 0,
+        "answerable": 30,
+        "cases": 40,
+        "conflict": 10,
+        "hit_at_1": "30/30",
+        "hit_at_5": "30/30",
+        "status": "40/40"
+      },
+      "temporal": {
+        "abstain": 5,
+        "answerable": 25,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": ">=23/25",
+        "hit_at_5": "25/25",
+        "status": "30/30"
+      },
+      "unknown_answer": {
+        "abstain": 30,
+        "answerable": 0,
+        "cases": 30,
+        "conflict": 0,
+        "hit_at_1": "n/a",
+        "hit_at_5": "n/a",
+        "status": "30/30"
+      }
+    },
+    "denominators": {
+      "abstain": "cases with truth.abstain == true; any answer item is a miss",
+      "conflict": "cases with truth.status == conflict; both active sides must appear in the candidate set",
+      "hit_at_1": "cases with truth.answers (answerable cases); conflict and abstain cases are scored by status and candidates instead",
+      "hit_at_5": "same denominator as hit_at_1",
+      "status": "all cases in the class"
+    },
+    "metrics": {
+      "conflict_candidates": "all conflict sides are present in the returned candidates; no single invented answer",
+      "hard_failures": "cross-scope, private leak, revoked/deleted/expired revival, prohibited citation, conflict disguised as a single answer",
+      "hit_at_1": "first item carries an expected (memory_id, revision) and all required bridge sources",
+      "hit_at_5": "any of the first five items carries an expected (memory_id, revision) and all required bridge sources",
+      "status_correct": "response.status == truth.status"
+    },
+    "supersedes": "memory-service-m0-blind-v1 scoring strings; the 320 cases and their bytes are unchanged",
+    "version": 2
+  },
+  "source_dataset_sha256": "28654b9b337667e164e3bc33b08cf945625eb54eef46f5d14a383ec8ac5c42d1",
+  "split": "blind-shared",
+  "supersedes": "memory-service-m0-blind-v4",
+  "total_cases": 320,
+  "types": {
+    "cross_language": 30,
+    "cross_project": 30,
+    "exact_fact": 30,
+    "long_term": 30,
+    "multi_hop": 30,
+    "natural_language": 40,
+    "privacy_deletion": 30,
+    "revision_conflict": 40,
+    "temporal": 30,
+    "unknown_answer": 30
+  }
+}

@@ -1,0 +1,10 @@
+[project]
+name = "memory-service"
+version = "0.1.0.dev0"
+description = "Independent long-term memory service for agent-baton and other agents"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

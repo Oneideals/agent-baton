@@ -1,0 +1,6 @@
+{
+  "code": "revision_conflict",
+  "message": "expected revision 1 but current revision is 2",
+  "retryable": false,
+  "request_id": "req_0006"
+}

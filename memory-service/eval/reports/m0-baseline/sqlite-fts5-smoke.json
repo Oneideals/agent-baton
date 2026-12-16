@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "ok": true,
+  "sqlite_version": "3.55.0",
+  "fts5_trigram": true,
+  "sample": {
+    "text": "Atlas API 默认监听端口是 8412。",
+    "query": "8412",
+    "matched": true
+  },
+  "limits": [
+    "This checks availability and a single CJK/ASCII match only.",
+    "M1 must test tokenization, ranking, scope filters, and query latency on the real schema."
+  ]
+}

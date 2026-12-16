@@ -1,0 +1,487 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T16:48:36.037+00:00",
+  "milestone": "M4-upgrade-recovery",
+  "runtime": "python-stdlib-only",
+  "python": {
+    "version": "3.13.18",
+    "implementation": "CPython",
+    "requires": ">=3.11"
+  },
+  "platform": {
+    "system": "Darwin",
+    "release": "27.2.0",
+    "machine": "arm64"
+  },
+  "declared_dependencies": [],
+  "third_party_packages": [],
+  "hash_lock": "sha256 over each runtime source file (see source_files)",
+  "source_files": [
+    {
+      "path": "service/__init__.py",
+      "bytes": 731,
+      "sha256": "e623c2cec9af7d33efce6c4dec9eeecd4f1990f11415b7b846cb21b982575516"
+    },
+    {
+      "path": "service/api/__init__.py",
+      "bytes": 254,
+      "sha256": "92446a19fcc0757a4fc77cf9eeb7934dc131ef8fd82a8f72000681da727f63c2"
+    },
+    {
+      "path": "service/api/app.py",
+      "bytes": 29774,
+      "sha256": "9bcc426d78c65faa772802186379d09244f6c9dcb65e32a36f4f7f63e9e6f5bb"
+    },
+    {
+      "path": "service/api/server.py",
+      "bytes": 7985,
+      "sha256": "a4909f99791d0daf4e348e7faef0d4aa856e803d3d9bef72cc7749b2b826889e"
+    },
+    {
+      "path": "service/domain/__init__.py",
+      "bytes": 60,
+      "sha256": "a091500330b7ac038acf00915c7b942e3e52bf796eca4ac2ac00f1938b375303"
+    },
+    {
+      "path": "service/domain/governance.py",
+      "bytes": 42012,
+      "sha256": "40fc0a33209bdca26dad391b88ce33c3e9d86316cffc1f435c883343b7f26289"
+    },
+    {
+      "path": "service/domain/idempotency_store.py",
+      "bytes": 3882,
+      "sha256": "d88bf47011cde992da8da95a5a1255ae12892b883d71438d039fb1594d59fc73"
+    },
+    {
+      "path": "service/domain/projection.py",
+      "bytes": 50353,
+      "sha256": "b18bd281678821cd72b8d90b5037e4378bad553a850aa923f4ab6ddeb112799b"
+    },
+    {
+      "path": "service/domain/recovery.py",
+      "bytes": 37949,
+      "sha256": "98e6d0fbec8a66586e64955f4222c0c55771f10629bd7a0b32d0a3c19a9e0e26"
+    },
+    {
+      "path": "service/domain/service.py",
+      "bytes": 3124,
+      "sha256": "98a269892f67e60133e1af4bb72ed4e709a185f99232cae3e8a241a0cef03a81"
+    },
+    {
+      "path": "service/domain/upgrade.py",
+      "bytes": 70212,
+      "sha256": "b1a3286fe03698f55cf356b276f5b45a514de48400c7b29b42703fe480c7f263"
+    },
+    {
+      "path": "service/domain/viewer.py",
+      "bytes": 419,
+      "sha256": "f5db7077f23c38f54e21e695e2c8d019f8dd22dd7218b5e601034dfc2393f814"
+    },
+    {
+      "path": "service/errors.py",
+      "bytes": 1792,
+      "sha256": "cff36c8948c365577a5c0ccdb933caf15f01398e80569ce673cf012945647f3d"
+    },
+    {
+      "path": "service/ids.py",
+      "bytes": 1187,
+      "sha256": "1062ad26ea7abbabf11b8fcda7377e85b6b1eec46483e6dd6f041d2d497d0fa3"
+    },
+    {
+      "path": "service/retrieval/__init__.py",
+      "bytes": 58,
+      "sha256": "f7484e6c5ab46d8c90f028a2e214221d1b6ea35df44fb7a163b17922bc419a31"
+    },
+    {
+      "path": "service/retrieval/intelligent.py",
+      "bytes": 55359,
+      "sha256": "ed021754ded643997a8874ab5e18be8321604fbe59389ff5f304704984856974"
+    },
+    {
+      "path": "service/retrieval/lexical.py",
+      "bytes": 30358,
+      "sha256": "92d7bda143eff37dcd34c3e535ef25fb9a39b04af45069347184eeb22ecd214a"
+    },
+    {
+      "path": "service/storage/__init__.py",
+      "bytes": 60,
+      "sha256": "2a3c60ffd729e92fa2fe84e2ace84a6f57b0e15a5450d841465164c56f25bc4d"
+    },
+    {
+      "path": "service/storage/database.py",
+      "bytes": 14595,
+      "sha256": "0318a3af7ef88a808a9a555f3f000873873e890664779ac235f42c7a14e38dbe"
+    },
+    {
+      "path": "service/storage/ledger.py",
+      "bytes": 7125,
+      "sha256": "11e4b90215e553e9d3225766c0da0156357709967968f5714b49e3cbb47033a2"
+    },
+    {
+      "path": "service/storage/schema.sql",
+      "bytes": 11235,
+      "sha256": "e42184c2dafa803a892133bc4f43ce025cfe9fcb16994c13678385eec61f66d9"
+    },
+    {
+      "path": "clients/__init__.py",
+      "bytes": 83,
+      "sha256": "a1499b0493c2438c6cf38f68a38e146e13b5a4001f964033905b18a3995b8a36"
+    },
+    {
+      "path": "clients/cli.py",
+      "bytes": 9011,
+      "sha256": "e99b06020f55e439eeccae46a39b719aec5eeb7e2dd8e1a099b48091725ee0db"
+    },
+    {
+      "path": "clients/mcp_server.py",
+      "bytes": 12793,
+      "sha256": "de805a75e2d9e87dc5438e5341557b08a7abf6fed38bdf9462191884bea1552a"
+    },
+    {
+      "path": "clients/memory_client.py",
+      "bytes": 6498,
+      "sha256": "95665575f35f4162c7dc5a120d314a6696cb1060006996dc8d6b7d17f447b339"
+    },
+    {
+      "path": "contracts/__init__.py",
+      "bytes": 402,
+      "sha256": "5a57d7d00712b2a24064f306db9739429509f170d64d5bec7ca2042e6f0a6f0d"
+    },
+    {
+      "path": "contracts/api_v1.py",
+      "bytes": 3194,
+      "sha256": "28b14a1b44a583117777735e74ce74786f4fd327637ff81f59f2edcafae1dce6"
+    },
+    {
+      "path": "contracts/idempotency.py",
+      "bytes": 5839,
+      "sha256": "6b6abf7f2a5f8e4faf3e0e89858077dae0e2c22e7f5ba76c55c7cf2ca70ad4a7"
+    },
+    {
+      "path": "contracts/schemas.py",
+      "bytes": 12155,
+      "sha256": "666ffb3fb8437bdaad5ac5fbf954a5a584b3c05b08503cd5339f60e957e0a885"
+    },
+    {
+      "path": "contracts/semantics.py",
+      "bytes": 1107,
+      "sha256": "3a6e3df56861cebb750ebcb160803a73e076075befda353caa0b498fcbc65a8a"
+    },
+    {
+      "path": "contracts/validate.py",
+      "bytes": 3989,
+      "sha256": "07a3b65e6838fb9770ae6305dc2b7c2609ae912245774b62717cc4d757b5444c"
+    },
+    {
+      "path": "adapters/__init__.py",
+      "bytes": 149,
+      "sha256": "88e4fbeebf7a00968e947ebfc1e83b8a7b39371105f8dadb717e946b1d9d76f5"
+    },
+    {
+      "path": "adapters/hindsight/__init__.py",
+      "bytes": 135,
+      "sha256": "5879514161f8814d0154a44547ca6b0f703f514f4c26f8d94e5df3865253a2f1"
+    },
+    {
+      "path": "adapters/hindsight/banks.py",
+      "bytes": 805,
+      "sha256": "6c5fe65d8dc52d897933e6b95bae121b9ddb43c81c5b7bc78ab5ee495392ea37"
+    },
+    {
+      "path": "adapters/hindsight/capabilities.py",
+      "bytes": 1282,
+      "sha256": "3ca52ebbd8157d77af28137749ef25e7283590b18935c9cd766c99bd3fe5b211"
+    },
+    {
+      "path": "adapters/hindsight/empty_engine.py",
+      "bytes": 1986,
+      "sha256": "74f37972c23b906dea237801555943ef0d0b77810f18b28d2a98c92ef44e2f81"
+    },
+    {
+      "path": "adapters/hindsight/http_engine.py",
+      "bytes": 24024,
+      "sha256": "74ad54d109d13648d1f71d5fd87ea704b41a91601caa6f56ffa1b306956424ba"
+    },
+    {
+      "path": "adapters/hindsight/protocol.py",
+      "bytes": 3205,
+      "sha256": "2f2b9a3a26998e62476510671a2b87380878329746ed5e22baacf6652d3ee23d"
+    },
+    {
+      "path": "workers/__init__.py",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "workers/projection_worker.py",
+      "bytes": 19303,
+      "sha256": "ea35441085a6162e145598c9c3edd187e8b5fb0b3bf056ad40b72efc8dfaee75"
+    }
+  ],
+  "source_lock_sha256": "3bc8305165c11b3e16e85928ab450e26ae474c7e3b43ff76876c11c14ddaecd7",
+  "isolated_venv": {
+    "created": true,
+    "python": "venv/bin/python",
+    "stdlib_only": true,
+    "third_party_present": {
+      "fastapi": false,
+      "uvicorn": false,
+      "pydantic": false,
+      "hindsight": false,
+      "onnxruntime": false
+    },
+    "smoke_import_ok": true,
+    "smoke_stderr": ""
+  },
+  "isolated_engine": {
+    "present": true,
+    "isolated_venv": "m0/hindsight-venv",
+    "python": "Python 3.13.18",
+    "package": {
+      "name": "hindsight-api-slim",
+      "version": "1.3.2"
+    },
+    "models": [
+      {
+        "repo": "intfloat/multilingual-e5-small",
+        "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        "role": "embedding"
+      },
+      {
+        "repo": "hindsight-ai/hs-rerank-1",
+        "revision": "6bc7caf42bfcd5873ed76309cd0785cb1f550f51",
+        "role": "rerank"
+      }
+    ],
+    "model_lock_file": "m0/hindsight-lock.json",
+    "model_lock_sha256": "15e6c5ff8d6f1905eddf05c40fae5daf074288df7f5ed751e584487a8073591b",
+    "locked_model_files": 13,
+    "locked_model_bytes": 687369549,
+    "freeze_exit_code": 0,
+    "packages": [
+      "agent-detector==2.0.0",
+      "aiofile==3.13.0",
+      "aiohappyeyeballs==2.7.1",
+      "aiohttp==3.14.5",
+      "aiosignal==1.4.0",
+      "alembic==1.20.1",
+      "annotated-doc==0.0.7",
+      "annotated-types==0.8.0",
+      "anthropic==2.20.0",
+      "anyio==4.16.0",
+      "asgiref==3.13.0",
+      "asyncpg==0.32.0",
+      "attrs==26.1.0",
+      "Authlib==1.9.11",
+      "beartype==0.23.1",
+      "beautifulsoup4==4.15.0",
+      "boto3==1.44.23",
+      "botocore==1.44.23",
+      "cachetools==8.0.5",
+      "caio==0.13.0",
+      "certifi==2026.11.20",
+      "cffi==2.1.1",
+      "charset-normalizer==3.5.3",
+      "claude-agent-sdk==0.2.193",
+      "click==8.5.1",
+      "cobble==0.1.4",
+      "cohere==7.3.2",
+      "croniter==7.0.0",
+      "cryptography==51.0.1",
+      "cyclopts==5.7.6",
+      "dateparser==1.5.1",
+      "defusedxml==0.7.1",
+      "detect-installer==0.2.1",
+      "distro==1.9.0",
+      "dnspython==2.9.2",
+      "docstring_parser==0.18.0",
+      "email-validator==2.4.0",
+      "et_xmlfile==2.0.0",
+      "exceptiongroup==1.3.2",
+      "fastapi==0.168.0",
+      "fastapi-cli==0.0.34",
+      "fastapi-cloud-cli==0.29.2",
+      "fastar==0.12.0",
+      "fastavro==1.14.0",
+      "fastmcp==3.4.15",
+      "fastmcp-slim==3.4.15",
+      "fastuuid==0.14.0",
+      "filelock==4.5.3",
+      "flatbuffers==26.12.11",
+      "frozenlist==1.8.0",
+      "fsspec==2026.9.0",
+      "github-copilot-sdk==1.0.35",
+      "google-auth==2.63.5",
+      "google-genai==3.9.0",
+      "googleapis-common-protos==1.76.0",
+      "greenlet==3.3.2",
+      "griffelib==2.4.1",
+      "h11==0.16.0",
+      "h2==4.4.1",
+      "hf-xet==1.8.2",
+      "hindsight-api-slim==1.3.2",
+      "hpack==4.2.0",
+      "httpcore==1.0.9",
+      "httpcore2==2.18.1",
+      "httptools==0.9.0",
+      "httpx==0.29.0",
+      "httpx-sse==0.4.3",
+      "httpx2==2.18.1",
+      "huggingface_hub==2.7.0",
+      "hyperframe==6.1.0",
+      "idna==3.22",
+      "importlib_metadata==8.9.0",
+      "jaraco.classes==3.4.0",
+      "jaraco.context==6.1.2",
+      "jaraco.functools==4.6.0",
+      "Jinja2==3.1.6",
+      "jiter==0.19.0",
+      "jmespath==1.1.0",
+      "joserfc==1.8.0",
+      "json_repair==0.64.10",
+      "jsonref==1.1.0",
+      "jsonschema==4.26.0",
+      "jsonschema-path==0.5.0",
+      "jsonschema-specifications==2025.9.1",
+      "kernels==0.19.1",
+      "keyring==25.7.0",
+      "litellm==1.113.4",
+      "lxml==6.2.1",
+      "magika==1.0.3",
+      "Mako==1.4.3",
+      "mammoth==1.13.1",
+      "markdown-it-py==4.3.0",
+      "markdownify==1.2.4",
+      "markitdown==0.1.10",
+      "MarkupSafe==3.0.4",
+      "mcp==1.30.0",
+      "mdurl==0.1.2",
+      "more-itertools==11.2.1",
+      "multidict==7.2.1",
+      "numpy==2.5.5",
+      "obstore==0.12.1",
+      "onnxruntime==1.32.0",
+      "openai==3.68.0",
+      "openapi-pydantic==0.6.0",
+      "openpyxl==3.1.5",
+      "opentelemetry-api==1.46.1",
+      "opentelemetry-exporter-http-transport==0.67b1",
+      "opentelemetry-exporter-otlp-common==0.67b1",
+      "opentelemetry-exporter-otlp-proto-common==1.46.1",
+      "opentelemetry-exporter-otlp-proto-http==1.46.1",
+      "opentelemetry-exporter-prometheus==0.67b1",
+      "opentelemetry-instrumentation==0.67b1",
+      "opentelemetry-instrumentation-asgi==0.67b1",
+      "opentelemetry-instrumentation-fastapi==0.67b1",
+      "opentelemetry-proto==1.46.1",
+      "opentelemetry-sdk==1.46.1",
+      "opentelemetry-semantic-conventions==0.67b1",
+      "opentelemetry-util-http==0.67b1",
+      "orjson==3.13.0",
+      "packaging==26.4",
+      "pandas==3.1.2",
+      "pathable==0.6.0",
+      "pdfminer.six==20260107",
+      "pdfplumber==0.11.11",
+      "pg0-embedded==0.18.1",
+      "pgvector==0.5.1",
+      "pillow==13.0.0",
+      "platformdirs==4.14.10",
+      "prometheus_client==0.26.0",
+      "propcache==0.5.4",
+      "protobuf==7.37.0",
+      "psycopg2-binary==2.9.13",
+      "py-key-value-aio==0.4.6",
+      "pyasn1==0.6.5",
+      "pyasn1_modules==0.4.2",
+      "pycparser==3.12",
+      "pydantic==2.14.4",
+      "pydantic-extra-types==2.11.1",
+      "pydantic-settings==2.16.4",
+      "pydantic_core==2.50.5",
+      "Pygments==2.21.0",
+      "PyJWT==2.15.1",
+      "pypdfium2==5.15.2",
+      "pyperclip==1.11.0",
+      "python-dateutil==2.9.0.post0",
+      "python-dotenv==1.2.4",
+      "python-multipart==0.0.34",
+      "python-pptx==1.0.2",
+      "pytz==2026.6",
+      "PyYAML==6.0.4",
+      "referencing==0.37.0",
+      "regex==2026.12.10",
+      "requests==2.34.2",
+      "rich==15.0.0",
+      "rich-rst==2.2.0",
+      "rich-toolkit==0.20.6",
+      "rignore==0.8.1",
+      "rpds-py==2026.9.1",
+      "s3transfer==0.19.3",
+      "safetensors==0.8.0",
+      "sentry-sdk==3.1.0",
+      "shellingham==1.5.4",
+      "six==1.17.0",
+      "sniffio==1.3.1",
+      "soupsieve==4.1.5",
+      "SQLAlchemy==2.0.59",
+      "sse-starlette==3.8.0",
+      "starlette==1.10.0",
+      "tenacity==9.1.4",
+      "text2date==0.1.3",
+      "threadpoolctl==3.8.0",
+      "tiktoken==0.14.0",
+      "tokenizers==0.23.3",
+      "toktok-rs==0.5.0",
+      "tomlkit==0.15.3",
+      "tqdm==4.70.1",
+      "transformers==5.27.1",
+      "truststore==0.10.5",
+      "typer==0.29.3",
+      "types-requests==2.33.0.20261030",
+      "typing-inspection==0.4.5",
+      "typing_extensions==4.16.0",
+      "tzdata==2026.6",
+      "tzlocal==5.4.5",
+      "uncalled-for==0.7.0",
+      "urllib3==2.8.0",
+      "uvicorn==0.56.0",
+      "uvloop==0.24.0",
+      "watchfiles==1.3.0",
+      "websockets==17.4",
+      "wrapt==2.5.2",
+      "wsproto==1.3.2",
+      "xlrd==2.0.2",
+      "xlsxwriter==3.3.6",
+      "yarl==1.25.1",
+      "zipp==4.1.2"
+    ],
+    "package_count": 196,
+    "installed_by_m3": false,
+    "notes": [
+      "The engine venv and ONNX model snapshots were installed during M0.5 and are reused read-only by the isolated m3_eval database.",
+      "M3 installs no new packages; semantic features use the official Hindsight 1.3.2 public HTTP API from the stdlib runtime."
+    ]
+  },
+  "schema_version_governance_db": 4,
+  "defaults_off": {
+    "llm_extraction": true,
+    "observations": true,
+    "reflect": true,
+    "private_semantic_index": true,
+    "cross_version_upgrade": true
+  },
+  "upgrade_gates": {
+    "cross_version_requires_manifest_validation_cross_version_approved": true,
+    "candidate_requires_storage_and_endpoint_isolation": true,
+    "switch_requires_compatible_probe_and_caught_up_watermark": true,
+    "restore_requires_verified_marker_and_superset_ledger": true,
+    "real_cross_version_tested": false
+  },
+  "notes": [
+    "M4 adds no third-party packages; runtime imports Python standard library modules only and pyproject dependencies == [].",
+    "M4 adds schema v4 tables/columns for multi-target projection, release manifests, routing epochs, watermarks, upgrade runs/leases and recovery; migrations are transactional and idempotent.",
+    "The isolated Hindsight venv and ONNX models are the approved M0.5 assets, read-only and untouched by M4.",
+    "LLM extraction, observations, Reflect, private semantic indexing and cross-version upgrades remain disabled unless separately accepted; real cross-version promotion requires an explicitly approved manifest."
+  ]
+}

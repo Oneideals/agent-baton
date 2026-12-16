@@ -1,0 +1,6 @@
+{
+  "code": "engine_unavailable",
+  "message": "the retrieval engine is not configured in this profile",
+  "retryable": false,
+  "request_id": "req_0007"
+}

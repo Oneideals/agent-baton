@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T15:03:09.751+00:00",
+  "milestone": "M1-governance-core",
+  "ok": true,
+  "scenarios": [
+    {
+      "name": "write_query_revise",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "revision": 2,
+        "revisions": 2
+      }
+    },
+    {
+      "name": "idempotent_replay",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "replayed": true,
+        "revisions": 1,
+        "outbox": 1,
+        "audit": 1
+      }
+    },
+    {
+      "name": "stale_revision_conflict_replayed",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "first": 409,
+        "replayed": true,
+        "revisions": 2
+      }
+    },
+    {
+      "name": "privatise_ledger_projection",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "ledger_action": "privatize",
+        "projection": {
+          "1": "deleted",
+          "2": "skipped"
+        }
+      }
+    },
+    {
+      "name": "revoke_hides_current",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "reason": "memory_revoked"
+      }
+    },
+    {
+      "name": "delete_purges_text",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "text_purged": true,
+        "ledger_action": "delete",
+        "tombstones": 1
+      }
+    },
+    {
+      "name": "stale_backup_replay_purges",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "replayed": 1,
+        "text_purged": true
+      }
+    },
+    {
+      "name": "single_writer_refused",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "second_writer": "refused"
+      }
+    },
+    {
+      "name": "tampered_ledger_refused",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "startup": "refused"
+      }
+    }
+  ],
+  "notes": [
+    "Synthetic data only; a temporary MEMORY_HOME is used for every scenario.",
+    "No retrieval engine participates: this proves authoritative writes, corrections, privatisation, revocation, deletion and history.",
+    "Deletion/privatisation intent is fsynced to the independent ledger before the database update and replayed on restore."
+  ]
+}

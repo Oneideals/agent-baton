@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.__USER__.memory-service</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/python3.13</string>
+		<string>-B</string>
+		<string>-m</string>
+		<string>service.api.server</string>
+		<string>--home</string>
+		<string>__STATE_ROOT__</string>
+		<string>--token-file</string>
+		<string>__HOME__/.config/memory-service/tokens/service-tokens.json</string>
+		<string>--host</string>
+		<string>127.0.0.1</string>
+		<string>--port</string>
+		<string>18765</string>
+		<string>--worker-token-file</string>
+		<string>__HOME__/.config/memory-service/tokens/worker-token</string>
+		<string>--hindsight-url</string>
+		<string>http://127.0.0.1:8899</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__REPO_ROOT__</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PYTHONPATH</key>
+		<string>__REPO_ROOT__</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>__LOG_ROOT__/agent-baton/memory-service.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>__LOG_ROOT__/agent-baton/memory-service.err.log</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

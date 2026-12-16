@@ -1,0 +1,346 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-15T01:42:28.103+00:00",
+  "milestone": "M5a-baton-isolated-integration",
+  "synthetic_only": true,
+  "scenario_count": 8,
+  "passed": 8,
+  "failed": 0,
+  "ok": true,
+  "scenarios": [
+    {
+      "name": "memory_port_contracts",
+      "ok": true,
+      "duration_ms": 2465.86,
+      "detail": {
+        "service_mode_without_env": true,
+        "legacy_rejected": true,
+        "status_ok": true,
+        "active_keys": [
+          "k0",
+          "k1",
+          "k2",
+          "oldkey"
+        ],
+        "private_hidden_default": true,
+        "private_visible_owner": true,
+        "empty_recall_keys": [
+          "k0",
+          "k1",
+          "k2",
+          "oldkey"
+        ],
+        "old_version_search_empty": true,
+        "new_version_hit": true,
+        "why_chain_revisions": [
+          1,
+          2
+        ],
+        "why_count": 2,
+        "context_texts": [
+          "NEWPUBLICVERSION",
+          "alpha project memory 2",
+          "alpha project memory 1",
+          "alpha project memory 0"
+        ],
+        "context_excludes_private": true,
+        "context_excludes_old": true,
+        "context_small": {
+          "items": 1,
+          "truncated": true,
+          "chars": 12
+        },
+        "snapshot": {
+          "complete": true,
+          "pages": 5,
+          "keys": [
+            "k0",
+            "k1",
+            "k2",
+            "oldkey"
+          ]
+        },
+        "expected_revision_conflict": "revision_conflict",
+        "private_to_public_conflict": "conflict",
+        "category_conflict": "conflict",
+        "retry_idempotency": {
+          "calls": 2,
+          "same_key": true,
+          "one_memory": true,
+          "operation_id": true
+        },
+        "limited_token_no_private": true,
+        "limited_token_project_ok": true,
+        "scope_overauth_read_forbidden": true,
+        "scope_overauth_write_forbidden": true,
+        "all_scopes_only_authorized": [
+          "retrykey"
+        ],
+        "env_scope_filter_forbidden": true,
+        "project_scope_id": "proj_2662eed644027663fcdbed3d",
+        "checks": {
+          "service_is_only_runtime_default": true,
+          "status_ok": true,
+          "list_active_complete_paginated": true,
+          "private_hidden_by_default": true,
+          "private_visible_to_owner": true,
+          "empty_query_lists_authorized_active": true,
+          "old_public_version_not_in_normal_search": true,
+          "new_version_search_hit": true,
+          "why_has_history_chain": true,
+          "context_only_current_public": true,
+          "context_limit_and_truncation": true,
+          "snapshot_pagination_complete": true,
+          "expected_revision_conflict_explicit": true,
+          "private_to_public_conflict_explicit": true,
+          "category_conflict_explicit": true,
+          "retry_reuses_operation_id": true,
+          "limited_token_cannot_read_private": true,
+          "limited_token_reads_authorized_project": true,
+          "overauth_read_explicit_forbidden": true,
+          "overauth_write_explicit_forbidden": true,
+          "all_scopes_enumerates_authorized_only": true,
+          "env_scope_filter_enforced": true
+        }
+      }
+    },
+    {
+      "name": "cli_contracts_and_snapshots",
+      "ok": true,
+      "duration_ms": 5728.18,
+      "detail": {
+        "checks": {
+          "normal_recall_is_list_with_old_types": true,
+          "enhanced_recall_preserves_dict_contract": true,
+          "why_json_shape": true,
+          "update_revises_and_hides_old": true,
+          "private_default_hidden_and_owner_flag_visible": true,
+          "no_legacy_jsonl_memory_write": true,
+          "cli_args_match_m0_snapshot": true,
+          "mcp_tools_match_m0_snapshot": true,
+          "semantic_disabled_explicit_degrade_diagnostic": true,
+          "legacy_metadata_fields_rejected_explicitly": true,
+          "non_active_status_rejected_explicitly": true,
+          "timeline_uses_service_memories_and_skips_old_local": true,
+          "export_uses_service_memories_and_skips_old_local": true,
+          "log_skips_local_legacy_memory": true,
+          "limited_token_timeline_forbidden_no_legacy_leak": true,
+          "timeline_service_unavailable_explicit_no_legacy_leak": true,
+          "overview_skips_legacy_workbench_memory_and_rebuilds": true
+        },
+        "memory_id": "baton_memp_7c1b9475158e478f876121c01ea2d9e6",
+        "types": {
+          "kind": "str",
+          "id": "str",
+          "ts": "str",
+          "tool": "str",
+          "summary": "str",
+          "memory_key": "str",
+          "category": "str",
+          "memory_status": "str",
+          "verified": "bool",
+          "private": "bool",
+          "files": "list",
+          "project": "str",
+          "list": "list"
+        },
+        "cli_arg_snapshot": {
+          "remember --help": true,
+          "recall --help": true,
+          "why --help": true,
+          "review --help": true
+        },
+        "mcp_tools_snapshot": true,
+        "semantic_retrieval": {
+          "mode": "lexical_gated",
+          "reason": "semantic_disabled",
+          "requested_semantic": true,
+          "fallback": true,
+          "backend_skipped": true,
+          "rejected_sources": 0,
+          "evidence_status": "not_applicable",
+          "topic_status": "related_topic",
+          "proofs": [],
+          "answer_sufficient": false
+        }
+      }
+    },
+    {
+      "name": "mcp_tools_and_resource",
+      "ok": true,
+      "duration_ms": 2869.74,
+      "detail": {
+        "checks": {
+          "resource_returns_authorized_scopes": true,
+          "resource_excludes_private_by_default": true,
+          "pagination_page_size_one_complete": true,
+          "mcp_recall_normal_list": true,
+          "mcp_recall_enhanced_object": true,
+          "mcp_remember_succeeds_returns_id": true,
+          "mcp_why_object": true,
+          "limited_private_flag_cannot_grant_private": true,
+          "limited_scope_cannot_see_other_project": true,
+          "limited_project_items_present": true,
+          "global_token_private_flag_cannot_grant_project": true,
+          "status_resource_skips_legacy_workbench_memory": true
+        },
+        "resource_keys": [
+          "g1",
+          "g2",
+          "o1",
+          "p1"
+        ],
+        "paged_keys": [
+          "g1",
+          "g2",
+          "mcpk",
+          "o1",
+          "p1"
+        ],
+        "limited_keys": [
+          "g1",
+          "g2",
+          "mcpk",
+          "p1"
+        ],
+        "global_private_keys": [
+          "g1",
+          "g2",
+          "gp"
+        ]
+      }
+    },
+    {
+      "name": "startup_context_and_hook",
+      "ok": true,
+      "duration_ms": 7805.03,
+      "detail": {
+        "checks": {
+          "ready_count_at_most_8": true,
+          "ready_declares_history_not_instructions": true,
+          "ready_excludes_private": true,
+          "ready_length_bounded": true,
+          "no_hit_distinct": true,
+          "missing_distinct": true,
+          "timeout_distinct": true,
+          "hook_ready_injects_memory": true,
+          "hook_nohit_distinct": true,
+          "hook_missing_distinct": true,
+          "hook_timeout_distinct": true,
+          "hook_non_git_global_branch": true,
+          "hook_no_automatic_writeback": true
+        },
+        "ready_count": 8,
+        "ready_context_chars": 3062,
+        "timeout_elapsed_ms": 358.4,
+        "hook_ready_chars": 3963
+      }
+    },
+    {
+      "name": "fleet_brief",
+      "ok": true,
+      "duration_ms": 3093.69,
+      "detail": {
+        "checks": {
+          "git_brief_has_memories_max_5": true,
+          "lookup_without_scene_skips_memory_read": true,
+          "non_git_uses_authorized_global_only": true,
+          "non_git_helpers_independent_of_memory": true,
+          "failure_skips_only_memory_section": true,
+          "memory_reads_confined_to_brief": true
+        },
+        "git_memory_lines": 5,
+        "memory_read_functions": [
+          "_build_brief_markdown"
+        ]
+      }
+    },
+    {
+      "name": "daily_review_index_export",
+      "ok": true,
+      "duration_ms": 3536.27,
+      "detail": {
+        "checks": {
+          "business_event_read_from_baton": true,
+          "memory_partition_from_service_snapshot": true,
+          "private_not_exported": true,
+          "old_local_public_memory_not_exported": true,
+          "index_has_source_and_provenance": true,
+          "index_has_rebuild_restriction_note": true,
+          "model_writeback_disabled": true,
+          "service_unavailable_preserves_state_and_daily": true,
+          "missing_source_preserves_existing": true,
+          "snapshot_dedup_by_source_id": true,
+          "daily_no_auto_memory_writeback": true,
+          "cli_review_valid_writes_page": true,
+          "cli_review_corrupt_source_fails_preserves_page": true,
+          "cli_review_missing_source_fails_preserves_page": true
+        },
+        "first_status": "completed",
+        "second_rc": 1,
+        "missing_source_rc": 1,
+        "dedup_count": 3
+      }
+    },
+    {
+      "name": "migration_scope_identity",
+      "ok": true,
+      "duration_ms": 1642.93,
+      "detail": {
+        "checks": {
+          "remember_binds_stable_scope_id": true,
+          "move_requires_explicit_migration": true,
+          "migration_report_keeps_scope_id": true,
+          "migration_records_host_and_alias": true,
+          "invalid_scope_id_rejected": true,
+          "service_memory_readable_after_rehost": true,
+          "no_extra_cross_scope_permission": true,
+          "ambiguous_alias_rejected": true
+        },
+        "scope_id": "proj_b2fe347736f563d100c7e8c9",
+        "aliases": [
+          "/private/var/folders/n1/c54b8ccx1vj5mmdy_8yt7fh40000gn/T/m5a-migrate-1zgwz5im/project-a"
+        ],
+        "ambiguous_results": {
+          "/private/var/folders/n1/c54b8ccx1vj5mmdy_8yt7fh40000gn/T/m5a-migrate-1zgwz5im/project-b": "ambiguous memory scope also present in another project",
+          "/private/var/folders/n1/c54b8ccx1vj5mmdy_8yt7fh40000gn/T/m5a-migrate-1zgwz5im/project-c": "ambiguous memory scope also present in another project"
+        }
+      }
+    },
+    {
+      "name": "failure_no_writeback_and_isolation",
+      "ok": true,
+      "duration_ms": 979.14,
+      "detail": {
+        "checks": {
+          "cli_recall_unavailable_explicit": true,
+          "cli_remember_unavailable_explicit": true,
+          "mcp_tool_unavailable_explicit": true,
+          "mcp_resource_unavailable_explicit": true,
+          "no_legacy_jsonl_fallback_write": true,
+          "m5a_copy_no_live_paths": true,
+          "m5a_copy_no_runtime_state": true,
+          "memory_port_stdlib_only": true
+        },
+        "forbidden_paths": [],
+        "runtime_state": [],
+        "third_party": [],
+        "recall_stderr": "ERROR: memory service unavailable"
+      }
+    }
+  ],
+  "validation_scope": {
+    "isolated_copy": "<memory-service>/m5a/baton-dev-copy",
+    "production_baton_untouched": true,
+    "legacy_reference_copy": "<memory-service>/m0/baton-dev-copy",
+    "no_real_memory_or_home_read": true,
+    "m5b_import_rehearsal": false,
+    "m6_real_migration": false
+  },
+  "notes": [
+    "All checks use synthetic data, temporary directories, an isolated BATON copy and loopback services.",
+    "No production BATON files, ~/.agent-baton, real memories, credentials or logs are read or written.",
+    "M5a runtime is service-only; the legacy implementation remains only in the isolated M0 reference copy.",
+    "M5b importer/rehearsal and M6 real migration remain separate authorization milestones."
+  ]
+}

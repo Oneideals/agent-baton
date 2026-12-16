@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T09:57:21Z",
+  "environment": {
+    "platform": "darwin",
+    "python": "3.13.18",
+    "sqlite": "3.55.0",
+    "workers": 8,
+    "writes_per_worker": 200
+  },
+  "workloads": {
+    "sqlite": {
+      "version": "3.55.0",
+      "write": {
+        "operations": 1600,
+        "elapsed_s": 0.2238,
+        "throughput_per_s": 7147.67,
+        "p50_ms": 0.04,
+        "p95_ms": 0.08,
+        "p99_ms": 0.11,
+        "max_ms": 211.26,
+        "errors": 0,
+        "error_types": [],
+        "completed": 1600
+      },
+      "backup": {
+        "elapsed_s": 0.001,
+        "bytes": 507904,
+        "rows": 1600,
+        "restore_ok": true
+      },
+      "revision_race": {
+        "attempts": 800,
+        "successes": 786,
+        "conflicts": 14,
+        "error_types": [],
+        "final_revision": 787,
+        "lost_update": false
+      },
+      "idempotency": {
+        "attempts": 400,
+        "elapsed_s": 0.0074,
+        "rows": 1,
+        "distinct_receipts": 1,
+        "errors": 0,
+        "error_types": [],
+        "single_row": true,
+        "stable_receipt": true
+      },
+      "crash": {
+        "acked_commits": 8888,
+        "rows_after_kill": 8888,
+        "integrity": "ok",
+        "lost_acknowledged_write": false
+      }
+    },
+    "postgres": {
+      "version": "postgres (PostgreSQL) 16.15",
+      "write": {
+        "operations": 1600,
+        "elapsed_s": 0.9749,
+        "throughput_per_s": 1641.24,
+        "p50_ms": 4.48,
+        "p95_ms": 6.1,
+        "p99_ms": 8.38,
+        "max_ms": 23.05,
+        "errors": 0,
+        "error_types": [],
+        "completed": 1600
+      },
+      "backup": {
+        "elapsed_s": 0.1349,
+        "bytes": 13658,
+        "restore_elapsed_s": 0.5449,
+        "restore_rows": 1600,
+        "restore_ok": true
+      },
+      "restart": {
+        "rows_before": 1600,
+        "rows_after": 1600,
+        "expected_rows": 1600,
+        "preserved": true,
+        "kind": "graceful container restart; not a kill -9 crash"
+      },
+      "revision_race": {
+        "attempts": 800,
+        "successes": 102,
+        "conflicts": 698,
+        "error_types": [],
+        "final_revision": 103,
+        "lost_update": false
+      },
+      "idempotency": {
+        "attempts": 400,
+        "elapsed_s": 0.1243,
+        "rows": 1,
+        "distinct_receipts": 1,
+        "errors": 0,
+        "error_types": [],
+        "single_row": true,
+        "stable_receipt": true
+      }
+    }
+  },
+  "pending": [],
+  "notes": [
+    "All data is synthetic.",
+    "PostgreSQL runs in a disposable Docker container with a dedicated volume.",
+    "Latency includes the client driver and commit, not network beyond loopback."
+  ]
+}

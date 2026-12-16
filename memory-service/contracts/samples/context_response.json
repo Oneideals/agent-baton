@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "memory_id": "mem_30",
+      "revision": 1,
+      "key": "project.agent_baton.memory_service.temp_root",
+      "text": "M0 验证使用临时根目录。",
+      "source_id": "session:2026-12-14:m0"
+    }
+  ],
+  "truncated": false,
+  "generated_by": "none",
+  "request_id": "req_0005"
+}

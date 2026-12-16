@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "ok": true,
+  "source": "<agent-baton>",
+  "tree_sha256": "b795cdf4d2d7318db253410e668439367ea051a586531cb4ff831df2f8052cca",
+  "checks": [
+    {
+      "name": "snapshot exists",
+      "ok": true,
+      "detail": "<memory-service>/m0/baton-dev-copy"
+    },
+    {
+      "name": "snapshot has files",
+      "ok": true,
+      "detail": "176 files"
+    },
+    {
+      "name": "snapshot excludes live state",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "status runs",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "status inspects temp project",
+      "ok": true,
+      "detail": "project: /private/var/folders/n1/c54b8ccx1vj5mmdy_8yt7fh40000gn/T/memory-service-m0-99eiige4/project"
+    },
+    {
+      "name": "remember runs",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "remember returns id",
+      "ok": true,
+      "detail": "fbed88ee-a585-4a3d-b695-71bf9cbd7660"
+    },
+    {
+      "name": "recall finds memory",
+      "ok": true,
+      "detail": "[lesson] m0-smoke (/private/var/folders/n1/c54b8ccx1vj5mmdy_8yt7fh40000gn/T/memory-service-m0-99eiige4/project, verified, 2026-12-14T09:40:03Z)\n  synthetic isolation probe\n  source=test/fbed88ee-a585-"
+    },
+    {
+      "name": "memory landed in synthetic project",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "temp baton home created",
+      "ok": true,
+      "detail": "/var/folders/n1/c54b8ccx1vj5mmdy_8yt7fh40000gn/T/memory-service-m0-99eiige4/baton-home"
+    },
+    {
+      "name": "default home follows HOME",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "copy loads its own lib",
+      "ok": true,
+      "detail": "<memory-service>/m0/baton-dev-copy/lib/baton_core.py"
+    },
+    {
+      "name": "copy has no live repo path",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

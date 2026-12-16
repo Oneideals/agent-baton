@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T11:06:37.631+00:00",
+  "mode": "sqlite WAL + synchronous=FULL, child SIGKILL",
+  "rounds": [
+    {
+      "acked": 110,
+      "rows": 111,
+      "missing": 0,
+      "mismatched": 0,
+      "duplicate_outbox_events": 0,
+      "extra_unacked_rows": 1,
+      "ok": true,
+      "round": 1,
+      "target_acks": 80,
+      "kill_after_ms": 45.0,
+      "child_stderr": "",
+      "db_bytes": 20480
+    },
+    {
+      "acked": 101,
+      "rows": 101,
+      "missing": 0,
+      "mismatched": 0,
+      "duplicate_outbox_events": 0,
+      "extra_unacked_rows": 0,
+      "ok": true,
+      "round": 2,
+      "target_acks": 80,
+      "kill_after_ms": 44.4,
+      "child_stderr": "",
+      "db_bytes": 20480
+    },
+    {
+      "acked": 110,
+      "rows": 111,
+      "missing": 0,
+      "mismatched": 0,
+      "duplicate_outbox_events": 0,
+      "extra_unacked_rows": 1,
+      "ok": true,
+      "round": 3,
+      "target_acks": 80,
+      "kill_after_ms": 45.4,
+      "child_stderr": "",
+      "db_bytes": 20480
+    },
+    {
+      "acked": 113,
+      "rows": 113,
+      "missing": 0,
+      "mismatched": 0,
+      "duplicate_outbox_events": 0,
+      "extra_unacked_rows": 0,
+      "ok": true,
+      "round": 4,
+      "target_acks": 80,
+      "kill_after_ms": 44.2,
+      "child_stderr": "",
+      "db_bytes": 20480
+    },
+    {
+      "acked": 133,
+      "rows": 133,
+      "missing": 0,
+      "mismatched": 0,
+      "duplicate_outbox_events": 0,
+      "extra_unacked_rows": 0,
+      "ok": true,
+      "round": 5,
+      "target_acks": 80,
+      "kill_after_ms": 45.2,
+      "child_stderr": "",
+      "db_bytes": 20480
+    }
+  ],
+  "ok": true,
+  "totals": {
+    "acked": 567,
+    "missing": 0,
+    "mismatched": 0,
+    "extra_unacked_rows": 2
+  },
+  "rpo": "acked writes 0; unacked writes may be present or absent",
+  "notes": [
+    "Each acknowledged revision and its outbox event were committed in one transaction.",
+    "Acknowledgement is appended and fsynced only after COMMIT returns.",
+    "SIGKILL leaves WAL recovery to the next reader; acked exact ids must remain.",
+    "Only synthetic ids and temporary files are used."
+  ]
+}

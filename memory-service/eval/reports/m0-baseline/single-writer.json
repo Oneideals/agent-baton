@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T11:32:49.476+00:00",
+  "second_writer_rejected": true,
+  "concurrent_writes": 100,
+  "allocated_revisions_unique": true,
+  "revision_check": {
+    "expected": 100,
+    "rows": 100,
+    "contiguous": true,
+    "revisions": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      "..."
+    ]
+  },
+  "ok": true,
+  "notes": [
+    "The child process holds fcntl.flock(LOCK_EX|LOCK_NB) on the service lock file.",
+    "A second process is rejected before it opens a write transaction.",
+    "Revision allocation is serialized by the service writer lock and BEGIN IMMEDIATE.",
+    "Only synthetic rows and a temporary directory are used."
+  ]
+}

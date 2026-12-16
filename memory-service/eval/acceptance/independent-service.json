@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T15:03:14.581+00:00",
+  "milestone": "M2-independent-service",
+  "ok": true,
+  "scenarios": [
+    {
+      "name": "http_write_query_revise",
+      "ok": true,
+      "detail": {
+        "create_status": 201,
+        "revise_status": 201,
+        "old_query_status": "empty",
+        "new_revision": 2
+      }
+    },
+    {
+      "name": "idempotent_replay_over_http",
+      "ok": true,
+      "detail": {
+        "replayed": true,
+        "same_body": true,
+        "revisions": 1
+      }
+    },
+    {
+      "name": "time_semantics_instant_date",
+      "ok": true,
+      "detail": {
+        "instant": "ok",
+        "date": "empty",
+        "before_recorded": "empty"
+      }
+    },
+    {
+      "name": "privacy_visibility_and_index",
+      "ok": true,
+      "detail": {
+        "limited_private_status": "empty",
+        "owner_private_status": "ok",
+        "fts_private_rows": 0,
+        "privatised_revision": 2
+      }
+    },
+    {
+      "name": "engine_offline_degraded_and_snapshot",
+      "ok": true,
+      "detail": {
+        "hybrid": "degraded",
+        "semantic_miss": "degraded",
+        "snapshot_complete": true,
+        "snapshot_items": 1
+      }
+    },
+    {
+      "name": "snapshot_pagination",
+      "ok": true,
+      "detail": {
+        "first_complete": false,
+        "second_complete": true,
+        "total_items": 3
+      }
+    },
+    {
+      "name": "context_budget",
+      "ok": true,
+      "detail": {
+        "truncated": true,
+        "item_chars": 12
+      }
+    },
+    {
+      "name": "governance_unavailable_503",
+      "ok": true,
+      "detail": {
+        "create_status": 201,
+        "unavailable_status": 503,
+        "code": "dependency_unavailable"
+      }
+    },
+    {
+      "name": "client_cli_mcp",
+      "ok": true,
+      "detail": {
+        "cli_create_revision": 1,
+        "cli_search_status": "ok",
+        "mcp_tool_count": 11,
+        "mcp_search_status": "ok"
+      }
+    },
+    {
+      "name": "security_guards",
+      "ok": true,
+      "detail": {
+        "token_file_0644_rejected": true,
+        "non_loopback_rejected": true,
+        "cross_tenant_status": 404,
+        "missing_auth_status": 403
+      }
+    }
+  ],
+  "notes": [
+    "Synthetic data only; every scenario runs against a temporary MEMORY_HOME and loopback port.",
+    "No retrieval engine is configured (EmptyEngine): basic writes, lexical reads and full snapshots work; semantic/hybrid requests degrade explicitly.",
+    "Governance store failure returns 503 dependency_unavailable, never an empty search result.",
+    "Runtime uses Python standard library only; no third-party packages are installed or imported."
+  ]
+}

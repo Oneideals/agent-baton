@@ -1,0 +1,20 @@
+{
+  "query": "M0 阶段如何隔离旧 BATON 的运行数据？",
+  "scopes": [
+    {
+      "tenant_id": "tenant-local",
+      "scope_id": "project-agent-baton",
+      "scope_type": "project"
+    },
+    {
+      "tenant_id": "tenant-local",
+      "scope_id": "global",
+      "scope_type": "global"
+    }
+  ],
+  "top_k": 5,
+  "mode": "hybrid",
+  "as_of": "2026-12-14T12:00:00+08:00",
+  "timezone": "Asia/Shanghai",
+  "min_receipt": "rcpt_01"
+}

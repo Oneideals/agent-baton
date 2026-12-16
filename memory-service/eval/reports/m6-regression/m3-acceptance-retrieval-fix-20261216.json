@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-16T02:19:07.099+00:00",
+  "milestone": "M3-intelligent-memory",
+  "source_lock_sha256": "188e29833df31f9e59dc1d32d6155006409c139cb64e60c081b7e49064263f1f",
+  "source_file_count": 40,
+  "m3_acceptance_sha256": "46b264e78711a07acc3500bf7ce7f90977a591f006fbc864239bb3a919b75906",
+  "synthetic_only": true,
+  "scenario_count": 9,
+  "passed": 9,
+  "failed": 0,
+  "ok": true,
+  "scenarios": [
+    {
+      "name": "adapter_protocol",
+      "ok": true,
+      "detail": {
+        "api_version": "1.3.2",
+        "recall_hits": 1,
+        "reflect_disabled": true,
+        "delete_404_idempotent": true,
+        "reflect_enabled_explicit": true,
+        "proxy_env_ignored": true,
+        "redirect_fail_closed": true,
+        "version_mismatch_fail_closed": true,
+        "invalid_metadata_normalized": "invalid_metadata"
+      }
+    },
+    {
+      "name": "projection_recovery",
+      "ok": true,
+      "detail": {
+        "jobs_created": 1,
+        "private_skipped": true,
+        "lease_rejected": true,
+        "retry_attempt": 3,
+        "generation": 2,
+        "new_bank": "ms-54cd17cf78e8cf0e117647c6c601c3cf",
+        "old_bank": "ms-873288a5e0a9dd258aba7d9c53ec0832",
+        "rebuild_cleanup_jobs": 1,
+        "cleanup_completed": "deleted",
+        "new_index_completed": "indexed",
+        "public_memory": true
+      }
+    },
+    {
+      "name": "worker_http_roundtrip",
+      "ok": true,
+      "detail": {
+        "indexed": 1,
+        "deleted": 1,
+        "doc_stored": true,
+        "doc_removed": true,
+        "jobs_pending": 0,
+        "jobs_deleted": 1
+      }
+    },
+    {
+      "name": "worker_rebuild_cleanup",
+      "ok": true,
+      "detail": {
+        "generation": 2,
+        "cleanup_jobs": 1,
+        "old_generation_stale": true,
+        "old_doc_removed": true,
+        "new_doc_indexed": true,
+        "revoke_delete_removed": true
+      }
+    },
+    {
+      "name": "hybrid_ranking_degraded",
+      "ok": true,
+      "detail": {
+        "hybrid_top": "mem_ffce0e674c4944a883f3fc8f136831ce",
+        "exact_score": 1.0,
+        "degraded_status": "degraded",
+        "degraded_items": 2,
+        "first_memory": true
+      }
+    },
+    {
+      "name": "multihop_abstain_privacy_conflict",
+      "ok": true,
+      "detail": {
+        "bridge_item": "mem_ecb169e80ae14da4969e9c7235613c69",
+        "bridge_sources": [
+          "src-eval-left",
+          "src-eval-right"
+        ],
+        "missing_predicate": "insufficient_evidence",
+        "wrong_identifier": "empty",
+        "private_hidden": "empty",
+        "private_authorized": "ok",
+        "conflict": "conflict",
+        "left_memory": true
+      }
+    },
+    {
+      "name": "multihop_bounds_and_evidence",
+      "ok": true,
+      "detail": {
+        "two_hop_status": "ok",
+        "two_hop_item": "mem_92668aa4c9d047ae97cc6ed1c50154c5",
+        "two_hop_sources": [
+          "src-eval-a",
+          "src-eval-b",
+          "src-eval-c"
+        ],
+        "three_hop_status": "insufficient_evidence",
+        "missing_predicate_status": "insufficient_evidence",
+        "first_memory": true
+      }
+    },
+    {
+      "name": "lexical_degraded_evidence_gates",
+      "ok": true,
+      "detail": {
+        "lexical_numeric_mismatch": "empty",
+        "degraded_numeric_mismatch": "degraded",
+        "degraded_reason": "semantic engine unavailable (offline); lexical results only",
+        "unrelated_hard_identifier": "empty",
+        "missing_cjk_predicate": "insufficient_evidence"
+      }
+    },
+    {
+      "name": "status_defaults",
+      "ok": true,
+      "detail": {
+        "capabilities": {
+          "governance": true,
+          "lexical_search": true,
+          "semantic": true,
+          "engine": true,
+          "snapshot": true,
+          "context": true,
+          "indexing": true,
+          "multihop": true,
+          "abstain": true,
+          "reflect": false,
+          "llm_extraction": false,
+          "private_semantic": false
+        },
+        "jobs_pending": 0
+      }
+    }
+  ],
+  "notes": [
+    "All scenarios use synthetic memories in temporary MEMORY_HOME directories; no BATON data or real credentials are read.",
+    "The Hindsight adapter is exercised over loopback HTTP against an in-process stub; the frozen 320-case v4 evaluation uses the isolated official Hindsight 1.3.2 service and is stored in m3/v4-eval.json."
+  ]
+}

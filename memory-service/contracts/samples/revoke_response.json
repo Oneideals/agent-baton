@@ -1,0 +1,10 @@
+{
+  "memory_id": "mem_02",
+  "revision": 3,
+  "revoked": true,
+  "receipt": "rcpt-revoke-01",
+  "cleanup": {
+    "engine_pending": 1,
+    "cache_pending": 0
+  }
+}

@@ -1,0 +1,385 @@
+{
+  "schema_version": 1,
+  "sample_size": 3,
+  "reports": [
+    "m0/db-run-1.json",
+    "m0/db-run-2.json",
+    "m0/db-run-3.json"
+  ],
+  "all_ok": true,
+  "failures": [],
+  "backends": {
+    "postgres": {
+      "backup.bytes": {
+        "samples": 3,
+        "min": 13658,
+        "median": 13663,
+        "max": 13738
+      },
+      "backup.elapsed_s": {
+        "samples": 3,
+        "min": 0.1349,
+        "median": 0.1862,
+        "max": 0.192
+      },
+      "backup.restore_elapsed_s": {
+        "samples": 3,
+        "min": 0.5279,
+        "median": 0.5449,
+        "max": 0.5671
+      },
+      "backup.restore_ok": {
+        "samples": 3,
+        "all_true": true,
+        "true_count": 3
+      },
+      "backup.restore_rows": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "idempotency.attempts": {
+        "samples": 3,
+        "min": 400,
+        "median": 400,
+        "max": 400
+      },
+      "idempotency.distinct_receipts": {
+        "samples": 3,
+        "min": 1,
+        "median": 1,
+        "max": 1
+      },
+      "idempotency.elapsed_s": {
+        "samples": 3,
+        "min": 0.1064,
+        "median": 0.1101,
+        "max": 0.1243
+      },
+      "idempotency.error_types": {
+        "samples": 3
+      },
+      "idempotency.errors": {
+        "samples": 3,
+        "min": 0,
+        "median": 0,
+        "max": 0
+      },
+      "idempotency.rows": {
+        "samples": 3,
+        "min": 1,
+        "median": 1,
+        "max": 1
+      },
+      "idempotency.single_row": {
+        "samples": 3,
+        "all_true": true,
+        "true_count": 3
+      },
+      "idempotency.stable_receipt": {
+        "samples": 3,
+        "all_true": true,
+        "true_count": 3
+      },
+      "restart.expected_rows": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "restart.kind": {
+        "samples": 3,
+        "values": [
+          "graceful container restart; not a kill -9 crash"
+        ]
+      },
+      "restart.preserved": {
+        "samples": 3,
+        "all_true": true,
+        "true_count": 3
+      },
+      "restart.rows_after": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "restart.rows_before": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "revision_race.attempts": {
+        "samples": 3,
+        "min": 800,
+        "median": 800,
+        "max": 800
+      },
+      "revision_race.conflicts": {
+        "samples": 3,
+        "min": 698,
+        "median": 699,
+        "max": 700
+      },
+      "revision_race.error_types": {
+        "samples": 3
+      },
+      "revision_race.final_revision": {
+        "samples": 3,
+        "min": 101,
+        "median": 102,
+        "max": 103
+      },
+      "revision_race.lost_update": {
+        "samples": 3,
+        "all_true": false,
+        "true_count": 0
+      },
+      "revision_race.successes": {
+        "samples": 3,
+        "min": 100,
+        "median": 101,
+        "max": 102
+      },
+      "write.completed": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "write.elapsed_s": {
+        "samples": 3,
+        "min": 0.9313,
+        "median": 0.9749,
+        "max": 1.2037
+      },
+      "write.error_types": {
+        "samples": 3
+      },
+      "write.errors": {
+        "samples": 3,
+        "min": 0,
+        "median": 0,
+        "max": 0
+      },
+      "write.max_ms": {
+        "samples": 3,
+        "min": 23.05,
+        "median": 25.07,
+        "max": 26.68
+      },
+      "write.operations": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "write.p50_ms": {
+        "samples": 3,
+        "min": 4.09,
+        "median": 4.48,
+        "max": 4.57
+      },
+      "write.p95_ms": {
+        "samples": 3,
+        "min": 6.1,
+        "median": 6.2,
+        "max": 17.07
+      },
+      "write.p99_ms": {
+        "samples": 3,
+        "min": 8.38,
+        "median": 15.0,
+        "max": 24.54
+      },
+      "write.throughput_per_s": {
+        "samples": 3,
+        "min": 1329.24,
+        "median": 1641.24,
+        "max": 1717.97
+      }
+    },
+    "sqlite": {
+      "backup.bytes": {
+        "samples": 3,
+        "min": 503808,
+        "median": 507904,
+        "max": 520192
+      },
+      "backup.elapsed_s": {
+        "samples": 3,
+        "min": 0.0008,
+        "median": 0.0009,
+        "max": 0.001
+      },
+      "backup.restore_ok": {
+        "samples": 3,
+        "all_true": true,
+        "true_count": 3
+      },
+      "backup.rows": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "crash.acked_commits": {
+        "samples": 3,
+        "min": 8863,
+        "median": 8888,
+        "max": 8987
+      },
+      "crash.integrity": {
+        "samples": 3,
+        "values": [
+          "ok"
+        ]
+      },
+      "crash.lost_acknowledged_write": {
+        "samples": 3,
+        "all_true": false,
+        "true_count": 0
+      },
+      "crash.rows_after_kill": {
+        "samples": 3,
+        "min": 8864,
+        "median": 8888,
+        "max": 8987
+      },
+      "idempotency.attempts": {
+        "samples": 3,
+        "min": 400,
+        "median": 400,
+        "max": 400
+      },
+      "idempotency.distinct_receipts": {
+        "samples": 3,
+        "min": 1,
+        "median": 1,
+        "max": 1
+      },
+      "idempotency.elapsed_s": {
+        "samples": 3,
+        "min": 0.0074,
+        "median": 0.0125,
+        "max": 0.0144
+      },
+      "idempotency.error_types": {
+        "samples": 3
+      },
+      "idempotency.errors": {
+        "samples": 3,
+        "min": 0,
+        "median": 0,
+        "max": 0
+      },
+      "idempotency.rows": {
+        "samples": 3,
+        "min": 1,
+        "median": 1,
+        "max": 1
+      },
+      "idempotency.single_row": {
+        "samples": 3,
+        "all_true": true,
+        "true_count": 3
+      },
+      "idempotency.stable_receipt": {
+        "samples": 3,
+        "all_true": true,
+        "true_count": 3
+      },
+      "revision_race.attempts": {
+        "samples": 3,
+        "min": 800,
+        "median": 800,
+        "max": 800
+      },
+      "revision_race.conflicts": {
+        "samples": 3,
+        "min": 14,
+        "median": 16,
+        "max": 20
+      },
+      "revision_race.error_types": {
+        "samples": 3
+      },
+      "revision_race.final_revision": {
+        "samples": 3,
+        "min": 781,
+        "median": 785,
+        "max": 787
+      },
+      "revision_race.lost_update": {
+        "samples": 3,
+        "all_true": false,
+        "true_count": 0
+      },
+      "revision_race.successes": {
+        "samples": 3,
+        "min": 780,
+        "median": 784,
+        "max": 786
+      },
+      "write.completed": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "write.elapsed_s": {
+        "samples": 3,
+        "min": 0.1622,
+        "median": 0.2168,
+        "max": 0.2238
+      },
+      "write.error_types": {
+        "samples": 3
+      },
+      "write.errors": {
+        "samples": 3,
+        "min": 0,
+        "median": 0,
+        "max": 0
+      },
+      "write.max_ms": {
+        "samples": 3,
+        "min": 152.24,
+        "median": 205.08,
+        "max": 211.26
+      },
+      "write.operations": {
+        "samples": 3,
+        "min": 1600,
+        "median": 1600,
+        "max": 1600
+      },
+      "write.p50_ms": {
+        "samples": 3,
+        "min": 0.04,
+        "median": 0.04,
+        "max": 0.04
+      },
+      "write.p95_ms": {
+        "samples": 3,
+        "min": 0.08,
+        "median": 0.08,
+        "max": 0.08
+      },
+      "write.p99_ms": {
+        "samples": 3,
+        "min": 0.09,
+        "median": 0.11,
+        "max": 0.13
+      },
+      "write.throughput_per_s": {
+        "samples": 3,
+        "min": 7147.67,
+        "median": 7378.75,
+        "max": 9862.67
+      }
+    }
+  }
+}

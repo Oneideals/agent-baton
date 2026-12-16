@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.__USER__.baton-daily-review</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__HOME__/.config/memory-service/bin/client-exec</string>
+		<string>/opt/homebrew/bin/python3.13</string>
+		<string>-I</string>
+		<string>__HOME__/Documents/Infra/agent-baton-prod/scripts/baton_daily_review.py</string>
+		<string>--root</string>
+		<string>__HOME__/.agent-baton</string>
+		<string>--vault</string>
+		<string>/Volumes/External/同步空间/Obsidian/AI-Agents-Memory</string>
+		<string>--state</string>
+		<string>__LOG_ROOT__/agent-baton/daily-review.json</string>
+		<string>--timezone</string>
+		<string>Asia/Shanghai</string>
+		<string>--hour</string>
+		<string>22</string>
+		<string>--require-mount</string>
+		<string>/Volumes/External</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>AGENT_BATON_HOME</key>
+		<string>__HOME__/.agent-baton</string>
+		<key>BATON_MEMORY_VAULT</key>
+		<string>/Volumes/External/同步空间/Obsidian/AI-Agents-Memory</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>22</integer>
+		<key>Minute</key>
+		<integer>0</integer>
+	</dict>
+	<key>StartInterval</key>
+	<integer>1800</integer>
+	<key>StartOnMount</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>__LOG_ROOT__/agent-baton/daily-review.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>__LOG_ROOT__/agent-baton/daily-review.err.log</string>
+</dict>
+</plist>

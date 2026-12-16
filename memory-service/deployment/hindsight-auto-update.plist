@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.__USER__.hindsight-auto-update</string>
+
+	<!-- 每日检查 Hindsight 上游发布：新版本能直接升级就升，不能就通过 Alma 通知。
+	     引擎与 Worker 保持关闭；本任务只替换 memory-service-hindsight-formal/venv 与版本 pin。
+	     与 update-dev-tools 一样，机器当时在睡觉时 launchd 在唤醒后补跑一次。 -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/python3.13</string>
+		<string>-I</string>
+		<string>-B</string>
+		<string>__REPO_ROOT__/tools/hindsight_auto_update.py</string>
+		<string>--apply</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>__REPO_ROOT__</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>__HOME__/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>HOME</key>
+		<string>__HOME__</string>
+	</dict>
+
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>10</integer>
+		<key>Minute</key>
+		<integer>30</integer>
+	</dict>
+
+	<key>RunAtLoad</key>
+	<false/>
+
+	<key>ProcessType</key>
+	<string>Background</string>
+
+	<key>LowPriorityIO</key>
+	<true/>
+
+	<key>StandardOutPath</key>
+	<string>__LOG_ROOT__/memory-service/hindsight-auto-update/launchd.out</string>
+
+	<key>StandardErrorPath</key>
+	<string>__LOG_ROOT__/memory-service/hindsight-auto-update/launchd.err</string>
+</dict>
+</plist>

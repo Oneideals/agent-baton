@@ -1,0 +1,293 @@
+{
+  "declared_dependencies": [],
+  "generated_at": "2026-12-16T17:11:57+00:00",
+  "git": {
+    "available": true,
+    "commit": "7aeff392e7a206eb7cc6b42fd93a547434fc0060",
+    "note": "HEAD commit at lock refresh; hashes reflect the working tree"
+  },
+  "migration_source_files": [
+    {
+      "bytes": 145,
+      "path": "migration/baton/__init__.py",
+      "sha256": "0a23c88481d91e0f2efab1619a13a503003062ebea523f38d134fa8f9a5aaa03"
+    },
+    {
+      "bytes": 79,
+      "path": "migration/baton/__main__.py",
+      "sha256": "307299fda7b77d22c64cb51430ec75e5f59d78e9c948786afb3b2544fe45e4b7"
+    },
+    {
+      "bytes": 13648,
+      "path": "migration/baton/cli.py",
+      "sha256": "768dfbfd165197b4d6f7eb9a1784a35bc8ed47ac3cb8310510d14b2a4e1400c5"
+    },
+    {
+      "bytes": 4227,
+      "path": "migration/baton/common.py",
+      "sha256": "c34c2569aae27c350a515f4f4881883a605bbe1eea1378746fadfc2f981f036b"
+    },
+    {
+      "bytes": 19401,
+      "path": "migration/baton/fallback.py",
+      "sha256": "75bcc6c8171aa2cd1196ff95617394513866f9dfe26e50c472b9b3f588c9c97c"
+    },
+    {
+      "bytes": 17071,
+      "path": "migration/baton/importer.py",
+      "sha256": "d688bbbdac6c1e24f64f04909f5aa4449df5ab6815a0ec3527be561aaba4670c"
+    },
+    {
+      "bytes": 12663,
+      "path": "migration/baton/plan.py",
+      "sha256": "36b44b413eaca64cedb89732c9fc2cf0ec3e4e1da0090926bf17b65ba2289665"
+    },
+    {
+      "bytes": 30658,
+      "path": "migration/baton/reconcile.py",
+      "sha256": "9eaa92da17a46eb3a572dbda726ad5c40a9028135c4af746286c8383a1aa1314"
+    },
+    {
+      "bytes": 46526,
+      "path": "migration/baton/source.py",
+      "sha256": "922aa3881bc44607c1752d27ef1f558cba54c7c09cd5606a1620f7e8533eb7e8"
+    },
+    {
+      "bytes": 21315,
+      "path": "migration/baton/window.py",
+      "sha256": "7f271858b429523e7611c11a376efbe51017104c2b61bbbcfe5d59c748f0e70f"
+    }
+  ],
+  "migration_source_lock_sha256": "b906508eada896134018e8c510c5c2207a80ff91c9c7deacbaa083b095bf3f0e",
+  "milestone": "M6-formal-migration",
+  "notes": [
+    "不改动现有验收通过的运行时代码；本文件仅记录 G5/D1 所需当前代码版本指纹。",
+    "locks/history/m2-dependency-lock.json 与 locks/history/m4-hindsight-dependency-lock.json 为历史 Schema v4 锁，当前 M5b/M6 工作树有增量变更；本文件为当前工作树记录。",
+    "目标服务运行时不引入第三方依赖；引擎/Worker 按方案 B 在 M6 窗口内保持关闭。",
+    "2026-12-15T18:01:10+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T02:17:58+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T08:43:32+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T11:09:55+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T11:10:00+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T12:11:46+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T14:26:30+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T14:58:40+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-16T17:11:57+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。"
+  ],
+  "platform": {
+    "machine": "arm64",
+    "release": "27.2.0",
+    "system": "Darwin"
+  },
+  "pyproject_sha256": "9fc0bf98b5c80ec7bfbe9185477fa2fb5dfca6a28d2206fb0b7c4f100b40c8d3",
+  "python": {
+    "implementation": "CPython",
+    "requires": ">=3.11",
+    "version": "3.13.18"
+  },
+  "runtime": "python-stdlib-only",
+  "runtime_source_files": [
+    {
+      "bytes": 761,
+      "path": "service/__init__.py",
+      "sha256": "83fdf339364466a49db90146d89d7c0dfd62e03f9346284993a7926ad70bac9c"
+    },
+    {
+      "bytes": 254,
+      "path": "service/api/__init__.py",
+      "sha256": "92446a19fcc0757a4fc77cf9eeb7934dc131ef8fd82a8f72000681da727f63c2"
+    },
+    {
+      "bytes": 33799,
+      "path": "service/api/app.py",
+      "sha256": "9918e16ecc0045566a2c8b08a9504ae52e251156a8789a94152be750b8221e83"
+    },
+    {
+      "bytes": 8281,
+      "path": "service/api/server.py",
+      "sha256": "af4a00a77f8cc042283dd750a766b6d93c2cdeb2a807aa13dd699e9fee462dbe"
+    },
+    {
+      "bytes": 60,
+      "path": "service/domain/__init__.py",
+      "sha256": "a091500330b7ac038acf00915c7b942e3e52bf796eca4ac2ac00f1938b375303"
+    },
+    {
+      "bytes": 48790,
+      "path": "service/domain/governance.py",
+      "sha256": "9bf8b84eb7468aaedc665db4023cf21b19f6183ee3e7eb43073daba2a7b0f1c5"
+    },
+    {
+      "bytes": 3882,
+      "path": "service/domain/idempotency_store.py",
+      "sha256": "d88bf47011cde992da8da95a5a1255ae12892b883d71438d039fb1594d59fc73"
+    },
+    {
+      "bytes": 50353,
+      "path": "service/domain/projection.py",
+      "sha256": "b18bd281678821cd72b8d90b5037e4378bad553a850aa923f4ab6ddeb112799b"
+    },
+    {
+      "bytes": 37949,
+      "path": "service/domain/recovery.py",
+      "sha256": "98e6d0fbec8a66586e64955f4222c0c55771f10629bd7a0b32d0a3c19a9e0e26"
+    },
+    {
+      "bytes": 3124,
+      "path": "service/domain/service.py",
+      "sha256": "98a269892f67e60133e1af4bb72ed4e709a185f99232cae3e8a241a0cef03a81"
+    },
+    {
+      "bytes": 70212,
+      "path": "service/domain/upgrade.py",
+      "sha256": "b1a3286fe03698f55cf356b276f5b45a514de48400c7b29b42703fe480c7f263"
+    },
+    {
+      "bytes": 448,
+      "path": "service/domain/viewer.py",
+      "sha256": "287dfd3f17e65345cac72020142dd235790a0e29d3450b70a178dff7feb0e254"
+    },
+    {
+      "bytes": 1792,
+      "path": "service/errors.py",
+      "sha256": "cff36c8948c365577a5c0ccdb933caf15f01398e80569ce673cf012945647f3d"
+    },
+    {
+      "bytes": 1187,
+      "path": "service/ids.py",
+      "sha256": "1062ad26ea7abbabf11b8fcda7377e85b6b1eec46483e6dd6f041d2d497d0fa3"
+    },
+    {
+      "bytes": 58,
+      "path": "service/retrieval/__init__.py",
+      "sha256": "f7484e6c5ab46d8c90f028a2e214221d1b6ea35df44fb7a163b17922bc419a31"
+    },
+    {
+      "bytes": 56341,
+      "path": "service/retrieval/intelligent.py",
+      "sha256": "27463270ab323f4462c4cd24eab161df9df22cb656b7bbd8be95ce19e3d2a912"
+    },
+    {
+      "bytes": 30358,
+      "path": "service/retrieval/lexical.py",
+      "sha256": "92d7bda143eff37dcd34c3e535ef25fb9a39b04af45069347184eeb22ecd214a"
+    },
+    {
+      "bytes": 60,
+      "path": "service/storage/__init__.py",
+      "sha256": "2a3c60ffd729e92fa2fe84e2ace84a6f57b0e15a5450d841465164c56f25bc4d"
+    },
+    {
+      "bytes": 14837,
+      "path": "service/storage/database.py",
+      "sha256": "e0a9d726b501f8c390c23806e7e6375917770383caa27e1b4efefd00ab4146d3"
+    },
+    {
+      "bytes": 7125,
+      "path": "service/storage/ledger.py",
+      "sha256": "11e4b90215e553e9d3225766c0da0156357709967968f5714b49e3cbb47033a2"
+    },
+    {
+      "bytes": 11266,
+      "path": "service/storage/schema.sql",
+      "sha256": "40162cea90aff540b2e4ea41d7e041c1bc051ee9f37da296d13ffbaaa38ada4e"
+    },
+    {
+      "bytes": 83,
+      "path": "clients/__init__.py",
+      "sha256": "a1499b0493c2438c6cf38f68a38e146e13b5a4001f964033905b18a3995b8a36"
+    },
+    {
+      "bytes": 9011,
+      "path": "clients/cli.py",
+      "sha256": "e99b06020f55e439eeccae46a39b719aec5eeb7e2dd8e1a099b48091725ee0db"
+    },
+    {
+      "bytes": 12793,
+      "path": "clients/mcp_server.py",
+      "sha256": "de805a75e2d9e87dc5438e5341557b08a7abf6fed38bdf9462191884bea1552a"
+    },
+    {
+      "bytes": 6498,
+      "path": "clients/memory_client.py",
+      "sha256": "95665575f35f4162c7dc5a120d314a6696cb1060006996dc8d6b7d17f447b339"
+    },
+    {
+      "bytes": 402,
+      "path": "contracts/__init__.py",
+      "sha256": "5a57d7d00712b2a24064f306db9739429509f170d64d5bec7ca2042e6f0a6f0d"
+    },
+    {
+      "bytes": 3194,
+      "path": "contracts/api_v1.py",
+      "sha256": "28b14a1b44a583117777735e74ce74786f4fd327637ff81f59f2edcafae1dce6"
+    },
+    {
+      "bytes": 5839,
+      "path": "contracts/idempotency.py",
+      "sha256": "6b6abf7f2a5f8e4faf3e0e89858077dae0e2c22e7f5ba76c55c7cf2ca70ad4a7"
+    },
+    {
+      "bytes": 13966,
+      "path": "contracts/schemas.py",
+      "sha256": "5cb4043f6c0d91c5be23c891eed1d06f82cc2f384bb5d6c0bcb975f3d366b98e"
+    },
+    {
+      "bytes": 1107,
+      "path": "contracts/semantics.py",
+      "sha256": "3a6e3df56861cebb750ebcb160803a73e076075befda353caa0b498fcbc65a8a"
+    },
+    {
+      "bytes": 3989,
+      "path": "contracts/validate.py",
+      "sha256": "07a3b65e6838fb9770ae6305dc2b7c2609ae912245774b62717cc4d757b5444c"
+    },
+    {
+      "bytes": 149,
+      "path": "adapters/__init__.py",
+      "sha256": "88e4fbeebf7a00968e947ebfc1e83b8a7b39371105f8dadb717e946b1d9d76f5"
+    },
+    {
+      "bytes": 135,
+      "path": "adapters/hindsight/__init__.py",
+      "sha256": "5879514161f8814d0154a44547ca6b0f703f514f4c26f8d94e5df3865253a2f1"
+    },
+    {
+      "bytes": 805,
+      "path": "adapters/hindsight/banks.py",
+      "sha256": "6c5fe65d8dc52d897933e6b95bae121b9ddb43c81c5b7bc78ab5ee495392ea37"
+    },
+    {
+      "bytes": 1282,
+      "path": "adapters/hindsight/capabilities.py",
+      "sha256": "3ca52ebbd8157d77af28137749ef25e7283590b18935c9cd766c99bd3fe5b211"
+    },
+    {
+      "bytes": 1986,
+      "path": "adapters/hindsight/empty_engine.py",
+      "sha256": "74f37972c23b906dea237801555943ef0d0b77810f18b28d2a98c92ef44e2f81"
+    },
+    {
+      "bytes": 24024,
+      "path": "adapters/hindsight/http_engine.py",
+      "sha256": "74ad54d109d13648d1f71d5fd87ea704b41a91601caa6f56ffa1b306956424ba"
+    },
+    {
+      "bytes": 3205,
+      "path": "adapters/hindsight/protocol.py",
+      "sha256": "2f2b9a3a26998e62476510671a2b87380878329746ed5e22baacf6652d3ee23d"
+    },
+    {
+      "bytes": 0,
+      "path": "workers/__init__.py",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 19303,
+      "path": "workers/projection_worker.py",
+      "sha256": "ea35441085a6162e145598c9c3edd187e8b5fb0b3bf056ad40b72efc8dfaee75"
+    }
+  ],
+  "runtime_source_lock_sha256": "7327563d220cc3b441e844d3c07da68346e7f73585b89f5f80ad9d095aad3fa6",
+  "schema_version": 1
+}

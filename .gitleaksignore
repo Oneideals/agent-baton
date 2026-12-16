@@ -1,0 +1,6 @@
+# Known false positives carried over with the memory-service merge: the literal
+# reason="secret" in the M1 privacy acceptance scenario, and SHA-256 evidence
+# digests in the frozen preflight record.
+memory-service/tools/m1_acceptance.py:generic-api-key:96
+memory-service/eval/acceptance/M6-PREFLIGHT-PREP-20261215.json:generic-api-key:6
+memory-service/eval/acceptance/M6-PREFLIGHT-PREP-20261215.json:generic-api-key:25

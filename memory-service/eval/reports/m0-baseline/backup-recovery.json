@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T13:03:29.250+00:00",
+  "scenarios": [
+    {
+      "name": "restore_stale_backup_replay_deletion_ledger",
+      "ok": true,
+      "corrupt_primary_detected": true,
+      "ledger_errors": [],
+      "restored": {
+        "rows": 100,
+        "deleted": 3,
+        "revived_deleted": 0,
+        "live_private_rows": 5,
+        "post_backup_revisions": 0
+      },
+      "rto_ms": 0.93,
+      "deletion_rpo": "0 (ledger fsynced before DB update)",
+      "non_deleted_rpo": "0 for this scenario (no post-backup updates)"
+    },
+    {
+      "name": "restore_quantifies_backup_rpo",
+      "ok": true,
+      "restored": {
+        "rows": 100,
+        "deleted": 0,
+        "revived_deleted": 0,
+        "live_private_rows": 5,
+        "post_backup_revisions": 0
+      },
+      "stale_post_backup_rows": 5,
+      "simulated_backup_interval_seconds": 300,
+      "non_deleted_rpo": "<= 300 s (backup interval); measured stale rows = 5",
+      "rto_ms": 0.93
+    },
+    {
+      "name": "recovery_rejected_missing_ledger",
+      "ok": true,
+      "mode": "missing",
+      "errors": [
+        "deletion ledger missing"
+      ],
+      "restore_rejected": true,
+      "restored_file_created": false
+    },
+    {
+      "name": "recovery_rejected_empty_ledger",
+      "ok": true,
+      "mode": "empty",
+      "errors": [
+        "ledger truncated: head seq 3 > ledger entries 0"
+      ],
+      "restore_rejected": true,
+      "restored_file_created": false
+    },
+    {
+      "name": "recovery_rejected_truncated_ledger",
+      "ok": true,
+      "mode": "truncated",
+      "errors": [
+        "ledger truncated: head seq 3 > ledger entries 2"
+      ],
+      "restore_rejected": true,
+      "restored_file_created": false
+    },
+    {
+      "name": "deletion_ledger_tamper_detected",
+      "ok": true,
+      "errors": [
+        "entry 2: hash mismatch"
+      ],
+      "restore_rejected": true,
+      "restored_file_created": false
+    },
+    {
+      "name": "private_content_purged_after_restore",
+      "ok": true,
+      "restored": {
+        "rows": 40,
+        "deleted": 1,
+        "revived_deleted": 0,
+        "live_private_rows": 1,
+        "post_backup_revisions": 0
+      },
+      "target": {
+        "memory_id": "m-0017",
+        "deleted": 1,
+        "text": "",
+        "visibility": "private"
+      },
+      "rto_ms": 0.94
+    }
+  ],
+  "ok": true,
+  "rpo_rto": [
+    {
+      "failure": "process crash",
+      "rpo": "0 for acknowledged writes",
+      "rto": "WAL recovery; seconds",
+      "evidence": "crash-durability.json"
+    },
+    {
+      "failure": "database file corruption",
+      "rpo": "non-deleted data bounded by backup interval; deletion intent 0",
+      "rto": "restore + integrity check + ledger replay; target <= 30 min",
+      "evidence": "this report"
+    },
+    {
+      "failure": "worker projection loss",
+      "rpo": "0 (rebuild from revisions/outbox)",
+      "rto": "proportional to corpus; single worker 100k current projections extrapolate to about 3.65 h (M0.7 capacity); parallel sharding is an M4 target",
+      "evidence": "M0.7 capacity/rebuild test"
+    },
+    {
+      "failure": "deletion ledger lost",
+      "rpo": "0 target with fsync + second copy; if lost, block serving",
+      "rto": "restore replicated ledger before opening reads",
+      "evidence": "missing/empty/truncated/tamper scenarios; all reject restore"
+    }
+  ],
+  "notes": [
+    "All records are synthetic; no production database, memory or credential is read.",
+    "The deletion ledger is fsynced before the database update and replayed before serving.",
+    "The independent ledger head anchor makes a missing, empty or tail-truncated ledger fail closed.",
+    "A stale backup may contain deleted content, but replay purges the row text as well as hiding it.",
+    "The backup interval is the bound for non-deleted post-backup updates; the M4 drill must measure the production interval."
+  ]
+}

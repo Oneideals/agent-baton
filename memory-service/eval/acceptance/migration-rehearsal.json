@@ -1,0 +1,552 @@
+{
+  "generated_at": "2026-12-15T04:58:46.332Z",
+  "isolation": {
+    "legacy_sources_unchanged": true,
+    "loopback_service_only": true,
+    "production_baton_untouched": true,
+    "synthetic_only": true,
+    "temporary_directory_isolated": true
+  },
+  "milestone": "M5b",
+  "ok": true,
+  "scenarios": {
+    "empty_project_events_allowed": {
+      "counts": {
+        "duplicate_records": 1,
+        "events_total": 15,
+        "memory_events_occurrences": 13,
+        "non_memory_events": 2,
+        "projects": 3,
+        "source_files": 6,
+        "unique_memory_events": 12
+      },
+      "drift_ok": true,
+      "ok": true,
+      "plan_counts": {
+        "duplicate_records": 1,
+        "events_total": 15,
+        "memory_events_occurrences": 13,
+        "non_memory_events": 2,
+        "private_streams": 2,
+        "projects": 3,
+        "revisions": 12,
+        "revoked_streams": 2,
+        "source_files": 6,
+        "streams": 9,
+        "unique_memory_events": 12
+      },
+      "source_unchanged": true,
+      "verify_ok": true,
+      "zero_event_project_present": true,
+      "zero_event_source_bytes": 0,
+      "zero_event_source_events": 0
+    },
+    "engine_failure_lexical_fallback": {
+      "http_status": 200,
+      "item_keys": [
+        "k_pub"
+      ],
+      "new_write_point_preserved": true,
+      "ok": true,
+      "response_status": "degraded",
+      "retrieval": "lexical"
+    },
+    "fail_closed_sources": {
+      "cases": {
+        "ambiguous_seq": {
+          "expected": "sequence_ambiguous",
+          "ok": true,
+          "raised": "sequence_ambiguous"
+        },
+        "busy_lock": {
+          "expected": "source_busy",
+          "ok": true,
+          "raised": "source_busy"
+        },
+        "corrupt_json": {
+          "expected": "source_corrupt",
+          "ok": true,
+          "raised": "source_corrupt"
+        },
+        "missing_unmounted_project": {
+          "expected": "source_missing",
+          "ok": true,
+          "raised": "source_missing"
+        },
+        "private_public_transition": {
+          "expected": "private_public_transition",
+          "ok": true,
+          "raised": "private_public_transition"
+        },
+        "same_id_content_conflict": {
+          "expected": "same_id_content_conflict",
+          "ok": true,
+          "raised": "same_id_content_conflict"
+        },
+        "unmapped_project_identity": {
+          "expected": "unmapped_project_scope",
+          "ok": true,
+          "raised": "unmapped_project_scope"
+        }
+      },
+      "drift_detected_after_source_write": true,
+      "drift_file_changes": 1,
+      "ok": true
+    },
+    "failure_boundary_decisions": {
+      "decisions": {
+        "after_open_engine": {
+          "action": "keep_new_write_point_with_lexical_fallback",
+          "boundary": "after_open",
+          "forbid_old_db_switch": true,
+          "lexical_fallback": true,
+          "new_governance_db_is_sole_write_point": true
+        },
+        "after_open_service": {
+          "action": "keep_new_write_point_with_compatible_fallback",
+          "boundary": "after_open",
+          "compatible_fallback_read_only": true,
+          "forbid_old_db_switch": true,
+          "new_governance_db_is_sole_write_point": true
+        },
+        "before_open": {
+          "action": "abort_and_restore_old",
+          "boundary": "before_open",
+          "isolate_batch": true,
+          "keep_new_closed": true,
+          "restore_legacy_clients_and_tasks": true,
+          "sources_unchanged": true,
+          "verify_legacy_read_write": true
+        },
+        "uncertain_governance": {
+          "action": "pause_uncertain_reads_and_writes",
+          "assume_post_open_if_writes_possible": true,
+          "boundary": "after_open",
+          "forbid_old_db_switch": true,
+          "inspect_switch_record_and_receipts": true,
+          "replay": [
+            "later_changes",
+            "deletes",
+            "permission_changes"
+          ],
+          "restore_from": "independent_backup",
+          "verify_before_reopen": true,
+          "writes_maybe_accepted": true
+        }
+      },
+      "ok": true
+    },
+    "import_interrupted": {
+      "ok": true,
+      "recorded_operations": 3,
+      "status": "interrupted"
+    },
+    "import_resume_rerun_reconcile": {
+      "duplicates_listed": 1,
+      "effective_owner": 6,
+      "effective_public": 4,
+      "import_operations": 14,
+      "import_revisions": 12,
+      "legacy_fields_preserved": {
+        "duplicate_records_listed": 1,
+        "manifest_records": 12,
+        "notes": [
+          "every revision stores the preserved legacy metadata and the history API returns it; reconciliation verifies both API history and SQLite revision rows against the plan",
+          "visibility remains tightened to private for the entire stream when any legacy event was private; legacy_private preserves each event's original privacy flag"
+        ],
+        "preserved_in_revisions_and_history": [
+          "category",
+          "visibility",
+          "files",
+          "verified",
+          "confidence",
+          "source_session",
+          "superseded_by",
+          "legacy_status",
+          "legacy_private",
+          "legacy_scope_label",
+          "legacy_original_project"
+        ],
+        "preserved_in_snapshot_and_manifest": [
+          "original text",
+          "original order/read_order",
+          "seq",
+          "ts",
+          "category per event",
+          "privacy per event",
+          "memory_status per event",
+          "files",
+          "verified",
+          "confidence",
+          "source_session",
+          "expires_at",
+          "superseded_by",
+          "scope label",
+          "original project path"
+        ],
+        "translated_to_service_fields": [
+          "event_id -> source_id/origin_event_id",
+          "summary -> text",
+          "memory_key -> key",
+          "category -> per-revision category (history exposes each revision's category)",
+          "memory_status -> revision status (terminal superseded -> hidden/revoked); original value kept as legacy_status",
+          "private -> visibility (privacy tightening: any private revision makes the stream private); original value kept as legacy_private",
+          "ts -> event_time + source captured_at + recorded_at",
+          "expires_at -> valid_to"
+        ]
+      },
+      "ok": true,
+      "projection_map_audited": 12,
+      "reconcile_differences": 0,
+      "reconcile_report_batch_id": "mig_42778326221f452c051b642c",
+      "rerun_differences": 0,
+      "rerun_operations": 14,
+      "rerun_replayed": 14,
+      "revisions_after_rerun": 12
+    },
+    "isolation_and_retirement_inputs": {
+      "legacy_sources_unchanged_sha256": true,
+      "ok": true,
+      "old_implementation_retirement": "old JSONL remains read-only backup; no new writes; M6 retains report and controlled backup",
+      "service_bind": "127.0.0.1 loopback only",
+      "synthetic_only": true,
+      "tempdir_isolated": true
+    },
+    "lost_response_retry": {
+      "interrupted": {
+        "expected": "service_unavailable",
+        "ok": true,
+        "raised": "service_unavailable"
+      },
+      "ok": true,
+      "reconcile_differences": 0,
+      "replayed_in_run": 1,
+      "revisions": 12
+    },
+    "post_open_operations": {
+      "create_status": 201,
+      "delete_status": 200,
+      "deleted_reason": "memory_deleted",
+      "memory_ids": {
+        "k_eq": "mem_2ac2b4951f3347d8b26fbda898f3e25c",
+        "k_future": "mem_0e81cdbd542643b1acb09edb06798131",
+        "post_open": "mem_dd5c5c39e7d3460fb261d42af99b44e4",
+        "post_toggle": "mem_44282d25fe6b466ea49e4081f51ac558"
+      },
+      "ok": true,
+      "read_revision": 2,
+      "read_text": "post open revised value",
+      "retry_replayed": true,
+      "revise_revision": 2,
+      "revise_status": 201,
+      "revoke_status": 200,
+      "revoked_reason": "memory_revoked",
+      "toggle_visibility": "private",
+      "visibility_change_status": 200
+    },
+    "post_switch_backup_restore": {
+      "base_audit_rowid": 14,
+      "increment_counts": {
+        "audit_rows": 6,
+        "base_audit_rowid": 14,
+        "final_audit_rowid": 20,
+        "idempotency_rows": 6,
+        "memories": 4,
+        "records": 4
+      },
+      "ledger_replayed": 10,
+      "ok": true,
+      "published": true,
+      "source_final_audit_rowid": 20,
+      "staged_view": {
+        "k_eq_deleted": true,
+        "k_future_projection_status": "revoked",
+        "ok": true,
+        "post_open_revision": 2,
+        "post_open_text": "post open revised value",
+        "post_toggle_visibility": "private"
+      },
+      "verified": true
+    },
+    "post_switch_fallback": {
+      "cli_fallback_ok": true,
+      "legacy_source_used": false,
+      "ok": true,
+      "public_effective_keys": [
+        "k_proj",
+        "k_pub",
+        "post_open"
+      ],
+      "published_owner_effective_keys": [
+        "k_mix",
+        "k_priv",
+        "k_proj",
+        "k_pub",
+        "post_open",
+        "post_toggle"
+      ],
+      "published_public_effective_keys": [
+        "k_proj",
+        "k_pub",
+        "post_open"
+      ],
+      "search_keys": [
+        "post_open"
+      ],
+      "writes_supported": false
+    },
+    "pre_switch_abort": {
+      "aborted_state": "aborted",
+      "blockers": [
+        "source drift detected or unverifiable",
+        "source drift batch does not match the frozen snapshot"
+      ],
+      "drift_blocked": true,
+      "legacy_sources_unchanged": true,
+      "missing_evidence_blocked": true,
+      "ok": true,
+      "restore_actions": {
+        "isolate_import_batch": true,
+        "keep_new_write_point_closed": true,
+        "legacy_sources_unchanged": true,
+        "restore_legacy_clients_and_tasks": true,
+        "verify_legacy_read_write": true
+      }
+    },
+    "snapshot_verify_plan": {
+      "batch_id": "mig_42778326221f452c051b642c",
+      "counts": {
+        "duplicate_records": 1,
+        "events_total": 15,
+        "memory_events_occurrences": 13,
+        "non_memory_events": 2,
+        "projects": 2,
+        "source_files": 5,
+        "unique_memory_events": 12
+      },
+      "drift_ok": true,
+      "duplicate_listed_separately": true,
+      "equal_timestamp_legacy_order": true,
+      "files_verified": 5,
+      "non_memory_preserved_in_snapshot": true,
+      "ok": true,
+      "plan_counts": {
+        "duplicate_records": 1,
+        "events_total": 15,
+        "memory_events_occurrences": 13,
+        "non_memory_events": 2,
+        "private_streams": 2,
+        "projects": 2,
+        "revisions": 12,
+        "revoked_streams": 2,
+        "source_files": 5,
+        "streams": 9,
+        "unique_memory_events": 12
+      },
+      "plan_summary_has_no_memory_text": true,
+      "restored_digest_match": true
+    },
+    "switch_gated_reads": {
+      "blocked_write_attempts": 1,
+      "blocked_write_error": "new memory writes are closed during the maintenance window",
+      "capabilities_cli_recall_imported": true,
+      "cli_original_timestamp_preserved": true,
+      "counts_after_blocked_write": {
+        "memories": 9,
+        "revisions": 12
+      },
+      "counts_after_cli_read": {
+        "memories": 9,
+        "revisions": 12
+      },
+      "counts_after_raw_http_blocked": {
+        "memories": 9,
+        "revisions": 12
+      },
+      "counts_before": {
+        "memories": 9,
+        "revisions": 12
+      },
+      "entrypoints_reference": "M5a acceptance covers MCP/startup/Fleet/handoff/daily preview; CLI recall on imported data verified here with writes closed",
+      "ok": true,
+      "raw_http_blocked_code": "forbidden",
+      "raw_http_blocked_status": 403,
+      "read_snapshot_status": 200,
+      "switch_ready": true,
+      "window_state_after_switch": "switched",
+      "writes_closed_before_open": true
+    }
+  },
+  "schema_version": 1,
+  "space": {
+    "peak_bytes": 3736492,
+    "peak_mib": 3.563,
+    "samples": [
+      {
+        "bytes": 55594,
+        "step": "snapshot"
+      },
+      {
+        "bytes": 78440,
+        "step": "verify_snapshot_restore"
+      },
+      {
+        "bytes": 78440,
+        "step": "source_drift_check"
+      },
+      {
+        "bytes": 78440,
+        "step": "plan"
+      },
+      {
+        "bytes": 78440,
+        "step": "snapshot_verify_plan"
+      },
+      {
+        "bytes": 111209,
+        "step": "error_source_missing"
+      },
+      {
+        "bytes": 247908,
+        "step": "fail_closed_sources"
+      },
+      {
+        "bytes": 305624,
+        "step": "snapshot_zero_project_events"
+      },
+      {
+        "bytes": 330251,
+        "step": "verify_zero_project_events"
+      },
+      {
+        "bytes": 330251,
+        "step": "empty_project_events_allowed"
+      },
+      {
+        "bytes": 917785,
+        "step": "import_interrupted_max_ops"
+      },
+      {
+        "bytes": 917785,
+        "step": "import_interrupted"
+      },
+      {
+        "bytes": 2033376,
+        "step": "import_resume"
+      },
+      {
+        "bytes": 2033376,
+        "step": "reconcile_initial"
+      },
+      {
+        "bytes": 2033365,
+        "step": "import_rerun_same_snapshot"
+      },
+      {
+        "bytes": 2033365,
+        "step": "reconcile_after_rerun"
+      },
+      {
+        "bytes": 2033365,
+        "step": "import_resume_rerun_reconcile"
+      },
+      {
+        "bytes": 3736492,
+        "step": "lost_response_retry"
+      },
+      {
+        "bytes": 2323481,
+        "step": "pre_switch_abort"
+      },
+      {
+        "bytes": 2325202,
+        "step": "switch_gated_reads"
+      },
+      {
+        "bytes": 2638162,
+        "step": "backup_bundle"
+      },
+      {
+        "bytes": 2638162,
+        "step": "verify_bundle"
+      },
+      {
+        "bytes": 3232779,
+        "step": "post_open_operations"
+      },
+      {
+        "bytes": 3232779,
+        "step": "post_open_operations"
+      },
+      {
+        "bytes": 3232779,
+        "step": "engine_lexical_fallback"
+      },
+      {
+        "bytes": 3232779,
+        "step": "engine_failure_lexical_fallback"
+      },
+      {
+        "bytes": 3232779,
+        "step": "export_increments"
+      },
+      {
+        "bytes": 3545449,
+        "step": "restore_to_staging"
+      },
+      {
+        "bytes": 3578217,
+        "step": "inspect_staging"
+      },
+      {
+        "bytes": 3578217,
+        "step": "publish_restored"
+      },
+      {
+        "bytes": 3578217,
+        "step": "post_switch_backup_restore"
+      },
+      {
+        "bytes": 1623577,
+        "step": "fallback_original"
+      },
+      {
+        "bytes": 1623577,
+        "step": "post_switch_fallback"
+      },
+      {
+        "bytes": 1623577,
+        "step": "failure_boundary_decisions"
+      },
+      {
+        "bytes": 1623577,
+        "step": "isolation_and_retirement_inputs"
+      }
+    ]
+  },
+  "steps_ms": {
+    "backup_bundle": 3.66,
+    "engine_lexical_fallback": 1.46,
+    "error_source_missing": 0.38,
+    "export_increments": 0.67,
+    "fallback_original": 2.65,
+    "import_interrupted_max_ops": 6.34,
+    "import_rerun_same_snapshot": 14.81,
+    "import_resume": 17.61,
+    "inspect_staging": 0.55,
+    "plan": 0.7,
+    "post_open_operations": 8.86,
+    "publish_restored": 0.44,
+    "reconcile_after_rerun": 12.39,
+    "reconcile_initial": 12.47,
+    "restore_to_staging": 7.21,
+    "snapshot": 1.81,
+    "snapshot_zero_project_events": 1.64,
+    "source_drift_check": 2.52,
+    "verify_bundle": 1.21,
+    "verify_snapshot_restore": 1.14,
+    "verify_zero_project_events": 1.16
+  },
+  "synthetic_only": true,
+  "total_duration_ms": 2109.66
+}

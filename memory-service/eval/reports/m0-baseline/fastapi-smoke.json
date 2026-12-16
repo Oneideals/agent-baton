@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "scope": "global Python environment; not an isolated venv",
+  "command": "uvicorn app:app --host 127.0.0.1 --port 8897",
+  "endpoint": "/v1/status",
+  "ok": true,
+  "versions": {
+    "fastapi": "0.115.6",
+    "uvicorn": "0.34.0",
+    "pydantic": "2.12.5",
+    "starlette": "0.41.3",
+    "python": "3.13.18"
+  },
+  "startup_ms": 221,
+  "rss_mb": 51.8,
+  "response": {
+    "status": "ok",
+    "service": "memory-service",
+    "version": "0.1.0.dev0"
+  },
+  "limits": [
+    "This is a smoke test only; it does not validate contract coverage, concurrency, auth, or shutdown behavior.",
+    "M2 must install exact versions in an isolated venv with hashes and rerun the contract and resource tests."
+  ]
+}

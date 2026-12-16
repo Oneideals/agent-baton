@@ -1,0 +1,26 @@
+{
+  "status": "degraded",
+  "reason": "semantic index is rebuilding; lexical results only",
+  "retrieval": "lexical",
+  "coverage": "partial",
+  "items": [
+    {
+      "memory_id": "mem_10",
+      "revision": 2,
+      "key": "project.agent_baton.memory_service.isolation",
+      "text": "M0 验证使用临时 HOME 与 AGENT_BATON_HOME，不读取也不写入真实运行数据。",
+      "source_id": "session:2026-12-14:m0",
+      "score": 0.83,
+      "valid_from": "2026-12-14T10:00:00+08:00",
+      "evidence": [
+        {
+          "source_id": "session:2026-12-14:m0",
+          "revision": 2
+        }
+      ]
+    }
+  ],
+  "assumptions": ["语义索引不可用时仍可返回词法结果"],
+  "conflicts": [],
+  "request_id": "req_0001"
+}

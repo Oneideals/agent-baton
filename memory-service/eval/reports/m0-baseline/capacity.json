@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T11:30:47.099+00:00",
+  "rows": 100000,
+  "database": {
+    "insert_ms": 769.1,
+    "insert_per_row_ms": 0.0077,
+    "point_lookup_ms": {
+      "p50": 0.001,
+      "p95": 0.003
+    },
+    "key_lookup_ms": {
+      "p50": 0.002,
+      "p95": 0.003
+    },
+    "fts5_trigram_ms": 0.212,
+    "fts5_found": true,
+    "single_commit_ms": {
+      "p50": 0.028,
+      "p95": 0.063
+    },
+    "backup_ms": 64.5,
+    "backup_integrity": "ok",
+    "backup_rows": 100030,
+    "backup_integrity_ms": 325.7,
+    "db_bytes": 55173120,
+    "db_mb": 52.6,
+    "expected_backup_rows": 100030
+  },
+  "footprint_mb": {
+    "hindsight_venv": 1310.7,
+    "hindsight_models": 655.5,
+    "pgdata": 282.9,
+    "hindsight_data": 83.1
+  },
+  "api": {
+    "ok": true,
+    "rows": 400,
+    "elapsed_ms": 52542.6,
+    "per_row_ms": 131.357,
+    "estimated_100k_index_seconds": 13135.7,
+    "api_rss_mb": 188.7
+  },
+  "budgets": {
+    "governance_100k_db_mb_target": 200,
+    "fixed_disk_mb_target": 3072,
+    "hindsight_100k_index_seconds_target": 1800
+  },
+  "notes": [
+    "All rows are synthetic; the temporary database is deleted unless --keep is set.",
+    "The Hindsight 100k index estimate is linear extrapolation from a 400-row probe, not a full 100k run.",
+    "The API probe requires an isolated Hindsight on 127.0.0.1:8899; use --skip-api otherwise.",
+    "The RSS measurement is the API process only; model memory can be shared by the OS."
+  ],
+  "ok": true
+}

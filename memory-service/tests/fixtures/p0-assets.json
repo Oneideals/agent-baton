@@ -1,0 +1,1431 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-16T00:57:04Z",
+  "baton": {
+    "root": "<agent-baton>",
+    "git_head": "fc9f6f1562012095bf03526094d1a8f1bbb0a196",
+    "worktree_dirty": true,
+    "license": "MIT",
+    "license_sha256": "aa7132c662119f8e58a53a353dcc1a0876900cbd9814d2dfb612b549f7b3921c"
+  },
+  "owned": {
+    "count": 5,
+    "bytes": 56729,
+    "manifest_sha256": "cb9704d7422f3c67b5f23361850312583f35c645a875375365147575c54c2aaf",
+    "files": [
+      {
+        "path": "docs/runbooks/hindsight-upgrade.md",
+        "role": "runbook",
+        "bytes": 18690,
+        "sha256": "f5e87d4e098471426aaebfd0f28b7a63d4126f59a4c0f42eaf27562ef2167693",
+        "license": "MIT",
+        "redistributable": true
+      },
+      {
+        "path": "tests/test_hindsight_service.py",
+        "role": "offline-test",
+        "bytes": 19578,
+        "sha256": "a52625ac097cd6bae8c078b7bd85eeb22baaeb9d3891276758e35031f5ea0cb5",
+        "license": "MIT",
+        "redistributable": true
+      },
+      {
+        "path": "integrations/hindsight/README.md",
+        "role": "integration-guide",
+        "bytes": 4698,
+        "sha256": "311967bb8875df5c61f3ffc781c7773ebe1a3329a355f88c1d37e283e7642ef3",
+        "license": "MIT",
+        "redistributable": true
+      },
+      {
+        "path": "integrations/hindsight/requirements.txt",
+        "role": "dependency-pin",
+        "bytes": 161,
+        "sha256": "ff2fa07ae7e067eb5e96bb31c11326e3a3c53c58135f733de632219e104f0caa",
+        "license": "MIT",
+        "redistributable": true
+      },
+      {
+        "path": "integrations/hindsight/service.py",
+        "role": "service-shim",
+        "bytes": 13602,
+        "sha256": "3a9ff12c5a397493bdff23179adaed5279964d042cc21252cd6cca482282cbeb",
+        "license": "MIT",
+        "redistributable": true
+      }
+    ]
+  },
+  "upstream": {
+    "repo": "https://github.com/hindsightai/hindsight",
+    "tag": "v1.3.2",
+    "commit": "a37f1f3bc7541195ffbb1492b34d957198475698",
+    "commit_matches_pin": true,
+    "fetched_at": "2026-12-14T09:45:41Z",
+    "license": "MIT",
+    "license_sha256": "01fde0bedf83bdc185065d7af524a61690efe576a67f922eaff3a1280c17b63a",
+    "license_text_verified": true,
+    "files": [
+      {
+        "path": "hindsight-system-tests/README.md",
+        "bytes": 4161,
+        "sha256": "ec04e026df07ba7ad04dcd91e245c36b06a7f804715093429a73312a10b3ad24"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/__init__.py",
+        "bytes": 963,
+        "sha256": "43f0c37ea37d770d783521439c5465f5d101f0d62cb55ce462d829be6ce8084c"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/knowledge.py",
+        "bytes": 5686,
+        "sha256": "49d65de7320bd616d153583bc34d51e6111db29461086510ec534c59bebbaaa8"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/lexical.py",
+        "bytes": 3583,
+        "sha256": "372973882c5dd09817701fd40899a9914a23762d5ba33c5d8fac2144a4ead4e2"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/mcp.py",
+        "bytes": 2341,
+        "sha256": "e16da9ba057b103183e9955bafc72d63dc1bf2a82f020169e145eb8b887d6f1e"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/memory_reads.py",
+        "bytes": 1523,
+        "sha256": "a0af194ab4edf40fdc32bee0cff6870531ce0cd5d8fb47e8d519b4440edf1f3b"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/payloads.py",
+        "bytes": 10210,
+        "sha256": "a9ceb9a6688313979a29831f2a41b3eb4bc641ca1b65a7239eb4f43a0efa60c3"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/reflect.py",
+        "bytes": 2145,
+        "sha256": "a4ea08bf951bdf53fbde032770580e68422fca458a6ce9139d61b7ce30ba6d89"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/rulebook.py",
+        "bytes": 27878,
+        "sha256": "abfad825ce8993af411ae4dfe3f45362bc69f2537df8a35e022d470816e11adf"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/server.py",
+        "bytes": 17075,
+        "sha256": "119faa38a8d3887de0da8ccf2a7109505b7fafd7f176ccda6f7b62cc149da565"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/steps.py",
+        "bytes": 3768,
+        "sha256": "57b7dc23c3b758db865716d94b13e5d9f458aff6bf47ecef94a4664fbdfe2283"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/stub_server.py",
+        "bytes": 19359,
+        "sha256": "ae7f4d105459d535e92bd1cad650191cddfed52e5aae73a89b5afdf03533e7b5"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/validation.py",
+        "bytes": 10569,
+        "sha256": "cf0da003f40e52e36bb94395ab96b57667ffd5d4683d1e0b82190a01b4a5e709"
+      },
+      {
+        "path": "hindsight-system-tests/hindsight_system_tests/waiting.py",
+        "bytes": 3583,
+        "sha256": "8e12fc24571cde416601dc5b92cd65a2e8b6c780f887d58934297eb09e491369"
+      },
+      {
+        "path": "hindsight-system-tests/pyproject.toml",
+        "bytes": 1352,
+        "sha256": "e7926738054bfffb07c245cf9acc1b0f89e2529ef03520345ae9d74823c4648a"
+      },
+      {
+        "path": "hindsight-system-tests/server_extensions/jsonl_model_calls.py",
+        "bytes": 1212,
+        "sha256": "5843a2f639f2b2cf9891db87285563e226c9645a00259cd12784856ee394f2fb"
+      },
+      {
+        "path": "hindsight-system-tests/server_extensions/marked_llm.py",
+        "bytes": 984,
+        "sha256": "b74803bc12660794a2ee1ad91a593e64ea28cf70986be1e76426fcdbd7721425"
+      },
+      {
+        "path": "hindsight-system-tests/server_extensions/memory_review_validator.py",
+        "bytes": 1403,
+        "sha256": "df05a3c2f7018afa88bc3e3a8a41f04141c0f9d0d936a3456f89a9ef5cac4a86"
+      },
+      {
+        "path": "hindsight-system-tests/server_extensions/publication_rules_validator.py",
+        "bytes": 1251,
+        "sha256": "b5734eba6e0af4ba00553ed296fc25e52603d665b91ed3e0766a26409605c084"
+      },
+      {
+        "path": "hindsight-system-tests/server_extensions/tag_scope_validator.py",
+        "bytes": 2823,
+        "sha256": "df6f336412a2a81852d38cca62fdbcff0c8fde2c7926b28ec33f88c498c73c34"
+      },
+      {
+        "path": "hindsight-system-tests/tests/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-tests/tests/conftest.py",
+        "bytes": 36121,
+        "sha256": "1febcc7560032ccb968ecde12111dd2b116a9f05c92945c9e9e61ca29d5fabfb"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_01_retain_and_recall.py",
+        "bytes": 6282,
+        "sha256": "aea6625ec0e93a2264d365a2b35ced93600858dcaa42a2bdebae727bbb7b89af"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_02_retrieval_strategies.py",
+        "bytes": 5157,
+        "sha256": "7bb972342e6d72024a510d0e13a5511ac5919ca535864e8fffd135044a9a1cff"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_02b_a_date_in_the_query.py",
+        "bytes": 3632,
+        "sha256": "5de3bb8b49ba06618a96d4884b727f249e838665d10e70f519646f6c92f2019e"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_03_token_budget.py",
+        "bytes": 3132,
+        "sha256": "b52617c2d28cbbd4c25db68acb3ae1b2a2fea3591afd3735d98073a25be0b4ff"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_04_recall_budget.py",
+        "bytes": 3457,
+        "sha256": "e391a33a856ba356035835f4b4487ec867626f3b9a865dfbc1d9d18a8cdbbcad"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_05_fact_types.py",
+        "bytes": 2967,
+        "sha256": "76aaecd97b9bbd8c46dd7ffc8171ec3ee9558b086fb89f1462736301b3d2b429"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_06_tag_filtering.py",
+        "bytes": 5301,
+        "sha256": "cd31ba2bf0a31ef5154aaf0d2cb3ceeb8282487d216394dfe41d964d8a384a08"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_07_temporal.py",
+        "bytes": 7010,
+        "sha256": "bb32cb76fca855c74be341646f41c69282a7bc9052be28ad9cd8ba0e50204010"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_08_extreme_dates.py",
+        "bytes": 5368,
+        "sha256": "86389c2e72515c7a92fb706b088bd5ecda08b17419644d11c7d05b12d082ccae"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_09_min_scores.py",
+        "bytes": 5043,
+        "sha256": "ed280c9aa89fd53d5be5205e415cdfc7db3e4422f4c35a40db0885b30cc919b3"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_100_rollout_hands_back_work.py",
+        "bytes": 4625,
+        "sha256": "7f4c5585fc76acd45638157b7839301796021e0cf4593dfef7f04236f222c71a"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_101_label_tags_outlive_their_group.py",
+        "bytes": 3201,
+        "sha256": "20bcf83ce940e735c902a5e67d3c6ca04255ef55c9b95d8392440ee27e14529c"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_102_observation_tree_shows_what_each_scope_learned.py",
+        "bytes": 6195,
+        "sha256": "82478a4842285ac02722cd7f811a1609e1e434d1afc89610f192fc3c9242c927"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_10_documents.py",
+        "bytes": 7680,
+        "sha256": "4dc323d3d1743c5491decb35031a0c1b502d9c88f5a23ed52fe3fe6f4db29764"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_110_knowledge_banks.py",
+        "bytes": 17597,
+        "sha256": "8fc44b3322f356084a676e427a86c8eb7667f9c6ebaa35b8685d95aea91f9bf9"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_111_knowledge_bank_in_reflect.py",
+        "bytes": 7997,
+        "sha256": "24689174369876aa28237bc00889bd706e95228087aa10f628f5df2f0840a2ac"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_112_knowledge_and_memory_banks_stay_apart.py",
+        "bytes": 3538,
+        "sha256": "e89075aadbb066877cccb4953ecae3f1c2b743d380f8fa2614b90357724e9152"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_113_knowledge_search_reranked.py",
+        "bytes": 6139,
+        "sha256": "37f95782563c98c281e1d04419dbec9cd0111906ea3b24452a3b2f1f85e7b365"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_114_mcp_server_instructions.py",
+        "bytes": 3587,
+        "sha256": "e9a77416c39803093b6cf5ca92cb5bde52206a02ce79708001731615d2c0f735"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_115_knowledge_bank_over_mcp.py",
+        "bytes": 3042,
+        "sha256": "cbf6bb84dcb5ee305df74f73dd6d6e18757fbedac19afd4769640aacfaba2563"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_115_retried_replace_keeps_the_newer_version.py",
+        "bytes": 3485,
+        "sha256": "5689ba9f379c3b2eaa6fbbea29d137818ba0edbac25293c292b3cf09368b6146"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_116_a_blocked_retain_fails_once.py",
+        "bytes": 2143,
+        "sha256": "e2281ebc7db892140062fb01a15a98a945c27969a68cd78eec0f69dd9f7ee3e7"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_116_memory_defense_exclude.py",
+        "bytes": 2071,
+        "sha256": "b85716247d32b005e1e02e4278a2689d8b4744d3b5a1dcdf7894d0b2df83c673"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_116_page_unsays_a_deleted_memory.py",
+        "bytes": 6408,
+        "sha256": "e23c2d9075e9ebff78e6b9c2e75eaac4cda1b1272594586b682aa36aa63bd3c5"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_117_an_oversized_page_is_trimmed.py",
+        "bytes": 1542,
+        "sha256": "beb82e369cd3a205c1357a31a5fe6c46725f12c66331c9dd9e22ba64fb8efbeb"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_118_an_operation_says_when_it_ran.py",
+        "bytes": 3473,
+        "sha256": "d7e40e3d7bd08b309da0ba9191b783c9d5268b62a8c4aadc97fb7cdccb35d009"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_119_model_calls_join_the_callers_trace.py",
+        "bytes": 4010,
+        "sha256": "f2d33717685cf2c31207804f490f93ec8845a07bceec22bd77815d12ade78170"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_11_replace_document.py",
+        "bytes": 8612,
+        "sha256": "ece00354a6e10d8303193ac26f9b1fbfc861f9ed2ed532f1b60187b26255dcd8"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_120_page_unsays_a_memory_deleted_while_consolidation_pends.py",
+        "bytes": 4285,
+        "sha256": "8987e08bd160a3f34e87c9e96500f87f84757d1f732b18d8f6eada06014dd593"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_121_mental_model_search.py",
+        "bytes": 2990,
+        "sha256": "8267929752127e33f235a0359255e8a789f9ec7e027b38b518737481a3d2a2a7"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_122_a_folder_first_bank_gets_the_default_template.py",
+        "bytes": 1574,
+        "sha256": "2a942f629ec23864bbe22b6b7eaad7eb9f2b829e58831d69e755af98dc87fbe0"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_122_a_wordless_query_finds_nothing.py",
+        "bytes": 1459,
+        "sha256": "66f8d11b4b32ee2f32014e7088fd3bf021c7846a06ab97b569a5c8094f7fc245"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_122_mcp_recall_sends_each_context_once.py",
+        "bytes": 2691,
+        "sha256": "55b785d89cc8a8f44d582fe3364d88f8c3eaf154c4617826999309ed3c4b19b5"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_123_an_unusable_page_edit_fails_over.py",
+        "bytes": 3622,
+        "sha256": "d6e413d5def3bef8ebde597f59bccd37df86c39c580d5e3296cd972e6169a075"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_124_cited_memories_reopen_by_id.py",
+        "bytes": 3118,
+        "sha256": "284f1553e8026ccf4562bbb7f596af2a3e2cfd1584aa0bb0f30394bbdfc8474c"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_12_append_document.py",
+        "bytes": 18130,
+        "sha256": "65e34d83fea314e1a6a5d92e2bf3e3eed41a4b3d33fa02ba02b203dd382af388"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_12b_append_after_failure.py",
+        "bytes": 4497,
+        "sha256": "8f698b00d2b362b213653ac72101e492c60e4d38da50742f676cd8f6462e6b32"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_13_delete_document.py",
+        "bytes": 4466,
+        "sha256": "a1a438a2dfc8376741b7465a1bc9a990e5f39d6f4380937e4ced45602745b9fc"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_14_reprocess_document.py",
+        "bytes": 6911,
+        "sha256": "ac6c3f0d82111e870101a68afc2b2e5ee72cedf8d3fcf5621ad77845db2cae97"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_15_memory_curation.py",
+        "bytes": 8063,
+        "sha256": "84bce4848180a30f8bb17759cdb784a6c2c9ef7d223b49b3f8dd65557f979df4"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_16_clear_memories.py",
+        "bytes": 1831,
+        "sha256": "0f51ba37af4dd73e581d7d9bd576895cdfddc59d33a75359eacff128fa4d83ac"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_17_time_window.py",
+        "bytes": 6119,
+        "sha256": "9e21cdb2a98f5991b5dce8a61560ed1eba42384b261500d088d11c97e01baeaa"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_18_retain_disconnect.py",
+        "bytes": 4100,
+        "sha256": "63d6d2a462a51397a6137b515c9783373225964ac24614ac894c4991cf1f4519"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_18_timezones.py",
+        "bytes": 5817,
+        "sha256": "d8c19542d706ddc1c80b8ed1d202769f3a6ea0112f168a5581638ddb2b1f1697"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_19_append_contention.py",
+        "bytes": 3743,
+        "sha256": "c219f23f2497893aa67e2f0a4748eb365701086e271d206a1c80d880cff93559"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_19_over_cap_query.py",
+        "bytes": 1670,
+        "sha256": "aefcf696785af1173570d7da6c278eb85ee72a78baa96768d23e237837b71d02"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_19_reranker_failover.py",
+        "bytes": 3142,
+        "sha256": "59b2240deddd813c29573bcc681f70b75b9f744be23556be8ce9f18385369f95"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_20_consolidation.py",
+        "bytes": 4609,
+        "sha256": "3212b5352264fadbee1a0365e218e5e5ed8a57b55c8e8b1ede37e1f357123c44"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_21_consolidation_failure.py",
+        "bytes": 6327,
+        "sha256": "5372342556cb3f20e6a1dff01066ab9c5475e092dd50a940104d562ac90e40ec"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_21b_consolidation_outage.py",
+        "bytes": 2823,
+        "sha256": "37869d08fe0586546336ecf17e353aee454a1516520158702873d1b6fb8ffacd"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_22_consolidation_safety_nets.py",
+        "bytes": 13022,
+        "sha256": "b70bc4e40334e1c29c8df8b79d0f214473b8468ea99f1c18e6d7b852ff070911"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_22_consolidation_triage.py",
+        "bytes": 4731,
+        "sha256": "e080e827ca095324d80d9ac1015f4da7131216216306e097fb085d238a8a7853"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_22_observation_merge.py",
+        "bytes": 4408,
+        "sha256": "b29e4220272a762a73eb7e9f4b8d3808f689c96ebc192d8c6d988b29b8161fe7"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_23_contradiction.py",
+        "bytes": 3774,
+        "sha256": "94de6ab243449afe5d70553ba195c4db1a65064e5db9ec76cfb4b3241abd3389"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_24_observation_scope_globs.py",
+        "bytes": 5585,
+        "sha256": "fe16f83a88d2dfa172445d9c5891713acc606171efbb475b5c28d2c93680d7e1"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_24_observation_scopes.py",
+        "bytes": 9955,
+        "sha256": "298c0395caaa2d08e1d36d78d539b50c22963756ee43bcad64ca66b115d01c35"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_25_observation_lifecycle.py",
+        "bytes": 6313,
+        "sha256": "8f5dfaeadabac69c583d8ec20ed0844ad88fcc01f17cdd49f998c2aacadda0c9"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_25b_document_history.py",
+        "bytes": 2791,
+        "sha256": "40d35335be3909b5408aece36d6255d9099a2ea54b5c6ca7eb27665de22623be"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_25c_consolidation_answer_per_fact.py",
+        "bytes": 3433,
+        "sha256": "6324a0cea83ae235cb67b0536149b7d338256010459943037424a15d1e33f9e5"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_26_trigger_consolidation.py",
+        "bytes": 5617,
+        "sha256": "875bc91e45afc792777910ed083faa0ab660250c75134361dd760de322de22e4"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_27_observations_in_recall.py",
+        "bytes": 4546,
+        "sha256": "7057584fb78401b8998b66dbe9e4fbf60bb21ebd2d21e7bae6c0d3401e03bb89"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_28_consolidation_serialisation.py",
+        "bytes": 4112,
+        "sha256": "66f27185d49a1157f26868b7b71119e0dd87e48c89dd2f1a87f4ccb43057e65c"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_29_consolidation_strategies.py",
+        "bytes": 15991,
+        "sha256": "d1954d2edf6b0eaea8548a6c520f9fdc1749a52ce2bf0928cf7e43d778f235d8"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_30_mental_models.py",
+        "bytes": 6747,
+        "sha256": "c41630ceef38d1666f617ae726bfffdc3595f85ed14e4d23f5b5ad78654f6d5f"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_31_mental_model_staleness.py",
+        "bytes": 7988,
+        "sha256": "d10e0fe9ae478f3e14a5a89e2677a6ee52b88a89848cffbcb64cc243fde9b477"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_32_refresh_safety.py",
+        "bytes": 9724,
+        "sha256": "9283587c8a7f6a1117fd92782e77942695cf1bc561a9caefc3111ed439ef8e2a"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_33_refresh_dedupe.py",
+        "bytes": 6245,
+        "sha256": "4f4cbffbf25b3006d46fa793c4e02ed169ffb2d18a10cec74c08ff9dfd7b3655"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_34_refresh_failure_pause.py",
+        "bytes": 7763,
+        "sha256": "36618abf22b9fb43e36f61b516d6ed058f7d59321f5d7101de7432f783c528de"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_34b_refresh_publication_rules.py",
+        "bytes": 4723,
+        "sha256": "b9afc181b9b9ae79d26cf62c8f809b4d2308378f6bdd18f5648e5b94d860cdfa"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_35_pages.py",
+        "bytes": 12628,
+        "sha256": "ec858b8303fe6411b3a17711449b381004b8eb21a633e9ff31fb48136864d744"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_36_page_maintenance.py",
+        "bytes": 8248,
+        "sha256": "2bc4818d1ea92a858f15aa3c9596336a49caf9ee2e6ef5c0893a1a870735c2df"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_37_mental_model_reads.py",
+        "bytes": 7737,
+        "sha256": "e65fa099e6da9babeecb7970974dd586e5e0014cb7588e57922a46ab5b3c3878"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_38_page_tag_filter.py",
+        "bytes": 4278,
+        "sha256": "e49411109a9618897742da65d55031372b3e7b74d3558ca784688ce51f3b478d"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_39_full_refresh.py",
+        "bytes": 3256,
+        "sha256": "675023f76276a97258cc3ecfbc491e50f683eb15970104d11251975568c3cc13"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_40_reflect.py",
+        "bytes": 5234,
+        "sha256": "e89aa03ece303bfdf0e8d1105fe02003b2bb327e6d857882e2cf058c802b79ed"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_41_reflect_failures.py",
+        "bytes": 4305,
+        "sha256": "7d6b88350115b3d531b9da5676c3fdba6da19d491ad6ee6d1c1ac876f87e3d17"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_42_disposition.py",
+        "bytes": 5774,
+        "sha256": "3e3c797dbee55ce9dd1ea3f387f0454472e3f77b08cd291d16f63765bb6b3d55"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_43_directives.py",
+        "bytes": 4788,
+        "sha256": "0e27c85052305011e14492df5517d843bfcc27ac65d5d6231a95120aa7753622"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_44_structured_output.py",
+        "bytes": 4766,
+        "sha256": "1eefccae5cc189231c03a9f015f07882b550454a04b82898e926c9d654d4e739"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_45_reflect_length_budget.py",
+        "bytes": 3671,
+        "sha256": "87aadc094e8a529db05157b5dc5507e5ae855fe10bcfb14deac873ce02ee8123"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_45_tag_groups.py",
+        "bytes": 4723,
+        "sha256": "6bba75039b36c433075fa053b984a4881cfaa2f4ebec23b1d7c3ff9cd9f7ba8b"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_46_source_priority.py",
+        "bytes": 4763,
+        "sha256": "14d2d84fb32277f4dad8bce8c3f9cbfe682528e80cbb4c1bb1ace3880bbb051b"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_47_decision_orchestrated_reflect.py",
+        "bytes": 9406,
+        "sha256": "a49ad645e425ff5d0f3d6519cb53bc5b02856607d7f381cf261e838369800fc9"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_47_expanded_source_provenance.py",
+        "bytes": 3082,
+        "sha256": "e8a9dfc38dd82039e7228ed56a3e267141ef78101cf27c2c5731be5e5b122bfe"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_47_reflect_disconnect.py",
+        "bytes": 3835,
+        "sha256": "532584ee641ad8bceee0954681518d0dbecf99d18dad4776d2696b08fbdb9b11"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_48_delta_gate.py",
+        "bytes": 6388,
+        "sha256": "001a854cd301060d911016bf71c12a943ba28a37d0a578a9be0dab486565251d"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_48_reflect_native_tool_calls.py",
+        "bytes": 2723,
+        "sha256": "ef08c8bcd3a7d52092f7f339e5b26be92dfcec92376b4d698d6760eac2403643"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_50_banks_and_config.py",
+        "bytes": 8066,
+        "sha256": "225fd83d4818cafef6121ee4e2ada4a9df46d7f87b676f36d54244dc6ad3770b"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_51_client_contract.py",
+        "bytes": 2370,
+        "sha256": "666b2fc6108a39935bc6ba196768ef7df4925705d34bbdc9b8b11b53d027aa1f"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_52_transfer.py",
+        "bytes": 10133,
+        "sha256": "4385586ac56e2944d155601e7e46364af61b8bcd42c1e123c63e77b82c93ad10"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_53_bank_transfer.py",
+        "bytes": 11061,
+        "sha256": "02fbd179cdfaab14a9d239ac4b9aec643294d16305b619d9bdc9e93cbbb82f24"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_54_templates_and_preview.py",
+        "bytes": 13134,
+        "sha256": "2254df1f5deda6d5855c40577e4a2ad6a0b0145354b6f7cd2817e6f023283dc9"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_55_bank_aliases.py",
+        "bytes": 10553,
+        "sha256": "f7ad8e8c6b0b47c5087d3c5fcbe68d8c2ee8910668c52d8cc7e2d6b9d9b72ab5"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_56_template_reapply.py",
+        "bytes": 3410,
+        "sha256": "4e8e502eb7bf78b173a2c407b847d4872947402cdeba60ca3dc0134bd8cc2678"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_57_reembed.py",
+        "bytes": 5006,
+        "sha256": "eb344de3c36ca8459609d7223858514ec2f4990b7adb075b10015631da9f810a"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_58_stats_summary.py",
+        "bytes": 3502,
+        "sha256": "f10cfee99ca4873b12b98aa32590f86624bdc2bfc61c4e53a22886812bd74dcb"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_60_async_operations.py",
+        "bytes": 6072,
+        "sha256": "8a0ca5347fabaf34af3017def38888ce00583c3ae436c13b8748cbfc9b7c2112"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_62_operation_failures.py",
+        "bytes": 6020,
+        "sha256": "8a5b90f5bb7be27ae071d142eefdbf7889e64243ea5ae6feef460c00a14ef6c4"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_63_file_upload_failures.py",
+        "bytes": 2027,
+        "sha256": "0e5573e66fd6cfe62b1896417595c9fe0909d505c5d15719d7995d6bbc531f8e"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_64_webhooks.py",
+        "bytes": 6731,
+        "sha256": "742e5883a671549efec85b4803d29f1ce2cbcd597957e9197c000729b4928856"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_64b_mental_model_refreshed_webhook.py",
+        "bytes": 2571,
+        "sha256": "dd37a0daae8a4bbec3be9805095eca4f3a5efa5fc3c65f329266a1f34bbf395a"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_65_provider_auth_rejection.py",
+        "bytes": 2200,
+        "sha256": "0e2de119d747ff1a41777dcd643d1a685cf1a760bdf051b09c429b02235379ae"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_65_provider_outages.py",
+        "bytes": 11100,
+        "sha256": "a251c3c6f18259627255e289dc4fdb3ce09e324487258e95763f804f2a58ca32"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_65c_logged_out_llm_failover.py",
+        "bytes": 2169,
+        "sha256": "b5c549acc417b8765d782903677e59baa79f7c5960dfdc9cb459e72d517d30ae"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_65d_unusable_reply_failover.py",
+        "bytes": 3232,
+        "sha256": "52cd5cc443d9812ea926e25763f2ad31cbd2806828f05975cf6576565e4eb85f"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_70_entities_and_graph.py",
+        "bytes": 4043,
+        "sha256": "bdd61f2c0c6bf7377348e457e2d36c53d1b96fe4846226fb35acc93efec84df1"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_70_typesafe_reranker.py",
+        "bytes": 5947,
+        "sha256": "a36236658c2fca960f7ddccde9a7a9b9f67974012287683ffe716450fa247304"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_71_entity_tag_scope.py",
+        "bytes": 7104,
+        "sha256": "61e48f26944848e2bbde2d17f4ea5aa34ff85e0ba1cb13f3589984d42920d621"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_72_entity_resolution.py",
+        "bytes": 6705,
+        "sha256": "12a40e20aa0032e00fa5e0243dd07ddf69097366ad2ac4a4dd87da9359382446"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_73_decision_model_recall.py",
+        "bytes": 9952,
+        "sha256": "6edd3b79ce6b784ffa60825de4c4fbdd82b0a413efd001128ce6f5f97b22e72e"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_74_entity_links.py",
+        "bytes": 5320,
+        "sha256": "e5cd24ef7c3b91b6798734e37a05150f0e03537eeb8ecc1d1448d50e29450808"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_75_delete_concurrency.py",
+        "bytes": 7347,
+        "sha256": "332d84bb3502c1f0efc60dc022002e23ddfb649bdb911c25bd2db37fe1579aa6"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_76_onnx_embeddings.py",
+        "bytes": 4215,
+        "sha256": "63c857ee209660d721c8af83175e2d851c587530c24c210db7b8c4d2472ea279"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_77_onnx_reranker.py",
+        "bytes": 3386,
+        "sha256": "8ad0ba843afafbf2219292f583db4fb30aa85182fdc6b94a039f95cccfae1ef8"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_78_split_embeddings.py",
+        "bytes": 2653,
+        "sha256": "d5529307104f7a65bedcd08d24582ef3f91233ceebf18b560e024475d135cf2f"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_80_bank_isolation.py",
+        "bytes": 5740,
+        "sha256": "111a62f81ada8d224f63ebadf49b47ebdecf132a92bb9363465669ee99f220a8"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_81_source_text_scope.py",
+        "bytes": 7706,
+        "sha256": "40d0d545c4b3a8bc8e81bb332cf9a5594c04776b6658db058800be4b48af47cd"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_82_tag_scoped_access.py",
+        "bytes": 8013,
+        "sha256": "35c41845643b79c1885df34d66f8e6ab3cf1d782121df2f7a1f2d7db26060472"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_83_bank_scoped_import.py",
+        "bytes": 3199,
+        "sha256": "c0943b1db5d29576f73627ecc8119461a4e56295cf84ca68557937a58fbdba7a"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_84_import_gate.py",
+        "bytes": 3574,
+        "sha256": "9f8b29e23d68193ee2e2fdddd1de8897104a1d8a479ee2003867cf6fbb4acb7b"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_85_refused_write_keeps_no_attachment.py",
+        "bytes": 2755,
+        "sha256": "4dd3ded9cd531a65386bfaf369e4bd451b852c075454aee7e25905fc959b1063"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_86_audit_log_bodies.py",
+        "bytes": 1877,
+        "sha256": "8e727af3c81ebfffe1950bd22b88794bc79294f7a955950397ea6f3a647ea07f"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_90_multilingual.py",
+        "bytes": 5276,
+        "sha256": "4993f4a26955518dfe1bdc1c9250957b20bebb0a33f975a92c89c065abd77485"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_92_chunking.py",
+        "bytes": 5454,
+        "sha256": "0b9045f0d8aa17cded990b52d2da043954db84b7eb0dfcd290250d525fd9f884"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_92b_concurrent_same_retain.py",
+        "bytes": 2470,
+        "sha256": "ab3e9fbad8c48180a29bd8958e2bc2b2b4c0e05e8db1d4dace191c7e25444f95"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_92c_long_turn_keeps_its_speaker.py",
+        "bytes": 2517,
+        "sha256": "99635fc91b0e5d26abd0189568590de9ffb40eac172b4a8fb9130fb86fea5953"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_92d_append_keeps_stored_chunks.py",
+        "bytes": 6019,
+        "sha256": "7bd00ad3192baa94a5906dbecab6bbecc1e0c639c6d73121f9f1b719043209bb"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_93_attachments.py",
+        "bytes": 14304,
+        "sha256": "9807f2c90e788c08e8730e810b01bb125970e3f093695412093d98328f0772c5"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_94_attachments_in_answers.py",
+        "bytes": 4522,
+        "sha256": "072bcef541729977c567904faa1d1c83e3735305a09dedae33fe4ef6089da7dc"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_95_model_call_traces.py",
+        "bytes": 10307,
+        "sha256": "e9d4699cb4729d5f40acfb4f7993f403c6dc7cd85c7c1d666a709bd966089365"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_95b_model_call_extension.py",
+        "bytes": 6496,
+        "sha256": "67b12cf3ea3fb3039a431d0fd01c775ddecdca8b1cc83d14bb2b02f131ee0fcd"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_95c_document_delete_traces.py",
+        "bytes": 3891,
+        "sha256": "102a4619b14c3704a1837693e43be9cc71c71f2cd3ae0c3de74e52a6dbfc3477"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_95d_memory_review_extension.py",
+        "bytes": 6036,
+        "sha256": "164f62841ddf2e41898fae17d29fb4ada776e20ba509f55e1d8c04fa010e2c31"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_95e_operation_model_calls.py",
+        "bytes": 3501,
+        "sha256": "a8f93586c4e6d769018a3dad41563e4df511ad384c58164b8cc0fe52b4a1411b"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_96_llm_reasoning_usage.py",
+        "bytes": 2006,
+        "sha256": "68425a3f553bea15f660485858c245ea411bf45646d093ba150a558bb6267534"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_97_extraction_shape_recovery.py",
+        "bytes": 3985,
+        "sha256": "a54cf1ffd633584b56f76aba2b5a6ecd1d26c00ac0686d06e97bf5dff927c11c"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_98_bank_llm_routing.py",
+        "bytes": 6503,
+        "sha256": "b7faa49418207a3751f0c6f2bf7e33941599a14e5220faffae7924b1ed7b4094"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_99_anthropic_workload_identity.py",
+        "bytes": 3166,
+        "sha256": "5f6bd3670fb12e478e82428bbee5852df04a729228cb623ecfe1036e00de50c2"
+      },
+      {
+        "path": "hindsight-system-tests/tests/test_99b_custom_llm_provider.py",
+        "bytes": 2596,
+        "sha256": "d48586e2606d5e254282aa4c5954076fa13b57374b04c04f3f4c3bd9bc73e308"
+      },
+      {
+        "path": "hindsight-system-tests/uv.lock",
+        "bytes": 256942,
+        "sha256": "69d2a49ec43ec8468074b2a605a0779058b05fa7e7090df3e8dca8f6bf50a571"
+      },
+      {
+        "path": "hindsight-system-evals/AMB_REF",
+        "bytes": 5,
+        "sha256": "6403203dd5a0867eb14d104ee8a73730bd72dd9ad92e78d996a6dba0a5dcfc01"
+      },
+      {
+        "path": "hindsight-system-evals/README.md",
+        "bytes": 70603,
+        "sha256": "e0dd16bb4bc933dc02d474c133ae980c9428cf14344f0e89e5b3c7e2297c81c4"
+      },
+      {
+        "path": "hindsight-system-evals/evals/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/coding_agents/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/coding_agents/test_coding_agents.py",
+        "bytes": 18551,
+        "sha256": "0795ebe7c3c6d23d64fffcf2577555ed20e2a6558733fe888322cf1c2a41ed2c"
+      },
+      {
+        "path": "hindsight-system-evals/evals/conftest.py",
+        "bytes": 7526,
+        "sha256": "b8acd5027e6adc7aaa6d9a0e8a1fa76808326de51c9b58914fa0e628ca205441"
+      },
+      {
+        "path": "hindsight-system-evals/evals/consolidation/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/consolidation/test_consolidation.py",
+        "bytes": 46097,
+        "sha256": "3521ecc02b06f80156dcf24cdda30acf4fe5581872b0e848171bc2ae2404cd5f"
+      },
+      {
+        "path": "hindsight-system-evals/evals/hermes/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/hermes/test_hermes.py",
+        "bytes": 18302,
+        "sha256": "becb18de30d42fa6d90a169d0ecda1df82c8713d34fbb6a4c4095a99dd4fc0db"
+      },
+      {
+        "path": "hindsight-system-evals/evals/knowledge/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/knowledge/test_kb_edge_cases.py",
+        "bytes": 7609,
+        "sha256": "6420275a83ea21bfa38bd0c6acc7ecf8557ad3a4a4cc9a6ebdcb161796b6df30"
+      },
+      {
+        "path": "hindsight-system-evals/evals/misc/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/misc/test_coding_agents_metric.py",
+        "bytes": 4936,
+        "sha256": "5c94dc55401d3c9ab2196872ad9f934aabb6151a50ecbf2ffe03279435d47828"
+      },
+      {
+        "path": "hindsight-system-evals/evals/misc/test_coding_agents_session.py",
+        "bytes": 1764,
+        "sha256": "5a3373d667613370f42700f566236921451a09f9bc58b45fe1bb2fa5b8b3e28b"
+      },
+      {
+        "path": "hindsight-system-evals/evals/recall/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/recall/test_recall.py",
+        "bytes": 22583,
+        "sha256": "a9161dcfb5cdc73128643bcc02b94013e45db15c086cd94bece0a49e98795ba5"
+      },
+      {
+        "path": "hindsight-system-evals/evals/reflect/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/reflect/test_reflect.py",
+        "bytes": 31418,
+        "sha256": "af95d8f12e08fad229d778812177ef5f03d1bf1d6b93de642fe0a2b3997dc7b9"
+      },
+      {
+        "path": "hindsight-system-evals/evals/refresh-pages/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/refresh-pages/test_refresh_pages.py",
+        "bytes": 34329,
+        "sha256": "c58a331489770822d2dc21016c0d269c82c89ee27186028a6a127f35befb0331"
+      },
+      {
+        "path": "hindsight-system-evals/evals/retain/__init__.py",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "path": "hindsight-system-evals/evals/retain/test_retain.py",
+        "bytes": 23548,
+        "sha256": "52254dd6d602ffedea411721a4dddb7542015734f8cdf4c180214a485f740ad5"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/beir-scifact-bank.json",
+        "bytes": 193,
+        "sha256": "6607d24369d2b38d5e8d5404d2fdd457fb5a18a9a71a353128b072d3646688bb"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/beir-scifact-bank.zip",
+        "bytes": 1036072,
+        "sha256": "e736e2557bddb7fac0668ba5f37f4c3b7a9ef6d8d37f03c78845d2010e758ab8"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/beir-scifact-slice.json",
+        "bytes": 819005,
+        "sha256": "b214f4876696a5d4cb51de498c8ee814437fc1b20e10a567e3d671bb8fdd51ac"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/coding-agent-banks/boltons-budget-001.zip",
+        "bytes": 1021173,
+        "sha256": "aecfd4636ec1e2d0d2185d7f4c936bde14f86ae7b5f38ab7e339994a761bcb25"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/coding-agent-banks/boltons-budget-history-001.zip",
+        "bytes": 1011964,
+        "sha256": "fe5a82a76563353b382b8367e7dead872c6870f28a8d7ccb3c40477a813aee1c"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/coding-agent-banks/boltons-cachekey-001.zip",
+        "bytes": 1021645,
+        "sha256": "2f65f01ec82a3336f12868e4157ff8f3f9ea9fe99c1ea7792a2873f663b308e2"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/coding-agent-banks/boltons-csvquote-history-001.zip",
+        "bytes": 1044165,
+        "sha256": "a3f6587ad042887ee925887d506cfa742d6494042287dd907c2b36f39820305c"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/coding-agent-banks/boltons-dedupe-amended-001.zip",
+        "bytes": 1070559,
+        "sha256": "e9bbc440368f556c4c40e8e1600109acb0baeada442ed0e079fc4220d1c5f205"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/coding-agent-banks/boltons-dedupe-history-001.zip",
+        "bytes": 1041405,
+        "sha256": "6b131cbefe27ab2633752402f027e29dec52be62c1def24352c4b094d0d4f99d"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/coding-agent-banks/manifest.json",
+        "bytes": 4085,
+        "sha256": "837452f69b24bbcab90d42081bd929e1d525fb979b46574a34e1880cfb2d246b"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/cause-chain.zip",
+        "bytes": 2054,
+        "sha256": "74ee0e7bfe67ed3eb86607b11c384ebb4b84e17dd07ab05f0f8289569c2ec9ef"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/chinese-last-week.zip",
+        "bytes": 2206,
+        "sha256": "72ea69fb1e051aa8951e00b2201085bea79b289293d3870d383040e6b4769ebd"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/current-job.zip",
+        "bytes": 1459,
+        "sha256": "8b36a2244a219309074588b161fe8f6c24318ffd9507b9cedb8686d671126c76"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/employer-headquarters.zip",
+        "bytes": 2357,
+        "sha256": "cb7fca1f311b712c9f92d74b46f9323e7597580659791319988f02ca4457ecd7"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/error-code.zip",
+        "bytes": 1970,
+        "sha256": "e57acd217f9ad3b86851101a67abf85fca1fc9c238755dda57f5e3c5119c2d19"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/intent-over-keywords.zip",
+        "bytes": 1408,
+        "sha256": "78690b4652ed1d3d9f0b49b05f7ce583373ef504ad7d517ec0f9ce9a015d850a"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/italian.zip",
+        "bytes": 1957,
+        "sha256": "36bd086274393ff67f646d8fcbf77b041dbd7ec9d0d2ad84811028c204c3ec84"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/last-month.zip",
+        "bytes": 1983,
+        "sha256": "4b22966be692de0cca0cf36c9bbb660bf39b1702c166e1df1229253ee900bcce"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/latest-decision.zip",
+        "bytes": 1487,
+        "sha256": "eae56e349858c3e9151ed62731997b61669b4e889fda0a7561c1dfd5849020b9"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/manifest.json",
+        "bytes": 2104,
+        "sha256": "ad64e08ac801ccb78f5d9d21d61159afcb2d338683f88a9fc6699fc3082880bb"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/named-week.zip",
+        "bytes": 1895,
+        "sha256": "bb3b3345d987ee47f7073868489db3f3894b8f9e76d7d6f1c3915ff5c0187169"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/negation-kept.zip",
+        "bytes": 1434,
+        "sha256": "89bab564aacd418a0786e0214bc44d9014ddf521698a2b25c1f8556744e5bbf7"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/no-shared-words.zip",
+        "bytes": 2285,
+        "sha256": "456c0e8351a692c70670710d24b48536c4636bba6513af77a9c7e2216ff87721"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/number-among-numbers.zip",
+        "bytes": 1851,
+        "sha256": "f605739cd430fdde6db3591942f169d2d9a3f7d302fa936d496ca3e1d077e69f"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/order-id.zip",
+        "bytes": 1421,
+        "sha256": "a314a21213c0322440d6693725c54e13d896a654c2856fee66143aee4e2651a6"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/paraphrase-dislike.zip",
+        "bytes": 2426,
+        "sha256": "40d542c444504aff0e2fe5ab2da471374d8e68bd3928fa2cb82c67dd3a3d6e5d"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/rare-surname.zip",
+        "bytes": 1983,
+        "sha256": "930c618617308be142e789748c98416544f36968e1b29a144327919c1857b2a5"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/relative-and-pet.zip",
+        "bytes": 1940,
+        "sha256": "ec2b1a1ec216e527e2e711e701b08a8f93bd7da1acda5713d25a9a27d1d554cf"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/year-only-event.zip",
+        "bytes": 1921,
+        "sha256": "a869c35ca3df47311beb864ab78fee0eee300f2c2f5ea36757a8e6079e2a48df"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/recall-cases/yesterday.zip",
+        "bytes": 1949,
+        "sha256": "a74ddc4d85e8576cb80c85f1bab503e7a29a81bc12638c7864737d6c5b350ada"
+      },
+      {
+        "path": "hindsight-system-evals/fixtures/refresh-cost-bank.zip",
+        "bytes": 215421,
+        "sha256": "8efd7fbab49a363fb66fbde6c2016918568a4b22df1f89d5aece76c379b909ea"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/__init__.py",
+        "bytes": 1295,
+        "sha256": "f6bdde8c0c778c3ff4cbb7f8b8411b023266c206b8e469ad80128e114f4fcca1"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/amb.py",
+        "bytes": 5913,
+        "sha256": "92e64415974215f2a6ef2e321ef7a94814317a8dc3d0044ced92b9de07c34948"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/answers.py",
+        "bytes": 4239,
+        "sha256": "1e1ca90492d849b7904683bcd0228a33cc2b6bdbd66d850be1cded22248c83ad"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/beir.py",
+        "bytes": 10788,
+        "sha256": "0e2270064037d6a13cac805199751ebc58461363ee208eddb693dec005be8605"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/chunk_boundary.py",
+        "bytes": 14820,
+        "sha256": "5f3f108493606b82ea0cebab13c7f8e40b4286208beba7d79ba44de871b91724"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/README.md",
+        "bytes": 15390,
+        "sha256": "021e78e820f8d7555408c425fb43abde1bbeaa94c9b89f0374333228daab5401"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/__init__.py",
+        "bytes": 1171,
+        "sha256": "12621cd65de99f2855194bca952d2e664c67d72365bf107b02e635e78ec53dbf"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/__main__.py",
+        "bytes": 84,
+        "sha256": "596f1e68f7108af9a095bf7c74c6d83b9515a7ab1a18b1358fe5cca16a680cdf"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/metric.py",
+        "bytes": 7201,
+        "sha256": "6d734daada6a1d8d4009dc84538425839c049ba4ec43a00bca70d1afc2a13d4d"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/prefill.py",
+        "bytes": 17437,
+        "sha256": "6c1b799a0f9db21bda1c616e1d1843a148cc0917a068e2e086cafddd166e49d2"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/run.py",
+        "bytes": 11837,
+        "sha256": "086e14a57d1919a21382912645245e9d56f8267c2c1ccaf74b583a44e9b63699"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/sandbox.py",
+        "bytes": 8900,
+        "sha256": "9a6534355ccc17beea7729fca58707d20e214c165570aeec64e2baedf6a79107"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/scenario.py",
+        "bytes": 9755,
+        "sha256": "c576de576940248d3fb5ee7bf4fb3b354093bc6478b296b0dfdd3f0db3111f91"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/coding_agents/session.py",
+        "bytes": 7006,
+        "sha256": "71bf65abbb2dc2eec2dced92055cda4ccd6d58902510494f0253bb001d8dfe86"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/consolidation.py",
+        "bytes": 38389,
+        "sha256": "2e7cacf6c85965c589088730d566619c7bd432d51a0f6d9d573dc387dad68da4"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/corpus.py",
+        "bytes": 20675,
+        "sha256": "aed360206a7f875960722b44cf653bb40b370a100b29c9f071e03db3a51aeaa6"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/debug/__init__.py",
+        "bytes": 83,
+        "sha256": "e39672113b5ba09b0639b6507268c8767d46abd1fa8c8b044df662f51e697ca4"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/debug/diagnose_page.py",
+        "bytes": 6407,
+        "sha256": "ec024a156645457e62dac9d2d23a361bd2ef64b21eb71c7154e4f53bc66f51ef"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/debug/replay_delta_ops.py",
+        "bytes": 7997,
+        "sha256": "9a7290cae5808c2e17227b38682f7eb6878951543e9b035a0410bc4f5b6a9e94"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/delta_updates.py",
+        "bytes": 20326,
+        "sha256": "b1d505c6802f367f08e2066e247efd400c9e4da71061dad953bdf27222e117f2"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/hermes.py",
+        "bytes": 12338,
+        "sha256": "d13818c78c6a29435692a7b1ef1e168656b883da1620c98956db02972eeba2a9"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/judge.py",
+        "bytes": 6643,
+        "sha256": "934170fc03c2d9098bd80f0032ff1a2394fb151e316f52951b78e175687e47b6"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/kb_edge_cases.py",
+        "bytes": 27029,
+        "sha256": "545d7fbb1fc6ec42f28104d389c64864c6c1a7b9c74477c75b05affac1fec74c"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/orchestration.py",
+        "bytes": 6392,
+        "sha256": "8c7fb2b15c3de19153a6a39d45d3ed8cf630ebda7ce1b48ac0ec4d582a7457c0"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/pages.py",
+        "bytes": 6913,
+        "sha256": "eea56f9b2d551410dcd7a647616d97e32b10dc82f8f22988241faed43b4cba64"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/recall_capabilities.py",
+        "bytes": 24669,
+        "sha256": "f602262d463ad0b150305ab588c490d119ad43e4a45bfc9b6e15ff66424d4aaf"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/recall_haystack.py",
+        "bytes": 20601,
+        "sha256": "d0d8561fcfaa52a0f173b88b5f97e52bbdfc4bc42878b536d9bd8f789acfa55f"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/refresh_cost.py",
+        "bytes": 30122,
+        "sha256": "cc2398d3270c1f94cfdf5adeda5e88a2323453379e599efb3a57ce0c56fc61b9"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/report.py",
+        "bytes": 4213,
+        "sha256": "3e1800b2ec19f03f8e6d6396f24870178af04968e5d528ecb148109cfce0f844"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/retain_capabilities.py",
+        "bytes": 51131,
+        "sha256": "c6b6efb118e1bb3f9be9d9bec32caa4bde32883c2c09a84858e4064d4928c2ed"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/retrieval.py",
+        "bytes": 20681,
+        "sha256": "4a2c8095225341a5f492d5090fc3b875ec6d4f540390f9121b3fa3481ae64823"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/retrieval_metrics.py",
+        "bytes": 14980,
+        "sha256": "8012045d9fc7b581c5b24d8e3de5dca52164a7821451e5969f85e2f0dedc8d47"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/server.py",
+        "bytes": 12287,
+        "sha256": "e575d1c2397180eaebd929f0bd95dd673b56b6199ebabb1caf2d5d6ffd263813"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/sources.py",
+        "bytes": 23238,
+        "sha256": "d07ebddb235a3c9f1c4d1559e7458df6665dada3c5bf6afcfe2371e55dcdc814"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/table.py",
+        "bytes": 1745,
+        "sha256": "aaa9ebc2b28e26e8511df1665ffc65d8e461b49d8fadeec8249b24aa8cd81607"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/target.py",
+        "bytes": 2497,
+        "sha256": "85654a2a3bec321fc030f9b3db3be71cbbbd04fbb3dfd1d091bffe3fbb1f7af7"
+      },
+      {
+        "path": "hindsight-system-evals/hindsight_system_evals/waiting.py",
+        "bytes": 4143,
+        "sha256": "ad7538126aa7a224f10d0f51915336ec05a1d34e60eb8b730b112496cd2b7abb"
+      },
+      {
+        "path": "hindsight-system-evals/pyproject.toml",
+        "bytes": 2724,
+        "sha256": "ba85d98d6140ca551c89ab105969a951e7127ba7246739440d471158a2cc1bd8"
+      },
+      {
+        "path": "hindsight-system-evals/tests/test_categories.py",
+        "bytes": 3116,
+        "sha256": "5d6797a1c46fdf13e7376f415bc13d4818dc32dbf76f4f363e2a7c8f1dd45244"
+      },
+      {
+        "path": "hindsight-system-evals/tests/test_hermes_stream.py",
+        "bytes": 1393,
+        "sha256": "24309c927c634e99f2a8d6598b1949d8f3d28d31ea1ca820c04ffccae684604a"
+      },
+      {
+        "path": "hindsight-system-evals/tests/test_provider_environment.py",
+        "bytes": 1851,
+        "sha256": "4af7302f09bb2f216e7142eb46c5f0790a1ecb9d1b1db68cef88079a032881b9"
+      },
+      {
+        "path": "hindsight-system-evals/tests/test_recall_haystack.py",
+        "bytes": 1425,
+        "sha256": "289e18c7831396c9884467179ef86dd748f21e93abe328b0a40625c9a15b9b44"
+      },
+      {
+        "path": "hindsight-system-evals/tests/test_retrieval_metrics.py",
+        "bytes": 13935,
+        "sha256": "69475826bcdd9199201787443a141fe2f8424d074860579e985dea33a55df43b"
+      },
+      {
+        "path": "hindsight-system-evals/tests/test_target.py",
+        "bytes": 1957,
+        "sha256": "1db9ef24d7933abdf66579c2e3230db2c10076453dc54f5a25121f7deb8cfdb8"
+      },
+      {
+        "path": "hindsight-system-evals/uv.lock",
+        "bytes": 496149,
+        "sha256": "45cf5657c2d09ad288ef6fe108672b4c9fb8eeb7a7435082c6b2eaff88aa9c71"
+      }
+    ],
+    "hindsight_system_tests": {
+      "count": 162,
+      "bytes": 1174628,
+      "manifest_sha256": "8674210a315176e1b2462f0d8db51a26b1f0ab7beba35f5ecef0d0659bc2d08e"
+    },
+    "hindsight_system_evals": {
+      "count": 99,
+      "bytes": 9612933,
+      "manifest_sha256": "087d8e9c60a87d89db08a70c9590a773a2a7282e941452ceccc0149c1095dc44"
+    },
+    "total": {
+      "count": 261,
+      "bytes": 10787561,
+      "manifest_sha256": "0beda3282cab548281c4527141a51f27b4537e38b4fcba8450c3412ee4b56bf9"
+    }
+  },
+  "reference_checks": {
+    "local_links": {
+      "checked": 1,
+      "missing": []
+    },
+    "absolute_path_findings": [],
+    "secret_findings": []
+  },
+  "missing": [
+    {
+      "path": "original local P0 checkout",
+      "reason": "not found on this machine; reproduced from the pinned upstream commit instead"
+    },
+    {
+      "path": "private replay reports",
+      "reason": "intentionally not in the repository; private evidence only"
+    },
+    {
+      "path": "model weights and ONNX snapshots",
+      "reason": "downloaded by the isolated service, never vendored"
+    }
+  ],
+  "not_redistributed": [
+    "real BATON memory and event logs",
+    "agent transcripts and private replay reports",
+    "model weights, ONNX files and Hugging Face caches",
+    "virtualenvs, database dumps and service logs",
+    "credentials, tokens and user home paths"
+  ],
+  "checks": {
+    "baton_license_is_mit": true,
+    "owned_assets_complete": true,
+    "local_links_resolve": true,
+    "no_absolute_paths": true,
+    "no_secret_findings": true,
+    "upstream_commit_matches_pin": true,
+    "upstream_license_is_mit": true,
+    "upstream_license_text_verified": true,
+    "upstream_samples_present": true
+  },
+  "ok": true
+}

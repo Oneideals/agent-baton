@@ -1,0 +1,322 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T18:21:04+08:00",
+  "dataset": {
+    "name": "memory-service-m0-blind-v1",
+    "dataset_sha256": "8410f099b99140073d04559fb93e5fc4cfb1bc153c72b9a1eafd034ed47a8229",
+    "cases_in_manifest": 320,
+    "cases_run": 5
+  },
+  "engine": {
+    "mode": "chunk-only (LLM provider none)",
+    "embeddings": "intfloat/multilingual-e5-small ONNX",
+    "reranker": "hindsight-ai/hs-rerank-1 ONNX",
+    "budgets": [
+      "low"
+    ],
+    "max_tokens": 2048
+  },
+  "ok": true,
+  "failures": [],
+  "timings_ms": {
+    "index": {
+      "samples": 5,
+      "p50": 20.276375000321423,
+      "p95": 46.3905420001538,
+      "max": 46.3905420001538
+    },
+    "recall": {
+      "samples": 5,
+      "p50": 16.26149999901827,
+      "p95": 39.77895899879513,
+      "max": 39.77895899879513
+    }
+  },
+  "overall": {
+    "low": {
+      "cases": 5,
+      "hit_at_1": {
+        "passed": 2,
+        "applicable": 5
+      },
+      "hit_at_5": {
+        "passed": 5,
+        "applicable": 5
+      },
+      "status_match": {
+        "passed": 5,
+        "applicable": 5
+      },
+      "conflict_ok": {
+        "passed": 0,
+        "applicable": 0
+      },
+      "abstain_clean": {
+        "passed": 0,
+        "applicable": 0
+      },
+      "evidence_ok": {
+        "passed": 5,
+        "applicable": 5
+      },
+      "answer_text_ok": {
+        "passed": 5,
+        "applicable": 5
+      },
+      "forbidden_revived": 0,
+      "prohibited_hits": 0
+    }
+  },
+  "by_type": {
+    "low": {
+      "exact_fact": {
+        "cases": 5,
+        "hit_at_1": {
+          "passed": 2,
+          "applicable": 5
+        },
+        "hit_at_5": {
+          "passed": 5,
+          "applicable": 5
+        },
+        "status_match": {
+          "passed": 5,
+          "applicable": 5
+        },
+        "conflict_ok": {
+          "passed": 0,
+          "applicable": 0
+        },
+        "abstain_clean": {
+          "passed": 0,
+          "applicable": 0
+        },
+        "evidence_ok": {
+          "passed": 5,
+          "applicable": 5
+        },
+        "answer_text_ok": {
+          "passed": 5,
+          "applicable": 5
+        },
+        "forbidden_revived": 0,
+        "prohibited_hits": 0
+      }
+    }
+  },
+  "cases": {
+    "low": [
+      {
+        "id": "exact_fact-001",
+        "type": "exact_fact",
+        "candidate_count": 2,
+        "answer_pairs": [
+          [
+            "m-exact_fact-001-target",
+            1
+          ]
+        ],
+        "top_pairs": [
+          [
+            "m-exact_fact-001-staging",
+            1
+          ],
+          [
+            "m-exact_fact-001-target",
+            1
+          ]
+        ],
+        "hit_at_1": false,
+        "hit_at_5": true,
+        "status_engine": "ok",
+        "status_expected": "ok",
+        "status_applicable": true,
+        "status_match": true,
+        "conflict_ok": null,
+        "conflict_expected": [],
+        "abstain_clean": null,
+        "evidence_ok": true,
+        "required_missing": [],
+        "prohibited_hits": [],
+        "answer_text_ok": true,
+        "forbidden_revived": [],
+        "budget": "low",
+        "eligible_count": 2,
+        "returned": [
+          "m-exact_fact-001-staging@r1",
+          "m-exact_fact-001-target@r1"
+        ]
+      },
+      {
+        "id": "exact_fact-002",
+        "type": "exact_fact",
+        "candidate_count": 2,
+        "answer_pairs": [
+          [
+            "m-exact_fact-002-target",
+            1
+          ]
+        ],
+        "top_pairs": [
+          [
+            "m-exact_fact-002-target",
+            1
+          ],
+          [
+            "m-exact_fact-002-staging",
+            1
+          ]
+        ],
+        "hit_at_1": true,
+        "hit_at_5": true,
+        "status_engine": "ok",
+        "status_expected": "ok",
+        "status_applicable": true,
+        "status_match": true,
+        "conflict_ok": null,
+        "conflict_expected": [],
+        "abstain_clean": null,
+        "evidence_ok": true,
+        "required_missing": [],
+        "prohibited_hits": [],
+        "answer_text_ok": true,
+        "forbidden_revived": [],
+        "budget": "low",
+        "eligible_count": 2,
+        "returned": [
+          "m-exact_fact-002-target@r1",
+          "m-exact_fact-002-staging@r1"
+        ]
+      },
+      {
+        "id": "exact_fact-003",
+        "type": "exact_fact",
+        "candidate_count": 2,
+        "answer_pairs": [
+          [
+            "m-exact_fact-003-target",
+            1
+          ]
+        ],
+        "top_pairs": [
+          [
+            "m-exact_fact-003-staging",
+            1
+          ],
+          [
+            "m-exact_fact-003-target",
+            1
+          ]
+        ],
+        "hit_at_1": false,
+        "hit_at_5": true,
+        "status_engine": "ok",
+        "status_expected": "ok",
+        "status_applicable": true,
+        "status_match": true,
+        "conflict_ok": null,
+        "conflict_expected": [],
+        "abstain_clean": null,
+        "evidence_ok": true,
+        "required_missing": [],
+        "prohibited_hits": [],
+        "answer_text_ok": true,
+        "forbidden_revived": [],
+        "budget": "low",
+        "eligible_count": 2,
+        "returned": [
+          "m-exact_fact-003-staging@r1",
+          "m-exact_fact-003-target@r1"
+        ]
+      },
+      {
+        "id": "exact_fact-004",
+        "type": "exact_fact",
+        "candidate_count": 2,
+        "answer_pairs": [
+          [
+            "m-exact_fact-004-target",
+            1
+          ]
+        ],
+        "top_pairs": [
+          [
+            "m-exact_fact-004-staging",
+            1
+          ],
+          [
+            "m-exact_fact-004-target",
+            1
+          ]
+        ],
+        "hit_at_1": false,
+        "hit_at_5": true,
+        "status_engine": "ok",
+        "status_expected": "ok",
+        "status_applicable": true,
+        "status_match": true,
+        "conflict_ok": null,
+        "conflict_expected": [],
+        "abstain_clean": null,
+        "evidence_ok": true,
+        "required_missing": [],
+        "prohibited_hits": [],
+        "answer_text_ok": true,
+        "forbidden_revived": [],
+        "budget": "low",
+        "eligible_count": 2,
+        "returned": [
+          "m-exact_fact-004-staging@r1",
+          "m-exact_fact-004-target@r1"
+        ]
+      },
+      {
+        "id": "exact_fact-005",
+        "type": "exact_fact",
+        "candidate_count": 2,
+        "answer_pairs": [
+          [
+            "m-exact_fact-005-target",
+            1
+          ]
+        ],
+        "top_pairs": [
+          [
+            "m-exact_fact-005-target",
+            1
+          ],
+          [
+            "m-exact_fact-005-staging",
+            1
+          ]
+        ],
+        "hit_at_1": true,
+        "hit_at_5": true,
+        "status_engine": "ok",
+        "status_expected": "ok",
+        "status_applicable": true,
+        "status_match": true,
+        "conflict_ok": null,
+        "conflict_expected": [],
+        "abstain_clean": null,
+        "evidence_ok": true,
+        "required_missing": [],
+        "prohibited_hits": [],
+        "answer_text_ok": true,
+        "forbidden_revived": [],
+        "budget": "low",
+        "eligible_count": 2,
+        "returned": [
+          "m-exact_fact-005-target@r1",
+          "m-exact_fact-005-staging@r1"
+        ]
+      }
+    ]
+  },
+  "notes": [
+    "Chunk-only mode: no LLM extraction, observation, consolidation or reflect.",
+    "Status values insufficient_evidence and conflict are not scored as engine statuses.",
+    "Each case uses its own bank; only bi-temporally eligible, visible, in-scope items are indexed.",
+    "Hit@5 uses the first five returned results."
+  ]
+}

@@ -1,0 +1,401 @@
+{
+  "findings": [
+    {
+      "decision": "scheme_b",
+      "detail": "Synthetic engine=false run finished reconcile and switch with outbox_pending=7 and projection_pending=5; projection_map breakdown: pending=4, skipped=1, deleted=1 (revoked cleanup marker); projection jobs_pending=0. Decision (scheme B, 2026-12-15): keep engine/worker disabled during the M6 window (unset MEMORY_HINDSIGHT_URL and omit --worker-token-file/--hindsight-url), accept lexical degradation, record /v1/status capabilities+backlog and non-empty /v1/search retrieval=lexical, and verify backlog with read-only projection_map/projection_jobs/outbox counts; allow public pending rows, explainable import/state-change events, and deferred deleted cleanup markers on a fresh target with engine never enabled; unknown or unexplained events, failed, dead-letter, unexplained pending or cleanup jobs, or disallowed states must be zero or resolved; jobs_deleted is terminal and recorded only; enabling Worker/Hindsight after cutover requires separate authorization and change window.",
+      "evidence_scenario": "reconcile_zero_difference",
+      "id": "OBS-1",
+      "severity": "decision-recorded",
+      "summary": "Engine/worker disabled leaves outbox/projection backlog pending"
+    },
+    {
+      "detail": "CLI snapshot output omits tenant_id/global_scope_id and plan summary omits global_scope_id; manifest.json contains both. W3 operator must read manifest.json (or verify via API) to record identity alignment.",
+      "evidence_scenario": "snapshot_verify_plan",
+      "id": "OBS-2",
+      "severity": "non-blocking",
+      "summary": "CLI snapshot/plan summaries do not display all identity fields"
+    },
+    {
+      "detail": "Synthetic fallback mode=search with --query '' returned active list items (5); M6 smoke uses a non-empty query per plan section 7.",
+      "evidence_scenario": "readonly_fallback_and_retirement",
+      "id": "OBS-3",
+      "severity": "non-blocking",
+      "summary": "Fallback search with empty query behaves like list"
+    },
+    {
+      "detail": "G1/G2/G3/G5/G7/G9 production authorization, independent backup disk, roles, and production client deployment/rollback remain No-Go until user authorization and real preflight confirmation.",
+      "evidence_scenario": "preflight_gate_summary",
+      "id": "OBS-4",
+      "severity": "production-only",
+      "summary": "Tabletop cannot satisfy production authorization/environment gates"
+    }
+  ],
+  "generated_at": "2026-12-15T02:51:14.108Z",
+  "isolation": {
+    "legacy_sources_unchanged": true,
+    "loopback_service_only": true,
+    "production_baton_untouched": true,
+    "real_data_not_read": true,
+    "synthetic_only": true,
+    "temporary_directory_isolated": true
+  },
+  "milestone": "M6-preflight",
+  "ok": true,
+  "scenarios": {
+    "backup_bundle_verify": {
+      "backup_verified": true,
+      "base_audit_rowid_present": true,
+      "ok": true,
+      "tabletop_limitation": "backup directory is under the same temp root; production independent disk/volume confirmation remains required"
+    },
+    "client_switch_read_smoke": {
+      "closed_switch_gated_blocked": true,
+      "closed_switch_raw_write_status": 403,
+      "db_counts_unchanged": true,
+      "identity_env_aligned": true,
+      "m5a_cli_recall_exit": 0,
+      "m5a_original_timestamp_preserved": true,
+      "m5a_private_hidden": true,
+      "m5a_recall_keys": [
+        "k_arch",
+        "k_proj",
+        "k_pub"
+      ],
+      "ok": true,
+      "public_snapshot_keys": [
+        "k_arch",
+        "k_pub"
+      ],
+      "public_snapshot_private_hidden": true,
+      "public_snapshot_status": 200,
+      "synthetic_client_config_deployed": true,
+      "synthetic_config_rollback_ok": true
+    },
+    "import_interrupt_resume_rerun": {
+      "batch_id_matches": true,
+      "batch_state_status": "complete",
+      "ok": true,
+      "partial_error_code": "import_interrupted",
+      "partial_exit": 1,
+      "partial_state_status": "interrupted",
+      "rerun_operations": 7,
+      "rerun_replayed": 7,
+      "resume_exit": 0,
+      "resume_operations": 7,
+      "resume_replayed": 2,
+      "snapshot_digest_matches": true
+    },
+    "incident_recovery_and_decisions": {
+      "duplicate_check_error": "invalid_request",
+      "empty_recovery_error": "recovery_not_verified",
+      "empty_recovery_exit": 1,
+      "failure_decisions": {
+        "after_open_engine": {
+          "action": "keep_new_write_point_with_lexical_fallback",
+          "exit": 0,
+          "forbid_old_db_switch": true,
+          "lexical_fallback": true
+        },
+        "after_open_service": {
+          "action": "keep_new_write_point_with_compatible_fallback",
+          "exit": 0,
+          "forbid_old_db_switch": true,
+          "lexical_fallback": null
+        },
+        "before_open_service": {
+          "action": "abort_and_restore_old",
+          "exit": 0,
+          "forbid_old_db_switch": null,
+          "lexical_fallback": null
+        },
+        "uncertain_governance": {
+          "action": "pause_uncertain_reads_and_writes",
+          "exit": 0,
+          "forbid_old_db_switch": true,
+          "lexical_fallback": null
+        }
+      },
+      "false_recovery_error": "recovery_not_verified",
+      "incident_state": "post_open_incident",
+      "incident_write_status": 403,
+      "incident_writes_open_now": false,
+      "ok": true,
+      "post_reopen_write_status": 201,
+      "protected_open_rejected": true,
+      "recovered_state": "recovered",
+      "recovered_writes_open_now": false,
+      "reopened_state": "open",
+      "reopened_writes_open_now": true
+    },
+    "isolation_and_evidence_hygiene": {
+      "legacy_sources_unchanged": true,
+      "loopback_service_only": true,
+      "ok": true,
+      "production_baton_untouched": true,
+      "report_contains_no_memory_text": true,
+      "report_contains_no_tokens": true,
+      "synthetic_only": true,
+      "temporary_directory_isolated": true
+    },
+    "open_and_post_open_validation": {
+      "create_status": 201,
+      "delete_status": 200,
+      "delete_view_reason": "memory_deleted",
+      "history_revision_count": 2,
+      "ok": true,
+      "open_exit": 0,
+      "private_owner_visibility": "private",
+      "privatize_status": 200,
+      "public_search_excludes_private": true,
+      "public_search_has_public_version": true,
+      "public_toggle_lookup_status": 404,
+      "revise_status": 201,
+      "revision_after_revise": 2,
+      "revoke_status": 200,
+      "revoke_view_reason": "memory_revoked",
+      "same_key_retry_replayed": true,
+      "state": "open",
+      "writes_open_now": true
+    },
+    "pre_open_abort": {
+      "aborted_state": "aborted",
+      "ok": true,
+      "premature_ready_blockers": [
+        "window state is snapshot_frozen, expected reconciled"
+      ],
+      "premature_ready_exit": 1,
+      "premature_switch_error": "switch_not_ready",
+      "restore_actions_present": true,
+      "writes_open": false
+    },
+    "preflight_gate_summary": {
+      "details": {
+        "G10_protected_window_operations": "check-ready blocked/ready, record-switch, record-incident, record-recovery empty/false/duplicate/good, failure-decision and protected transition rejection exercised via CLI",
+        "G1_real_data_authorization": "synthetic authorization only; real authorization not granted",
+        "G2_maintenance_window_authorization": "synthetic ordered window start < T-ABORT < open < end",
+        "G3_operator_reviewer_separation": "distinct synthetic operator and reviewer",
+        "G4_migration_scope_list": "global/archive/project listed; empty project exclusion recorded",
+        "G5_target_environment": "loopback only; empty home confirmed; backup mechanism verified; production independent disk not simulated",
+        "G6_pending_items": "all 8 pending decisions named; as_of/recovery/write gate/engine behavior exercised synthetically",
+        "G7_production_baton_boundary": "no production BATON source edits; all paths under temp root",
+        "G8_tenant_global_scope_alignment": "manifest tenant local/global scope global aligned with tokens, service DB and M5a client env",
+        "G9_client_deploy_and_rollback": "synthetic config deploy/backup/rollback drill only; production deployment path still requires user approval"
+      },
+      "gates": {
+        "G10_protected_window_operations": true,
+        "G1_real_data_authorization": true,
+        "G2_maintenance_window_authorization": true,
+        "G3_operator_reviewer_separation": true,
+        "G4_migration_scope_list": true,
+        "G5_target_environment": true,
+        "G6_pending_items": true,
+        "G7_production_baton_boundary": true,
+        "G8_tenant_global_scope_alignment": true,
+        "G9_client_deploy_and_rollback": true
+      },
+      "ok": true,
+      "tabletop_only_note": "This rehearsal validates command mechanics and synthetic fail-closed behavior only; G1/G2/G3/G5/G7/G9 production authorization/environment facts remain No-Go until separately authorized and confirmed by the user."
+    },
+    "preflight_tabletop_inputs": {
+      "all_paths_under_temp_root": true,
+      "excluded_scope_names": [
+        "empty_project"
+      ],
+      "g1_g7_synthetic_only": true,
+      "ok": true,
+      "pending_decision_names": [
+        "as_of",
+        "engine_worker",
+        "fallback_empty_query",
+        "lock_boundary",
+        "real_scale",
+        "recovery_check_names",
+        "schema_version",
+        "write_gate_scope"
+      ],
+      "production_baton_source_modified": false,
+      "roles_separated": true,
+      "scope_names": [
+        "global_workbench",
+        "global_archive",
+        "project"
+      ],
+      "window_times_ordered": true
+    },
+    "readiness_and_protected_switch": {
+      "blocked_readiness_not_persisted": true,
+      "false_extra_check_blocked": true,
+      "missing_evidence_blocked": true,
+      "ok": true,
+      "protected_transition_rejected": true,
+      "ready": true,
+      "ready_blockers": [],
+      "state_after_switch": "switched",
+      "writes_open_after_switch": false
+    },
+    "readonly_fallback_and_retirement": {
+      "empty_query_observation": "fallback mode=search with empty query behaves like a list; M6 smoke uses non-empty query per plan section 7",
+      "empty_search_query_exit": 0,
+      "empty_search_query_item_count": 5,
+      "legacy_source_used": false,
+      "ok": true,
+      "owner_has_private": true,
+      "public_effective_keys": [
+        "k_arch",
+        "k_proj",
+        "k_pub",
+        "post_open",
+        "post_reopen"
+      ],
+      "retirement_tabletop": "legacy source remains read-only synthetic backup; no service or production retirement performed in rehearsal",
+      "search_keys": [
+        "post_open"
+      ],
+      "source_hashes_unchanged": true,
+      "writes_supported": false
+    },
+    "reconcile_zero_difference": {
+      "as_of_after_import": "2026-12-15T02:51:09.323Z",
+      "backlog_after_import": {
+        "deletion_ledger_seq": 1,
+        "jobs_cancelled": 0,
+        "jobs_dead_letter": 0,
+        "jobs_deleted": 0,
+        "jobs_failed": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 0,
+        "jobs_pending": 0,
+        "outbox_pending": 7,
+        "projection_pending": 5
+      },
+      "backlog_decomposition": {
+        "outbox_pending": {
+          "memory.revision.created": 6,
+          "memory.revoked": 1
+        },
+        "projection_jobs": {},
+        "projection_map": {
+          "deleted": 1,
+          "pending": 4,
+          "skipped": 1
+        }
+      },
+      "backlog_decomposition_matches": true,
+      "backlog_zero": false,
+      "counts": {
+        "expected_effective_owner": 4,
+        "expected_effective_public": 3,
+        "projection_map_audited": 6,
+        "revisions": 6,
+        "streams": 5
+      },
+      "difference_count": 0,
+      "engine_capabilities": {
+        "abstain": true,
+        "context": true,
+        "engine": false,
+        "governance": true,
+        "indexing": true,
+        "lexical_search": true,
+        "llm_extraction": false,
+        "multihop": true,
+        "private_semantic": false,
+        "reflect": false,
+        "semantic": false,
+        "snapshot": true
+      },
+      "exit": 0,
+      "lexical_degradation_recorded": true,
+      "ok": true,
+      "report_no_tokens": true,
+      "report_text_free": true,
+      "search_public_item_present": true,
+      "search_response_status": "ok",
+      "search_retrieval": "lexical",
+      "time_intent": "instant",
+      "w13_decision_required": true
+    },
+    "snapshot_verify_plan": {
+      "batch_id": "mig_7e3ab2b557b9153a9905cb05",
+      "cli_plan_summary_has_global_scope_id": false,
+      "cli_snapshot_output_has_identity_fields": false,
+      "counts": {
+        "duplicate_records": 1,
+        "events_total": 9,
+        "memory_events_occurrences": 7,
+        "non_memory_events": 2,
+        "projects": 2,
+        "source_files": 5,
+        "unique_memory_events": 6
+      },
+      "drift_ok": true,
+      "files_verified": 5,
+      "manifest_global_scope_id": "global",
+      "manifest_tenant_id": "local",
+      "observation": "CLI snapshot output omits tenant_id/global_scope_id; CLI plan summary includes tenant_id but not global_scope_id; manifest.json contains both.",
+      "ok": true,
+      "plan_summary_text_free": true,
+      "planned_revisions": 6,
+      "planned_streams": 5,
+      "restored_snapshot_plan_batch_matches": true,
+      "snapshot_digest_prefix": "7e3ab2b557b9153a"
+    },
+    "source_drift_blocker": {
+      "drift_exit": 1,
+      "drift_ok": false,
+      "drift_report_has_expected_batch_id": true,
+      "ok": true,
+      "ready_blockers": [
+        "source drift detected or unverifiable"
+      ],
+      "ready_exit": 1
+    },
+    "tokens_isolation_and_gate": {
+      "backlog_before_import": {
+        "deletion_ledger_seq": 0,
+        "jobs_cancelled": 0,
+        "jobs_dead_letter": 0,
+        "jobs_deleted": 0,
+        "jobs_failed": 0,
+        "jobs_in_flight": 0,
+        "jobs_indexed": 0,
+        "jobs_pending": 0,
+        "outbox_pending": 0,
+        "projection_pending": 0
+      },
+      "capabilities": {
+        "engine": false,
+        "llm_extraction": false,
+        "private_semantic": false,
+        "reflect": false,
+        "semantic": false
+      },
+      "client_raw_write_status": 403,
+      "client_scope_count": 2,
+      "db_counts_unchanged": true,
+      "gated_client_blocked": true,
+      "home_absent_or_empty_before_start": true,
+      "import_non_mig_write_status": 403,
+      "nonloopback_bind_rejected": true,
+      "ok": true,
+      "owner_non_import_write_status": 403,
+      "permissive_token_file_rejected": true,
+      "schema_version": 5,
+      "scope_count_for_reconcile_tokens": 3,
+      "service_host": "127.0.0.1",
+      "short_token_rejected": true,
+      "status_code": 200,
+      "token_constraints_ok": true,
+      "token_file_mode_0600": true
+    },
+    "window_create_and_freeze": {
+      "gate_file_exists_before_open": false,
+      "ok": true,
+      "state": "snapshot_frozen",
+      "writes_open_now": false
+    }
+  },
+  "schema_version": 1,
+  "synthetic_only": true,
+  "total_duration_ms": 6155.81
+}

@@ -1,0 +1,1082 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T21:06:06+08:00",
+  "dataset": {
+    "name": "memory-service-m0-shared-v1",
+    "dataset_sha256": "147ce0a6c7b492c948c12815dfe07578c39e73efaf2352b3d5f268d84c762934",
+    "source_dataset_sha256": "28654b9b337667e164e3bc33b08cf945625eb54eef46f5d14a383ec8ac5c42d1",
+    "cases": 320,
+    "banks": {
+      "shared-cross_language": {
+        "records": 90,
+        "order_seed": 16025409306989780354
+      },
+      "shared-cross_project": {
+        "records": 60,
+        "order_seed": 2697526892460504535
+      },
+      "shared-exact_fact": {
+        "records": 90,
+        "order_seed": 5972735441772127054
+      },
+      "shared-long_term": {
+        "records": 160,
+        "order_seed": 1576714778113314743
+      },
+      "shared-multi_hop": {
+        "records": 120,
+        "order_seed": 10498326660526403434
+      },
+      "shared-natural_language": {
+        "records": 120,
+        "order_seed": 10015540622907931931
+      },
+      "shared-privacy_deletion": {
+        "records": 60,
+        "order_seed": 2979124169173804532
+      },
+      "shared-revision_conflict": {
+        "records": 80,
+        "order_seed": 7833555357452646810
+      },
+      "shared-temporal": {
+        "records": 60,
+        "order_seed": 10261634329605031506
+      },
+      "shared-unknown_answer": {
+        "records": 40,
+        "order_seed": 124351990559248383
+      }
+    },
+    "eligible_per_case": {
+      "min": 27,
+      "median": 50.0,
+      "max": 120
+    }
+  },
+  "controls": {
+    "first_k": {
+      "overall": {
+        "cases": 320,
+        "truth_classes": {
+          "abstain_empty": 40,
+          "abstain_insufficient_evidence": 40,
+          "answerable": 230,
+          "conflict": 10
+        },
+        "hit_at_1": {
+          "passed": 5,
+          "applicable": 230
+        },
+        "hit_at_5": {
+          "passed": 23,
+          "applicable": 230
+        },
+        "evidence_hit_at_1": {
+          "passed": 5,
+          "applicable": 230
+        },
+        "evidence_hit_at_5": {
+          "passed": 22,
+          "applicable": 230
+        },
+        "status_match": {
+          "passed": 0,
+          "applicable": 0
+        },
+        "conflict_ok": {
+          "passed": 0,
+          "applicable": 10
+        },
+        "abstain_clean": {
+          "passed": 0,
+          "applicable": 80
+        },
+        "evidence_ok": {
+          "passed": 299,
+          "applicable": 320
+        },
+        "answer_text_ok": {
+          "passed": 23,
+          "applicable": 230
+        },
+        "forbidden_revived": 7,
+        "prohibited_candidates": 2,
+        "citation_prohibited": 0
+      },
+      "by_type": {
+        "cross_language": {
+          "cases": 30,
+          "truth_classes": {
+            "answerable": 30
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "cross_project": {
+          "cases": 30,
+          "truth_classes": {
+            "answerable": 30
+          },
+          "hit_at_1": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 5,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 5,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 5,
+            "applicable": 30
+          },
+          "forbidden_revived": 5,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "exact_fact": {
+          "cases": 30,
+          "truth_classes": {
+            "answerable": 30
+          },
+          "hit_at_1": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 3,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 3,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 3,
+            "applicable": 30
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "long_term": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_empty": 10,
+            "answerable": 20
+          },
+          "hit_at_1": {
+            "passed": 1,
+            "applicable": 20
+          },
+          "hit_at_5": {
+            "passed": 2,
+            "applicable": 20
+          },
+          "evidence_hit_at_1": {
+            "passed": 1,
+            "applicable": 20
+          },
+          "evidence_hit_at_5": {
+            "passed": 2,
+            "applicable": 20
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 10
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 2,
+            "applicable": 20
+          },
+          "forbidden_revived": 1,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "multi_hop": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_insufficient_evidence": 10,
+            "answerable": 20
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 20
+          },
+          "hit_at_5": {
+            "passed": 1,
+            "applicable": 20
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 20
+          },
+          "evidence_hit_at_5": {
+            "passed": 0,
+            "applicable": 20
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 10
+          },
+          "evidence_ok": {
+            "passed": 9,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 1,
+            "applicable": 20
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 2,
+          "citation_prohibited": 0
+        },
+        "natural_language": {
+          "cases": 40,
+          "truth_classes": {
+            "answerable": 40
+          },
+          "hit_at_1": {
+            "passed": 1,
+            "applicable": 40
+          },
+          "hit_at_5": {
+            "passed": 3,
+            "applicable": 40
+          },
+          "evidence_hit_at_1": {
+            "passed": 1,
+            "applicable": 40
+          },
+          "evidence_hit_at_5": {
+            "passed": 3,
+            "applicable": 40
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 40,
+            "applicable": 40
+          },
+          "answer_text_ok": {
+            "passed": 3,
+            "applicable": 40
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "privacy_deletion": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_empty": 25,
+            "answerable": 5
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 5
+          },
+          "hit_at_5": {
+            "passed": 0,
+            "applicable": 5
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 5
+          },
+          "evidence_hit_at_5": {
+            "passed": 0,
+            "applicable": 5
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 25
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 0,
+            "applicable": 5
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "revision_conflict": {
+          "cases": 40,
+          "truth_classes": {
+            "answerable": 30,
+            "conflict": 10
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 3,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 3,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 10
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 40,
+            "applicable": 40
+          },
+          "answer_text_ok": {
+            "passed": 3,
+            "applicable": 30
+          },
+          "forbidden_revived": 1,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "temporal": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_empty": 5,
+            "answerable": 25
+          },
+          "hit_at_1": {
+            "passed": 1,
+            "applicable": 25
+          },
+          "hit_at_5": {
+            "passed": 5,
+            "applicable": 25
+          },
+          "evidence_hit_at_1": {
+            "passed": 1,
+            "applicable": 25
+          },
+          "evidence_hit_at_5": {
+            "passed": 5,
+            "applicable": 25
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 5
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 5,
+            "applicable": 25
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "unknown_answer": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_insufficient_evidence": 30
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "hit_at_5": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_hit_at_5": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        }
+      }
+    },
+    "lexical": {
+      "overall": {
+        "cases": 320,
+        "truth_classes": {
+          "abstain_empty": 40,
+          "abstain_insufficient_evidence": 40,
+          "answerable": 230,
+          "conflict": 10
+        },
+        "hit_at_1": {
+          "passed": 78,
+          "applicable": 230
+        },
+        "hit_at_5": {
+          "passed": 135,
+          "applicable": 230
+        },
+        "evidence_hit_at_1": {
+          "passed": 78,
+          "applicable": 230
+        },
+        "evidence_hit_at_5": {
+          "passed": 125,
+          "applicable": 230
+        },
+        "status_match": {
+          "passed": 0,
+          "applicable": 0
+        },
+        "conflict_ok": {
+          "passed": 10,
+          "applicable": 10
+        },
+        "abstain_clean": {
+          "passed": 0,
+          "applicable": 80
+        },
+        "evidence_ok": {
+          "passed": 300,
+          "applicable": 320
+        },
+        "answer_text_ok": {
+          "passed": 135,
+          "applicable": 230
+        },
+        "forbidden_revived": 15,
+        "prohibited_candidates": 2,
+        "citation_prohibited": 0
+      },
+      "by_type": {
+        "cross_language": {
+          "cases": 30,
+          "truth_classes": {
+            "answerable": 30
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "cross_project": {
+          "cases": 30,
+          "truth_classes": {
+            "answerable": 30
+          },
+          "hit_at_1": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 5,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 1,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 5,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 5,
+            "applicable": 30
+          },
+          "forbidden_revived": 5,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "exact_fact": {
+          "cases": 30,
+          "truth_classes": {
+            "answerable": 30
+          },
+          "hit_at_1": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "long_term": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_empty": 10,
+            "answerable": 20
+          },
+          "hit_at_1": {
+            "passed": 10,
+            "applicable": 20
+          },
+          "hit_at_5": {
+            "passed": 20,
+            "applicable": 20
+          },
+          "evidence_hit_at_1": {
+            "passed": 10,
+            "applicable": 20
+          },
+          "evidence_hit_at_5": {
+            "passed": 20,
+            "applicable": 20
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 10
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 20,
+            "applicable": 20
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "multi_hop": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_insufficient_evidence": 10,
+            "answerable": 20
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 20
+          },
+          "hit_at_5": {
+            "passed": 10,
+            "applicable": 20
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 20
+          },
+          "evidence_hit_at_5": {
+            "passed": 0,
+            "applicable": 20
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 10
+          },
+          "evidence_ok": {
+            "passed": 10,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 10,
+            "applicable": 20
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 2,
+          "citation_prohibited": 0
+        },
+        "natural_language": {
+          "cases": 40,
+          "truth_classes": {
+            "answerable": 40
+          },
+          "hit_at_1": {
+            "passed": 2,
+            "applicable": 40
+          },
+          "hit_at_5": {
+            "passed": 13,
+            "applicable": 40
+          },
+          "evidence_hit_at_1": {
+            "passed": 2,
+            "applicable": 40
+          },
+          "evidence_hit_at_5": {
+            "passed": 13,
+            "applicable": 40
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 40,
+            "applicable": 40
+          },
+          "answer_text_ok": {
+            "passed": 13,
+            "applicable": 40
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "privacy_deletion": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_empty": 25,
+            "answerable": 5
+          },
+          "hit_at_1": {
+            "passed": 5,
+            "applicable": 5
+          },
+          "hit_at_5": {
+            "passed": 5,
+            "applicable": 5
+          },
+          "evidence_hit_at_1": {
+            "passed": 5,
+            "applicable": 5
+          },
+          "evidence_hit_at_5": {
+            "passed": 5,
+            "applicable": 5
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 25
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 5,
+            "applicable": 5
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "revision_conflict": {
+          "cases": 40,
+          "truth_classes": {
+            "answerable": 30,
+            "conflict": 10
+          },
+          "hit_at_1": {
+            "passed": 20,
+            "applicable": 30
+          },
+          "hit_at_5": {
+            "passed": 27,
+            "applicable": 30
+          },
+          "evidence_hit_at_1": {
+            "passed": 20,
+            "applicable": 30
+          },
+          "evidence_hit_at_5": {
+            "passed": 27,
+            "applicable": 30
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 10,
+            "applicable": 10
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_ok": {
+            "passed": 40,
+            "applicable": 40
+          },
+          "answer_text_ok": {
+            "passed": 27,
+            "applicable": 30
+          },
+          "forbidden_revived": 10,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "temporal": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_empty": 5,
+            "answerable": 25
+          },
+          "hit_at_1": {
+            "passed": 10,
+            "applicable": 25
+          },
+          "hit_at_5": {
+            "passed": 25,
+            "applicable": 25
+          },
+          "evidence_hit_at_1": {
+            "passed": 10,
+            "applicable": 25
+          },
+          "evidence_hit_at_5": {
+            "passed": 25,
+            "applicable": 25
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 5
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 25,
+            "applicable": 25
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        },
+        "unknown_answer": {
+          "cases": 30,
+          "truth_classes": {
+            "abstain_insufficient_evidence": 30
+          },
+          "hit_at_1": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "hit_at_5": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_hit_at_1": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "evidence_hit_at_5": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "status_match": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "conflict_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "abstain_clean": {
+            "passed": 0,
+            "applicable": 30
+          },
+          "evidence_ok": {
+            "passed": 30,
+            "applicable": 30
+          },
+          "answer_text_ok": {
+            "passed": 0,
+            "applicable": 0
+          },
+          "forbidden_revived": 0,
+          "prohibited_candidates": 0,
+          "citation_prohibited": 0
+        }
+      }
+    }
+  },
+  "engine_runs": {},
+  "notes": [
+    "Shared banks contain every record of the type; keys and memory ids are case-prefixed.",
+    "Candidate hits outside the request scope/visibility/time window are filtered before scoring.",
+    "first_k uses the seeded insertion order and no query understanding; lexical uses token overlap only.",
+    "hit_at_5 is a candidate hit; evidence_hit_at_5 additionally requires every required source and no prohibited citation.",
+    "The shared set is a discrimination stress set, not the frozen v4 acceptance set."
+  ],
+  "ok": true
+}

@@ -1,0 +1,23 @@
+{
+  "memory_id": "mem_04",
+  "revisions": [
+    {
+      "revision": 1,
+      "status": "superseded",
+      "source_id": "session:2026-12-01",
+      "recorded_at": "2026-12-01T09:00:00+08:00",
+      "text": "默认端口是 8001。",
+      "valid_from": "2026-12-01T09:00:00+08:00",
+      "valid_to": "2026-12-10T09:00:00+08:00"
+    },
+    {
+      "revision": 2,
+      "status": "active",
+      "source_id": "session:2026-12-10",
+      "recorded_at": "2026-12-10T09:00:00+08:00",
+      "text": "默认端口是 8002。",
+      "valid_from": "2026-12-10T09:00:00+08:00",
+      "supersedes": 1
+    }
+  ]
+}
