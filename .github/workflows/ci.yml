@@ -45,3 +45,11 @@ jobs:
 
       - name: Run test suite
         run: pytest -q tests/
+
+      # memory-service lives in this repository, so its suite runs here too.
+      # Tests that need the Hindsight engine or model files skip themselves.
+      - name: Run memory-service test suite
+        working-directory: memory-service
+        run: |
+          python3 -B -m unittest discover -s tests
+          python3 -I -B tools/check_import_boundary.py --json
