@@ -67,7 +67,7 @@ def backend() -> str:
     raw = os.environ.get("BATON_MEMORY_BACKEND", "service").strip().lower()
     if raw in ("", "service"):
         return "service"
-    raise ValueError("M5a runtime only supports BATON_MEMORY_BACKEND=service; use m0/baton-dev-copy for legacy reference")
+    raise ValueError("M5a runtime only supports BATON_MEMORY_BACKEND=service; use tests/fixtures/baton-dev-copy for legacy reference")
 
 
 def service_mode() -> bool:
