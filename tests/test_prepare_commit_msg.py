@@ -218,6 +218,46 @@ class PrepareCommitMsgTests(unittest.TestCase):
         self.assertEqual(r_skip.returncode, 0)
         self.assertEqual(msg_file.read_text(encoding="utf-8"), "raw untouched\n")
 
+    def test_amend_with_new_file_preserves_original_commit_files_and_aligns_prefix_rules(self) -> None:
+        self.assertIsNotNone(prep_mod)
+        sys.path.insert(0, str(HOOKS_DIR))
+        import commit_msg_lint as lint_mod  # noqa: E402
+
+        self._git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
+        self._git(self.repo, "add", "base.txt")
+        self._git(self.repo, "commit", "-qm", "chore: seed")
+
+        self._install_local_hooks(self.repo)
+        (self.repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+        self._git(self.repo, "add", "a.py")
+        r1 = self._git(self.repo, "commit", "-m", "新增模块 a", check=False)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+        # Stage only b.py and amend: both a.py and b.py must appear in 改动明细
+        (self.repo / "b.py").write_text("b = 2\n", encoding="utf-8")
+        self._git(self.repo, "add", "b.py")
+        r_amend = self._git(self.repo, "commit", "--amend", "--no-edit", check=False)
+        self.assertEqual(r_amend.returncode, 0, r_amend.stdout + r_amend.stderr)
+        amended_body = self._git(self.repo, "log", "-1", "--format=%B").stdout
+        self.assertIn("改动明细（2 个文件", amended_body)
+        self.assertIn("`a.py`", amended_body)
+        self.assertIn("`b.py`", amended_body)
+
+        # Prefix normalization matches commit_msg_lint rules
+        for raw_subj in ("Note: clarify config", "fix:no-space"):
+            prepared = prep_mod.prepare_message(raw_subj + "\n", self.repo, commit_source="message")
+            ok, violations = lint_mod.lint_message(prepared)
+            self.assertTrue(ok, f"{raw_subj} failed lint after prepare:\n{prepared}\n{violations}")
+
+        # More than 25 staged files collapses tail
+        for idx in range(27):
+            (self.repo / f"f_{idx:02d}.py").write_text(f"v = {idx}\n", encoding="utf-8")
+        self._git(self.repo, "add", ".")
+        many_msg = prep_mod.prepare_message("批量添加测试文件\n", self.repo, commit_source="message")
+        self.assertIn("改动明细（27 个文件", many_msg)
+        self.assertIn("- ... 等其余 2 个文件", many_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -229,6 +229,24 @@ class RefCheckpointTests(unittest.TestCase):
             store.commit(self.repo, tool="codex", summary="must block real secret", stage_all=True)
         (self.repo / "leaked.py").unlink()
 
+        # 5) 含 `=` 或 `:` 的明文密钥不可借助末尾大写段绕过 _scan_text_for_secret
+        self.assertIsNotNone(store._scan_text_for_secret("api_" + "key = abc12345=CONST_NAME"))
+        self.assertIsNotNone(store._scan_text_for_secret("api_" + 'key = "abc12345:CONST_NAME"'))
+
+        # 6) 干净工作树执行 save_pre_destructive_backup 也保存当前 HEAD 的 undo 快照
+        clean_repo = self.home / "clean-destr"
+        clean_repo.mkdir()
+        subprocess.run(["git", "-C", str(clean_repo), "init", "-q", "-b", "main"], env=self.env, check=True)
+        subprocess.run(["git", "-C", str(clean_repo), "config", "user.email", "t@t.t"], env=self.env, check=True)
+        subprocess.run(["git", "-C", str(clean_repo), "config", "user.name", "T"], env=self.env, check=True)
+        (clean_repo / "k.py").write_text("k = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(clean_repo), "add", "k.py"], env=self.env, check=True)
+        subprocess.run(["git", "-C", str(clean_repo), "commit", "-qm", "seed"], env=self.env, check=True)
+        store.register_project(clean_repo)
+        bk = store.save_pre_destructive_backup(clean_repo, "git reset --hard HEAD~1")
+        self.assertTrue(bk["backed_up"])
+        self.assertTrue(bk.get("undo_ref"))
+
     def test_pre_turn_and_uncheckpointed_dirty_rollback_plus_unborn_head(self):
         import sys
         sys.path.insert(0, str(ROOT / "lib"))

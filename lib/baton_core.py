@@ -813,7 +813,8 @@ class Store:
         """
         path = project / "PROGRESS.md"
         try:
-            on_disk = path.read_text(encoding="utf-8")
+            raw_bytes = path.read_bytes()
+            on_disk = raw_bytes.decode("utf-8")
         except (OSError, UnicodeDecodeError):
             return False
         sha_marker = project / ".agent-baton" / ".progress-sha256"
@@ -821,7 +822,7 @@ class Store:
             if sha_marker.exists():
                 recorded = sha_marker.read_text(encoding="utf-8").strip()
                 if recorded:
-                    actual = hashlib.sha256(on_disk.encode("utf-8")).hexdigest()
+                    actual = hashlib.sha256(raw_bytes).hexdigest()
                     return actual != recorded
         except (OSError, UnicodeDecodeError):
             pass
@@ -3068,6 +3069,61 @@ class Store:
         safe = (branch or "main").strip("/") or "main"
         return f"refs/baton/pre-turn/{safe}"
 
+    @staticmethod
+    def _git_dir_path(project: pathlib.Path, git_env: Dict[str, str], timeout: int = 5) -> Optional[pathlib.Path]:
+        res = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--git-dir"],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        gd = pathlib.Path(res.stdout.strip())
+        return gd if gd.is_absolute() else (project / gd)
+
+    def _turn_lock_path(self, project: pathlib.Path, git_env: Dict[str, str], timeout: int = 5) -> Optional[pathlib.Path]:
+        gd = self._git_dir_path(project, git_env, timeout=timeout)
+        return (gd / "baton-pre-turn.lock") if gd else None
+
+    def _read_turn_lock(self, project: pathlib.Path, git_env: Dict[str, str], timeout: int = 5) -> Optional[Dict[str, Any]]:
+        lp = self._turn_lock_path(project, git_env, timeout=timeout)
+        if not lp or not lp.is_file():
+            return None
+        try:
+            data = json.loads(lp.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _write_turn_lock(
+        self,
+        project: pathlib.Path,
+        branch: str,
+        base: str,
+        kind: str,
+        pre_turn_sha: Optional[str],
+        git_env: Dict[str, str],
+        timeout: int = 5,
+    ) -> None:
+        lp = self._turn_lock_path(project, git_env, timeout=timeout)
+        if not lp:
+            return
+        try:
+            payload: Dict[str, Any] = {"branch": branch, "base": base, "kind": kind}
+            if pre_turn_sha:
+                payload["pre_turn_sha"] = pre_turn_sha
+            atomic_write(lp, json.dumps(payload, ensure_ascii=False) + "\n", mode=0o600)
+        except Exception:
+            pass
+
+    def _clear_turn_lock(self, project: pathlib.Path, git_env: Dict[str, str], timeout: int = 5) -> None:
+        lp = self._turn_lock_path(project, git_env, timeout=timeout)
+        if not lp:
+            return
+        try:
+            lp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     @classmethod
     def _parse_ref_trailers(cls, message: str) -> Dict[str, str]:
         out: Dict[str, str] = {}
@@ -3329,8 +3385,49 @@ class Store:
             raise ValueError(f"invalid checkpoint phase {phase!r}; expected one of {', '.join(self.CHECKPOINT_PHASES)}")
 
         has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+        expected_base = head_sha if has_head else "UNBORN"
         chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
         prev_ref_sha = chain[-1]["sha"] if chain else None
+
+        if auto and resolved_phase == "pre-turn":
+            lock_data = self._read_turn_lock(project, git_env, timeout=timeout)
+            if (
+                lock_data
+                and lock_data.get("branch") == branch
+                and lock_data.get("base") == expected_base
+            ):
+                lock_kind = lock_data.get("kind")
+                if lock_kind == "clean":
+                    return {
+                        "project": str(project),
+                        "committed": False,
+                        "deduped": True,
+                        "commit": None,
+                        "ref": None,
+                        "mode": "ref",
+                        "phase": resolved_phase,
+                        "summary": clean_summary,
+                        "message": "pre-turn clean baseline already locked for active turn",
+                    }
+                if lock_kind == "dirty":
+                    lock_sha = str(lock_data.get("pre_turn_sha") or "")
+                    if lock_sha and (
+                        any(c["sha"] == lock_sha for c in chain)
+                        or self._read_commit_meta(project, lock_sha, git_env, timeout=timeout)
+                    ):
+                        return {
+                            "project": str(project),
+                            "committed": True,
+                            "deduped": True,
+                            "commit": lock_sha,
+                            "full_commit": lock_sha,
+                            "parent_ref": prev_ref_sha,
+                            "ref": self._latest_ref_for_branch(branch),
+                            "mode": "ref",
+                            "phase": resolved_phase,
+                            "summary": clean_summary,
+                            "message": "pre-turn baseline already locked for active turn",
+                        }
 
         base_ref = prev_ref_sha if (files and prev_ref_sha) else (head_sha if has_head else None)
         tree, unstaged, isolated_secrets = self._build_worktree_snapshot_tree(
@@ -3353,7 +3450,8 @@ class Store:
         pre_destructive_trash: Optional[str] = None
         if resolved_phase == "pre-destructive":
             dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
-            if dirty_paths or chain:
+            if dirty_paths or chain or has_head:
+                reusable_tree = tree if (not isolated_secrets and not unstaged and not files) else None
                 pre_destructive_undo = self._save_undo_snapshot(
                     project,
                     f"pre-destructive:{clean_summary[:60]}",
@@ -3362,8 +3460,10 @@ class Store:
                     prev_ref_sha,
                     git_env,
                     timeout=timeout,
+                    precomputed_tree=reusable_tree,
                 )
-                pre_destructive_trash = self._backup_untracked_before_clean(project, git_env, timeout=timeout)
+                if dirty_paths:
+                    pre_destructive_trash = self._backup_untracked_before_clean(project, git_env, timeout=timeout)
 
         if tree == compare_tree:
             if isolated_secrets:
@@ -3390,6 +3490,9 @@ class Store:
                         ["git", "-C", str(project), "update-ref", self._pre_turn_ref_for_branch(branch), chain[-1]["sha"]],
                         capture_output=True, text=True, env=git_env, timeout=timeout,
                     )
+                    self._write_turn_lock(project, branch, expected_base, "dirty", chain[-1]["sha"], git_env, timeout=timeout)
+                elif resolved_phase in ("post-turn", "manual"):
+                    self._clear_turn_lock(project, git_env, timeout=timeout)
                 dedup_res: Dict[str, Any] = {
                     "project": str(project),
                     "committed": True,
@@ -3408,6 +3511,14 @@ class Store:
                 if pre_destructive_trash:
                     dedup_res["backed_up_untracked"] = pre_destructive_trash
                 return dedup_res
+            if resolved_phase == "pre-turn":
+                subprocess.run(
+                    ["git", "-C", str(project), "update-ref", "-d", self._pre_turn_ref_for_branch(branch)],
+                    capture_output=True, text=True, env=git_env, timeout=timeout,
+                )
+                self._write_turn_lock(project, branch, expected_base, "clean", None, git_env, timeout=timeout)
+            elif resolved_phase in ("post-turn", "manual"):
+                self._clear_turn_lock(project, git_env, timeout=timeout)
             clean_res: Dict[str, Any] = {
                 "project": str(project),
                 "committed": False,
@@ -3458,6 +3569,9 @@ class Store:
                 ["git", "-C", str(project), "update-ref", self._pre_turn_ref_for_branch(branch), commit_sha],
                 capture_output=True, text=True, env=git_env, timeout=timeout,
             )
+            self._write_turn_lock(project, branch, expected_base, "dirty", commit_sha, git_env, timeout=timeout)
+        elif resolved_phase in ("post-turn", "manual"):
+            self._clear_turn_lock(project, git_env, timeout=timeout)
 
         changed_files: List[str] = []
         if parent_sha:
@@ -3724,12 +3838,16 @@ class Store:
         prev_latest_sha: Optional[str],
         git_env: Dict[str, str],
         timeout: int = 15,
+        *,
+        precomputed_tree: Optional[str] = None,
     ) -> Optional[str]:
         """Capture current worktree state under refs/baton/undo/ before any destructive rewrite."""
         try:
-            tree, _, _ = self._build_worktree_snapshot_tree(
-                project, git_env, timeout=timeout, base_ref=head_sha, scan_secrets=False,
-            )
+            tree = precomputed_tree
+            if not tree:
+                tree, _, _ = self._build_worktree_snapshot_tree(
+                    project, git_env, timeout=timeout, base_ref=head_sha, scan_secrets=False,
+                )
             msg = "\n".join([
                 f"baton undo: {action_label}",
                 "",
@@ -3765,28 +3883,30 @@ class Store:
         """Save an undo snapshot and untracked backup before a destructive workspace command."""
         project = self.project_root(project)
         git_env = self._git_env()
-        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
-        chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
-        dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
-        if not dirty_paths and not chain:
-            return {"project": str(project), "backed_up": False, "reason": "clean worktree"}
-        undo_ref = self._save_undo_snapshot(
-            project,
-            f"pre-destructive:{(reason or 'command').strip()[:60]}",
-            branch,
-            head_sha,
-            chain[-1]["sha"] if chain else None,
-            git_env,
-            timeout=timeout,
-        )
-        backed_up_dir = self._backup_untracked_before_clean(project, git_env, timeout=timeout)
-        return {
-            "project": str(project),
-            "backed_up": bool(undo_ref or backed_up_dir),
-            "undo_ref": undo_ref,
-            "backed_up_untracked": backed_up_dir,
-            "dirty_count": len(dirty_paths),
-        }
+        ev_path = project / ".agent-baton" / "events.jsonl"
+        with locked(self._lock_for(ev_path)):
+            has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+            chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
+            dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
+            if not dirty_paths and not chain and not has_head:
+                return {"project": str(project), "backed_up": False, "reason": "clean worktree"}
+            undo_ref = self._save_undo_snapshot(
+                project,
+                f"pre-destructive:{(reason or 'command').strip()[:60]}",
+                branch,
+                head_sha,
+                chain[-1]["sha"] if chain else None,
+                git_env,
+                timeout=timeout,
+            )
+            backed_up_dir = self._backup_untracked_before_clean(project, git_env, timeout=timeout) if dirty_paths else None
+            return {
+                "project": str(project),
+                "backed_up": bool(undo_ref or backed_up_dir),
+                "undo_ref": undo_ref,
+                "backed_up_untracked": backed_up_dir,
+                "dirty_count": len(dirty_paths),
+            }
 
     def _restore_undo_snapshot(
         self,
@@ -3870,6 +3990,7 @@ class Store:
             payload["undo_ref"] = redo_ref
         if backed_up_dir:
             payload["backed_up_untracked"] = backed_up_dir
+        self._clear_turn_lock(project, git_env, timeout=timeout)
         event = self.append_project_event(project, payload)
         event["rolled_back"] = True
         event["mode"] = "undo"
@@ -4056,6 +4177,7 @@ class Store:
             event_payload["undo_ref"] = undo_ref
         if backed_up_dir:
             event_payload["backed_up_untracked"] = backed_up_dir
+        self._clear_turn_lock(project, git_env, timeout=timeout)
         event = self.append_project_event(project, event_payload)
         event["rolled_back"] = True
         event["mode"] = "ref"
@@ -4240,6 +4362,7 @@ class Store:
                 payload["undo_ref"] = undo_ref
             if backed_up_dir:
                 payload["backed_up_untracked"] = backed_up_dir
+            self._clear_turn_lock(project, git_env, timeout=timeout)
             event = self.append_project_event(project, payload)
             event["rolled_back"] = True
             event["mode"] = "ref"
@@ -4251,11 +4374,13 @@ class Store:
             return event
 
         if chain and not sha:
-            cur_tree, _, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
+            has_uncheckpointed = False
+            if not force:
+                cur_tree, _, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
+                has_uncheckpointed = cur_tree != chain[-1]["tree"]
             # When `force=True` (explicit override of dirty post-snapshot edits), `steps` counts
             # checkpoints in `chain` (`len(chain) - steps`), matching existing `rollback --force` semantics.
             # When `force=False` and dirty edits exist after `chain[-1]`, `steps=1` restores `chain[-1]`.
-            has_uncheckpointed = (not force) and (cur_tree != chain[-1]["tree"])
             max_steps = len(chain) + 1 if has_uncheckpointed else len(chain)
             if steps > max_steps:
                 raise ValueError(
@@ -4335,6 +4460,7 @@ class Store:
                 payload["undo_ref"] = undo_ref
             if backed_up_dir:
                 payload["backed_up_untracked"] = backed_up_dir
+            self._clear_turn_lock(project, git_env, timeout=timeout)
             event = self.append_project_event(project, payload)
             event["rolled_back"] = True
             event["mode"] = "ref"
@@ -4402,6 +4528,7 @@ class Store:
             payload["undo_ref"] = undo_ref
         if backed_up_dir:
             payload["backed_up_untracked"] = backed_up_dir
+        self._clear_turn_lock(project, git_env, timeout=timeout)
         event = self.append_project_event(project, payload)
         event["rolled_back"] = True
         event["target_sha"] = target_sha
@@ -5409,7 +5536,7 @@ class Store:
             if hook.suffix == ".sh":
                 dst.chmod(0o755)
             changes.append({"path": str(dst), "action": action})
-        for extra_name in ("session-context.sh", "agent_push_gate.py", "approve_push.py"):
+        for extra_name in ("session-context.sh", "agent_push_gate.py"):
             extra_src = source_root / "hooks" / extra_name
             extra_dst = self.root / "hooks" / extra_name
             if extra_src.exists():
@@ -5467,7 +5594,7 @@ class Store:
                 if "codex_hooks" not in fixed:
                     fixed.append("codex_hooks")
 
-        for extra_name in ("session-context.sh", "agent_push_gate.py", "approve_push.py"):
+        for extra_name in ("session-context.sh", "agent_push_gate.py"):
             extra_src = source_root / "hooks" / extra_name
             extra_dst = hooks_dir / extra_name
             if extra_src.exists() and (not check_diff or extra_dst.is_symlink() or not extra_dst.exists() or extra_dst.read_bytes() != extra_src.read_bytes()):
@@ -5743,7 +5870,6 @@ class Store:
         for extra_h, req_x in (
             ("session-context.sh", True),
             ("agent_push_gate.py", True),
-            ("approve_push.py", True),
             *self.GIT_HOOK_SPECS,
         ):
             user_hp = self.root / "hooks" / extra_h
@@ -5796,7 +5922,6 @@ class Store:
                         *self.GIT_HOOK_SPECS,
                         ("session-context.sh", True),
                         ("agent_push_gate.py", True),
-                        ("approve_push.py", True),
                     ):
                         hp_script = hp_dir / hname
                         if hp_script.exists() or hp_script.is_symlink():
@@ -5811,7 +5936,6 @@ class Store:
                     *self.GIT_HOOK_SPECS,
                     ("session-context.sh", True),
                     ("agent_push_gate.py", True),
-                    ("approve_push.py", True),
                 ):
                     hp = proj_hooks / hname
                     if hp.exists() or hp.is_symlink():
@@ -6387,7 +6511,8 @@ class Store:
                 continue
             if name == "Generic API Token Assignment":
                 matched = m.group(0)
-                rhs_raw = matched.rsplit("=", 1)[-1] if "=" in matched else matched.rsplit(":", 1)[-1]
+                sep_m = re.search(r"[:=]", matched)
+                rhs_raw = matched[sep_m.end():] if sep_m else matched
                 rhs_raw = rhs_raw.strip()
                 is_quoted = (
                     (len(rhs_raw) >= 2 and rhs_raw[0] == '"' and rhs_raw[-1] == '"')
@@ -7139,6 +7264,7 @@ class Store:
                 ["git", "-C", str(project), "update-ref", "-d", ref_name],
                 capture_output=True, env=git_env, timeout=timeout,
             )
+        self._clear_turn_lock(project, git_env, timeout=timeout)
 
     def _is_head_pushed(self, project: pathlib.Path, branch: str, git_env: Dict[str, str], timeout: int = 10) -> bool:
         """Return True if HEAD is already present on any remote tracking branch."""
@@ -7241,23 +7367,25 @@ class Store:
         timeout: int,
     ) -> Tuple[List[str], str]:
         """Consume prior active checkpoints and re-anchor a post-turn snapshot if dirty files remain."""
-        self._consume_active_checkpoints_after_commit(project, branch, git_env, timeout=timeout)
-        remaining_dirty = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
-        rem_cp_ref = ""
-        if remaining_dirty:
-            rem_cp = self._checkpoint_ref(
-                project,
-                tool,
-                "post-commit remaining dirty files",
-                None,
-                None,
-                git_env,
-                timeout,
-                auto=True,
-                phase="post-turn",
-            )
-            rem_cp_ref = str(rem_cp.get("ref") or "")
-        return remaining_dirty, rem_cp_ref
+        ev_path = project / ".agent-baton" / "events.jsonl"
+        with locked(self._lock_for(ev_path)):
+            self._consume_active_checkpoints_after_commit(project, branch, git_env, timeout=timeout)
+            remaining_dirty = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
+            rem_cp_ref = ""
+            if remaining_dirty:
+                rem_cp = self._checkpoint_ref(
+                    project,
+                    tool,
+                    "post-commit remaining dirty files",
+                    None,
+                    None,
+                    git_env,
+                    timeout,
+                    auto=True,
+                    phase="post-turn",
+                )
+                rem_cp_ref = str(rem_cp.get("ref") or "")
+            return remaining_dirty, rem_cp_ref
 
     def commit(
         self,
@@ -8339,7 +8467,13 @@ class Store:
                 merged_note = self._merge_note_dicts([*(squashed_notes or []), current_note])
                 self._write_baton_note(project, full_head, merged_note, timeout=timeout)
                 if not use_only_mode:
-                    self._consume_active_checkpoints_after_commit(project, branch or "main", git_env, timeout=timeout)
+                    rem_dirty, rem_cp_ref = self._finalize_post_commit_checkpoints(
+                        project, branch or "main", tool, git_env, timeout,
+                    )
+                    if rem_dirty:
+                        result["remaining_dirty_files"] = rem_dirty
+                    if rem_cp_ref:
+                        result["remaining_checkpoint_ref"] = rem_cp_ref
             else:
                 self._reset_and_restore_staged(
                     project, git_env, pre_staged or [], timeout=timeout,

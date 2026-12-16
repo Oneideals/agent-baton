@@ -70,22 +70,6 @@ EOF
   exit 1
 }
 
-reject_main_force_push() {
-  msg=$(cat <<EOF
-
-🚫 [PUSH REJECTED] 受保护主干分支 ($remote_ref) 禁止默认强推回退或删分支！
----------------------------------------------------------------
-❌ 拦截原因：检测到对主干分支 ($remote_ref) 执行 non-fast-forward 强推回退或远端删除。
-💡 如确认是经审核的历史重写，请同时显式追加：
-   👉 USER_APPROVED=1 ALLOW_FORCE_PUSH=1 git push ...
----------------------------------------------------------------
-EOF
-)
-  printf '%s\n' "$msg"
-  printf '%s\n' "$msg" >&2
-  exit 1
-}
-
 # Only treat `chore(baton):` commits as projection-only when ALL touched files
 # stay strictly within Baton projection artifacts; code commits using that prefix
 # must still require explicit USER_APPROVED=1.

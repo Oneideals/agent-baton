@@ -102,7 +102,7 @@ class AgentSafetyNetTests(unittest.TestCase):
             "git push origin feat/demo",  # 默认不弹窗不拦截（交由 git pre-push）
             "git config alias.p '!git push'",
             "echo '{}' > ~/.codex/hooks.json",
-            "cat hooks/approve_push.py",
+            "cat hooks/agent_push_gate.py",
         ]
         for cmd in cmds:
             with self.subTest(cmd=cmd):
@@ -216,6 +216,77 @@ class AgentSafetyNetTests(unittest.TestCase):
             self.assertFalse(ok_push)
             ok_bad, _ = gate_mod.check_payload({"tool_name": "Bash", "tool_input": {"command": 42}, "cwd": str(self.repo)})
             self.assertFalse(ok_bad)
+
+    def test_multi_write_turn_locks_pre_turn_baseline_for_clean_and_dirty_starts(self):
+        sys.path.insert(0, str(REPO / "lib"))
+        from baton_core import Store
+        store = Store(self.ab_home)
+        store.register_project(self.repo)
+
+        # 1) Clean repo -> Write #1 -> edit a.txt -> Write #2 -> create b.txt -> rollback --pre-turn restores clean HEAD!
+        self.assertEqual(self._run_payload({
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(self.repo / "a.txt")},
+            "cwd": str(self.repo),
+        }).returncode, 0)
+        (self.repo / "a.txt").write_text("turn_edit_1\n", encoding="utf-8")
+        self.assertEqual(self._run_payload({
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(self.repo / "b.txt")},
+            "cwd": str(self.repo),
+        }).returncode, 0)
+        (self.repo / "b.txt").write_text("turn_edit_2\n", encoding="utf-8")
+
+        rb_clean = store.rollback(self.repo, pre_turn=True)
+        self.assertTrue(rb_clean["rolled_back"])
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "x\n")
+        self.assertFalse((self.repo / "b.txt").exists())
+
+        # 2) Dirty repo -> Write #1 -> edit a.txt -> Write #2 -> create b.txt -> rollback --pre-turn restores user_dirty!
+        (self.repo / "a.txt").write_text("user_dirty\n", encoding="utf-8")
+        self.assertEqual(self._run_payload({
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(self.repo / "a.txt")},
+            "cwd": str(self.repo),
+        }).returncode, 0)
+        (self.repo / "a.txt").write_text("mid_turn_1\n", encoding="utf-8")
+        self.assertEqual(self._run_payload({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(self.repo / "b.txt")},
+            "cwd": str(self.repo),
+        }).returncode, 0)
+        (self.repo / "b.txt").write_text("mid_turn_2\n", encoding="utf-8")
+
+        rb_dirty = store.rollback(self.repo, pre_turn=True)
+        self.assertTrue(rb_dirty["rolled_back"])
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "user_dirty\n")
+        self.assertFalse((self.repo / "b.txt").exists())
+
+        # 3) Turn 1 ends (post-turn) -> Turn 2 multi-write locks Turn 2 baseline (without overwriting on Write #2)
+        store.checkpoint(self.repo, "claude", "turn 1 post", auto=True, phase="post-turn")
+        self.assertEqual(self._run_payload({
+            "tool": "write_file",
+            "parameters": {"path": "sub/y.py"},
+            "cwd": str(self.repo),
+        }).returncode, 0)
+        (self.repo / "a.txt").write_text("turn2_edit\n", encoding="utf-8")
+        self.assertEqual(self._run_payload({
+            "tool": "replace",
+            "parameters": {"path": "a.txt"},
+            "cwd": str(self.repo),
+        }).returncode, 0)
+        (self.repo / "c.txt").write_text("turn2_edit_2\n", encoding="utf-8")
+        rb_turn2 = store.rollback(self.repo, pre_turn=True)
+        self.assertTrue(rb_turn2["rolled_back"])
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "user_dirty\n")
+        self.assertFalse((self.repo / "c.txt").exists())
+
+    def test_shell_parser_catches_piped_heredoc_and_bash_c_double_dash(self):
+        self.assertTrue(gate_mod.is_destructive_git_command("cat <<'EOF' | sh\ngit reset --hard\nEOF"))
+        self.assertTrue(gate_mod.is_push_like("cat <<'EOF' | sh\ngit push origin main\nEOF"))
+        self.assertTrue(gate_mod.is_destructive_git_command("env -i sh <<'EOF'\ngit reset --hard\nEOF"))
+        self.assertTrue(gate_mod.is_destructive_git_command('bash -c -- "git reset --hard"'))
+        self.assertFalse(gate_mod.is_destructive_git_command("git commit -m \"$(cat <<'EOF'\nnote: git reset --hard\nEOF\n)\""))
 
 
 if __name__ == "__main__":

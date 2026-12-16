@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 WRITE_TOOLS = frozenset({
     "write",
+    "write_file",
     "edit",
     "multiedit",
     "notebookedit",
@@ -36,6 +37,8 @@ WRITE_TOOLS = frozenset({
     "patch",
     "create_file",
     "edit_file",
+    "replace",
+    "delete_file",
 })
 
 SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
@@ -88,15 +91,50 @@ def _config_blocks_push() -> bool:
     return False
 
 
+def _segment_target_cmd(tokens: List[str]) -> str:
+    """Resolve the underlying command basename after flow keywords, assignments, and `env` wrappers."""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in FLOW_KEYWORDS or ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base == "env":
+            i += 1
+            while i < len(tokens):
+                et = tokens[i]
+                if et == "--":
+                    i += 1
+                    break
+                if et in ("-u", "-C", "--chdir", "-S", "--split-string") and i + 1 < len(tokens):
+                    i += 2
+                    continue
+                if et.startswith("-") or ENV_ASSIGN_RE.match(et):
+                    i += 1
+                    continue
+                break
+            continue
+        return base
+    return ""
+
+
 def _line_is_shell_heredoc(line: str, heredoc_match_start: int) -> bool:
-    """Return True if the command right before `<<DELIM` is a shell interpreter."""
+    """Return True if the heredoc feeds a shell interpreter directly or via pipeline."""
     prefix = line[:heredoc_match_start]
     # Look at the last statement segment on this line
     seg = re.split(r"[;|&(]", prefix)[-1].strip()
-    if not seg:
-        return False
-    first = os.path.basename(seg.split()[0])
-    return first in SHELL_INTERPRETERS
+    if seg and _segment_target_cmd(seg.split()) in SHELL_INTERPRETERS:
+        return True
+    # Also detect `cat <<'EOF' | sh` or `cat <<'EOF' | env -i sh` on the same line
+    tail = line[heredoc_match_start:]
+    stmt_tail = re.split(r"(?:&&|\|\||;|\n)", tail, maxsplit=1)[0]
+    if "|" in stmt_tail:
+        for piped in stmt_tail.split("|")[1:]:
+            ptoks = piped.strip().split()
+            if ptoks and _segment_target_cmd(ptoks) in SHELL_INTERPRETERS:
+                return True
+    return False
 
 
 def _strip_heredoc_bodies(script: str) -> str:
@@ -493,13 +531,17 @@ def _unwrap_argv(tokens: List[str], cwd: str, depth: int) -> List[Tuple[str, Lis
         return _unwrap_argv(tokens[i:], target_cwd, depth + 1) if i < len(tokens) else []
 
     if base in SHELL_INTERPRETERS:
+        saw_c = False
         for i, tok in enumerate(tokens[1:], start=1):
             if tok == "--":
-                break
-            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
-                if i + 1 < len(tokens):
+                if saw_c and i + 1 < len(tokens):
                     return _expand_commands(tokens[i + 1], target_cwd, depth + 1)
                 break
+            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                saw_c = True
+                continue
+            if saw_c:
+                return _expand_commands(tok, target_cwd, depth + 1)
         return [(target_cwd, tokens)]
 
     if base == "eval" and len(tokens) > 1:
@@ -657,13 +699,41 @@ def _commands_from_input(command: Any, cwd: str) -> List[Tuple[str, List[str]]]:
     return []
 
 
+_CONTAINER_KEYS = ("tool_input", "parameters", "toolInput", "input", "arguments", "args", "params")
+_CWD_KEYS = ("cwd", "working_directory", "workingDirectory", "workdir", "project_dir", "projectDir")
+_PATH_KEYS = (
+    "file_path", "AbsolutePath", "TargetFile", "path", "file",
+    "target", "target_file", "targetFile", "filepath", "filename", "notebook_path",
+)
+_PATCH_PATH_RE = re.compile(
+    r"^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$|^\*\*\*\s+Move to:\s*(.+)$",
+    re.M,
+)
+
+
+def _iter_payload_dicts(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for ckey in _CONTAINER_KEYS:
+        val = payload.get(ckey)
+        if isinstance(val, dict):
+            out.append(val)
+        elif isinstance(val, str) and val.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, dict):
+                    out.append(parsed)
+            except Exception:
+                pass
+    return out
+
+
 def extract_command(payload: Dict[str, Any]) -> Any:
-    """Extract shell command from tool payload (`tool_input.command` or `command`)."""
+    """Extract shell command from tool payload (`tool_input.command`, `parameters.command`, or `command`)."""
     if not isinstance(payload, dict):
         return ""
-    tool_input = payload.get("tool_input")
-    if isinstance(tool_input, dict) and "command" in tool_input:
-        return tool_input["command"]
+    for container in _iter_payload_dicts(payload):
+        if "command" in container:
+            return container["command"]
     if "command" in payload:
         return payload["command"]
     return ""
@@ -735,13 +805,118 @@ def _run_checkpoint(repo_root: str, host: str, phase: str, summary: str, timeout
         pass
 
 
+def _git_turn_state(repo_root: str) -> Tuple[str, str, str]:
+    """Return `(git_dir, branch, head_or_UNBORN)` for `repo_root`, or empty strings on error."""
+    try:
+        gd_res = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--git-dir"],
+            capture_output=True, text=True, errors="replace", timeout=1.5,
+        )
+        if gd_res.returncode != 0 or not gd_res.stdout.strip():
+            return "", "", ""
+        gd = pathlib.Path(gd_res.stdout.strip())
+        if not gd.is_absolute():
+            gd = pathlib.Path(repo_root) / gd
+        head_res = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, errors="replace", timeout=1.5,
+        )
+        has_head = head_res.returncode == 0
+        expected_base = head_res.stdout.strip() if has_head else "UNBORN"
+        br_res = subprocess.run(
+            ["git", "-C", repo_root, "branch", "--show-current"],
+            capture_output=True, text=True, errors="replace", timeout=1.5,
+        )
+        branch = br_res.stdout.strip()
+        if not branch and not has_head:
+            sym = subprocess.run(
+                ["git", "-C", repo_root, "symbolic-ref", "--short", "HEAD"],
+                capture_output=True, text=True, errors="replace", timeout=1.5,
+            )
+            branch = sym.stdout.strip()
+        if not branch:
+            branch = "DETACHED" if has_head else "main"
+        return str(gd), branch, expected_base
+    except Exception:
+        return "", "", ""
+
+
+def _turn_lock_matches(git_dir: str, branch: str, expected_base: str) -> bool:
+    if not git_dir or not branch or not expected_base:
+        return False
+    lp = pathlib.Path(git_dir) / "baton-pre-turn.lock"
+    if not lp.is_file():
+        return False
+    try:
+        data = json.loads(lp.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("branch") == branch and data.get("base") == expected_base
+    except Exception:
+        return False
+
+
+def _write_clean_turn_lock(git_dir: str, branch: str, expected_base: str) -> None:
+    if not git_dir or not branch or not expected_base:
+        return
+    lp = pathlib.Path(git_dir) / "baton-pre-turn.lock"
+    try:
+        lp.write_text(
+            json.dumps({"branch": branch, "base": expected_base, "kind": "clean"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(lp, 0o600)
+        subprocess.run(
+            ["git", "--git-dir", git_dir, "update-ref", "-d", f"refs/baton/pre-turn/{branch.strip('/') or 'main'}"],
+            capture_output=True, text=True, errors="replace", timeout=1.0,
+        )
+    except Exception:
+        pass
+
+
+def _ensure_pre_turn_baseline(repo_root: str, host: str) -> None:
+    if not repo_root or os.environ.get("BATON_AUTO_CHECKPOINT") == "0":
+        return
+    git_dir, branch, expected_base = _git_turn_state(repo_root)
+    if _turn_lock_matches(git_dir, branch, expected_base):
+        return
+    if _repo_is_dirty(repo_root):
+        _run_checkpoint(repo_root, host, "pre-turn", "auto pre-turn baseline", timeout=2.0)
+    else:
+        _write_clean_turn_lock(git_dir, branch, expected_base)
+
+
 def _target_path_from_payload(payload: Dict[str, Any], fallback_cwd: str) -> str:
-    ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    for key in ("file_path", "AbsolutePath", "TargetFile", "path", "notebook_path"):
-        val = ti.get(key)
+    cwd_hint = ""
+    for key in _CWD_KEYS:
+        val = payload.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
-    return str(payload.get("cwd") or fallback_cwd or os.getcwd())
+            cwd_hint = val.strip()
+            break
+    if not cwd_hint:
+        for container in _iter_payload_dicts(payload):
+            for key in _CWD_KEYS:
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    cwd_hint = val.strip()
+                    break
+            if cwd_hint:
+                break
+    base_cwd = str(cwd_hint or fallback_cwd or os.getcwd())
+    for container in _iter_payload_dicts(payload):
+        for key in _PATH_KEYS:
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                p = os.path.expanduser(val.strip())
+                return p if os.path.isabs(p) else os.path.normpath(os.path.join(base_cwd, p))
+        for pkey in ("patch", "diff", "input"):
+            pval = container.get(pkey)
+            if isinstance(pval, str) and "*** " in pval:
+                m = _PATCH_PATH_RE.search(pval)
+                if m:
+                    raw_p = (m.group(1) or m.group(2) or "").strip()
+                    if raw_p:
+                        p = os.path.expanduser(raw_p)
+                        return p if os.path.isabs(p) else os.path.normpath(os.path.join(base_cwd, p))
+    return base_cwd
 
 
 def _canonical_host(host: str) -> str:
@@ -758,19 +933,33 @@ def check_payload(
     if not isinstance(payload, dict):
         return True, ""
     effective_host = _canonical_host(host or os.environ.get("BATON_TOOL") or "claude")
-    cwd = str(payload.get("cwd") or fallback_cwd or os.getcwd())
+    cwd = ""
+    for key in _CWD_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            cwd = val.strip()
+            break
+    if not cwd:
+        for container in _iter_payload_dicts(payload):
+            for key in _CWD_KEYS:
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    cwd = val.strip()
+                    break
+            if cwd:
+                break
+    cwd = str(cwd or fallback_cwd or os.getcwd())
     tool_name = str(payload.get("tool_name") or payload.get("tool") or payload.get("toolName") or "").strip().lower()
 
     if tool_name in WRITE_TOOLS:
         target_hint = _target_path_from_payload(payload, cwd)
         repo_root = _resolve_git_root(target_hint)
-        if repo_root and _repo_is_dirty(repo_root):
-            _run_checkpoint(repo_root, effective_host, "pre-turn", "auto pre-turn baseline", timeout=2.0)
+        if repo_root:
+            _ensure_pre_turn_baseline(repo_root, effective_host)
         return True, ""
 
     raw_cmd = extract_command(payload)
-    ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    has_cmd_field = ("command" in ti) or ("command" in payload)
+    has_cmd_field = ("command" in payload) or any("command" in c for c in _iter_payload_dicts(payload))
     if has_cmd_field and raw_cmd is not None and not isinstance(raw_cmd, (str, list)):
         return False, "baton: Bash tool payload 含非字符串 command，已拒绝执行。"
     if not raw_cmd:

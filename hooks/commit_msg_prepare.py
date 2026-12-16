@@ -16,7 +16,13 @@ EXEMPT_FIRST_LINE = re.compile(
     r"^(Merge\b|fixup!|squash!|wip(\([^)]+\))?:|checkpoint(\([^)]+\))?:|chore\(baton\):)",
     re.IGNORECASE,
 )
-HEADER_PREFIX_RE = re.compile(r"^([a-zA-Z]+)(?:\([^\)]+\))?(!)?:\s*\S")
+HEADER_PREFIX_RE = re.compile(r"^([a-zA-Z]+)(?:\([^\)]+\))?(!)?:\s+\S")
+HEADER_NO_SPACE_RE = re.compile(r"^([a-zA-Z]+(?:\([^\)]+\))?!?:)(\S.*)$")
+KNOWN_TYPES = frozenset({
+    "docs", "test", "tests", "chore", "style", "ci", "build", "refactor", "fix",
+    "feat", "perf", "revert",
+})
+MAX_LISTED_FILES = 25
 META_LINE_RE = re.compile(r"^\s*(Agent Tool|Session ID|Baton-Session):", re.IGNORECASE)
 AGENT_COAUTHOR_RE = re.compile(
     r"^\s*Co-Authored-By:.*(claude|codex|antigravity|agy|alma|workbuddy|qoder|zcode|hunyuan|deepseek|copilot|gemini|cursor|智能体"
@@ -119,13 +125,14 @@ def _run_cached_diff(base_cmd: List[str], base_rev: Optional[str] = None) -> Lis
 
 
 def _collect_staged_diff(
-    repo_dir: pathlib.Path, commit_source: str = ""
+    repo_dir: pathlib.Path, commit_source: str = "", commit_sha: str = ""
 ) -> List[Tuple[str, str, int, int, bool]]:
     """Return `[(status_code, path, ins, dels, is_binary), ...]` compatible with unborn HEAD & amend."""
     base_cmd = ["git", "-C", str(repo_dir), "-c", "core.quotepath=false"]
-    rows = _run_cached_diff(base_cmd)
-    if not rows and commit_source == "commit":
-        # Reword-only `git commit --amend`: inspect changes relative to HEAD~1 or empty tree
+    is_amend = commit_source == "commit" and commit_sha == "HEAD"
+    rows: List[Tuple[str, str, int, int, bool]] = [] if is_amend else _run_cached_diff(base_cmd)
+    if is_amend or (not rows and commit_source == "commit"):
+        # `git commit --amend` (with or without extra staged files) diffs staged index against HEAD~1 / empty tree
         parent_res = subprocess.run(
             [*base_cmd, "rev-parse", "--verify", "HEAD~1"],
             capture_output=True, text=True, timeout=3,
@@ -250,13 +257,22 @@ def _format_staged_file_block(heading_kind: str, files: List[Tuple[str, str, int
     total_ins = sum(f[2] for f in files)
     total_dels = sum(f[3] for f in files)
     out = [f"{heading_kind}（{len(files)} 个文件，+{total_ins} / -{total_dels} 行）："]
-    for st, path, ins, dels, is_bin in files:
+    for st, path, ins, dels, is_bin in files[:MAX_LISTED_FILES]:
         diff_str = "(bin)" if is_bin else f"+{ins} / -{dels}"
         out.append(f"- [{st}] `{path}` ({diff_str})")
+    if len(files) > MAX_LISTED_FILES:
+        out.append(f"- ... 等其余 {len(files) - MAX_LISTED_FILES} 个文件")
     return out
 
 
-def prepare_message(raw_message: str, repo_dir: pathlib.Path, commit_source: str = "") -> str:
+def _has_valid_conventional_prefix(subject: str) -> bool:
+    m = HEADER_PREFIX_RE.match(subject)
+    return bool(m and m.group(1).lower() in KNOWN_TYPES)
+
+
+def prepare_message(
+    raw_message: str, repo_dir: pathlib.Path, commit_source: str = "", commit_sha: str = ""
+) -> str:
     """Enrich commit message with conventional prefix, AI stripping, and staged diff details."""
     editable_lines, scissors_tail = _split_scissors(raw_message)
 
@@ -338,13 +354,17 @@ def prepare_message(raw_message: str, repo_dir: pathlib.Path, commit_source: str
             while rest_lines and not rest_lines[-1].strip():
                 rest_lines.pop()
 
-    staged = _collect_staged_diff(repo_dir, commit_source=commit_source)
-    if not HEADER_PREFIX_RE.match(subject):
-        inferred_type = _derive_type(subject, staged)
-        inferred_scope = _derive_scope(staged)
-        subject = f"{inferred_type}({inferred_scope}): {subject}"
+    staged = _collect_staged_diff(repo_dir, commit_source=commit_source, commit_sha=commit_sha)
+    if not _has_valid_conventional_prefix(subject):
+        m_nospace = HEADER_NO_SPACE_RE.match(subject)
+        if m_nospace and m_nospace.group(1).split("(", 1)[0].rstrip("!:").lower() in KNOWN_TYPES:
+            subject = f"{m_nospace.group(1)} {m_nospace.group(2)}"
+        else:
+            inferred_type = _derive_type(subject, staged)
+            inferred_scope = _derive_scope(staged)
+            subject = f"{inferred_type}({inferred_scope}): {subject}"
 
-    subject_desc = subject.split(":", 1)[1].strip() if HEADER_PREFIX_RE.match(subject) else subject
+    subject_desc = subject.split(":", 1)[1].strip() if _has_valid_conventional_prefix(subject) else subject
 
     body_without_auto, prev_kind = _strip_auto_file_blocks(rest_lines)
     non_space_chars = sum(len(re.findall(r"\S", ln)) for ln in body_without_auto)
@@ -391,6 +411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     msg_path = pathlib.Path(args[0])
     commit_source = args[1] if len(args) > 1 else ""
+    commit_sha = args[2] if len(args) > 2 else ""
     if not msg_path.is_file():
         return 0
 
@@ -407,7 +428,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if res.returncode == 0 and res.stdout.strip():
             repo_dir = pathlib.Path(res.stdout.strip())
-        updated = prepare_message(raw_text, repo_dir, commit_source=commit_source)
+        updated = prepare_message(raw_text, repo_dir, commit_source=commit_source, commit_sha=commit_sha)
         if updated != raw_text:
             msg_path.write_text(updated, encoding="utf-8")
     except Exception:

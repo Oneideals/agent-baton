@@ -382,10 +382,10 @@ def build_parser() -> argparse.ArgumentParser:
     x = sub.add_parser("prune", help="prune non-existent and duplicate project registrations")
     x.add_argument("--json", action="store_true")
 
-    x = sub.add_parser("install-hooks", help="install git hooks (pre-push, commit-msg) or register antigravity hook")
+    x = sub.add_parser("install-hooks", help="install git hooks (pre-push, pre-commit, prepare-commit-msg, commit-msg, post-commit) or register antigravity hook")
     add_project_arg(x)
     x.add_argument("--antigravity", action="store_true", help="register baton hook into ~/.gemini/config/hooks.json")
-    x.add_argument("--git", action="store_true", help="install pre-push and commit-msg into target git repo")
+    x.add_argument("--git", action="store_true", help="install git hooks (pre-push, pre-commit, prepare-commit-msg, commit-msg, post-commit) into target git repo")
     x.add_argument("--hooks-dir", help="显式指定钩子安装目录(用于接管全局 core.hooksPath 指向的共享目录;原文件自动备份为 *.pre-baton.bak)")
 
     x = sub.add_parser("install", help="install baton CLI and Codex hooks for user or project")
@@ -452,7 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
     sq_sync.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
-    add_commit_targeting_args(x, default_tier="auto")
+    add_commit_targeting_args(x, default_tier=None)
 
     x = sub.add_parser("commit", help="create an atomic local commit with tiered structured body & provenance note (never pushes)")
     add_project_arg(x)
@@ -462,7 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--dry-run", action="store_true", help="preview generated commit message without committing or changing staging")
     x.add_argument("--json", action="store_true")
     add_commit_body_args(x)
-    add_commit_targeting_args(x, default_tier="auto")
+    add_commit_targeting_args(x, default_tier=None)
 
     x = sub.add_parser("amend", help="safely amend the latest unpushed HEAD commit while preserving & merging provenance notes")
     add_project_arg(x)

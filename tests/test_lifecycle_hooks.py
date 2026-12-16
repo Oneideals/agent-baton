@@ -853,6 +853,71 @@ class PreTurnAndSiblingBinTests(unittest.TestCase):
         ).stdout
         self.assertIn("Baton-Phase: post-turn", latest_msg)
 
+        # 3) Multi-invocation Antigravity turn & Codex write_file parameters payload preserve pre-turn baseline
+        subprocess.run(["git", "add", "app.py"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-qm", "commit app"], cwd=repo, env=git_env, check=True)
+        (repo / "app.py").write_text("user_dirty_before_agy\n", encoding="utf-8")
+        subprocess.run(
+            ["python3", str(worktree_root / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({"hookEventName": "PreInvocation", "invocationNum": 1, "cwd": str(repo)}),
+            text=True, capture_output=True, env=real_env, check=True,
+        )
+        (repo / "app.py").write_text("agy_step_1_edit\n", encoding="utf-8")
+        subprocess.run(
+            ["python3", str(worktree_root / "hooks" / "antigravity-baton-hook.py")],
+            input=json.dumps({"hookEventName": "PreInvocation", "invocationNum": 2, "cwd": str(repo)}),
+            text=True, capture_output=True, env=real_env, check=True,
+        )
+        pt_ref = subprocess.run(
+            ["git", "rev-parse", "--verify", "refs/baton/pre-turn/main"],
+            cwd=repo, env=git_env, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(
+            subprocess.run(
+                ["git", "show", f"{pt_ref}:app.py"],
+                cwd=repo, env=git_env, text=True, capture_output=True, check=True,
+            ).stdout,
+            "user_dirty_before_agy\n",
+        )
+        # Codex write_file with parameters payload on a clean turn locks clean baseline across two writes
+        subprocess.run(["git", "add", "app.py"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-qm", "clean again"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["bash", str(worktree_root / "hooks" / "codex" / "pre_tool_use.sh")],
+            input=json.dumps({
+                "hook_event_name": "PreToolUse",
+                "cwd": str(repo),
+                "tool": "write_file",
+                "parameters": {"path": str(repo / "app.py")},
+            }),
+            text=True, capture_output=True, env=real_env, check=True,
+        )
+        (repo / "app.py").write_text("codex_write_1\n", encoding="utf-8")
+        subprocess.run(
+            ["bash", str(worktree_root / "hooks" / "codex" / "pre_tool_use.sh")],
+            input=json.dumps({
+                "hook_event_name": "PreToolUse",
+                "cwd": str(repo),
+                "tool": "write_file",
+                "parameters": {"path": "other.py"},
+            }),
+            text=True, capture_output=True, env=real_env, check=True,
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["git", "for-each-ref", "refs/baton/pre-turn"],
+                cwd=repo, env=git_env, text=True, capture_output=True, check=True,
+            ).stdout.strip(),
+            "",
+        )
+        # Verify rollback --pre-turn restores the clean commit state (not codex_write_1)
+        rb_res = subprocess.run(
+            [str(worktree_root / "bin" / "baton"), "rollback", "--project", str(repo), "--pre-turn", "--json"],
+            cwd=repo, env=real_env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(rb_res.returncode, 0, rb_res.stderr + rb_res.stdout)
+        self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "agy_step_1_edit\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -170,10 +170,96 @@ def _is_meta_path(path: str) -> bool:
     return p == "PROGRESS.md" or p == ".agent-baton" or p.startswith(".agent-baton/")
 
 
+def _dir_for_git_hint(cwd: str) -> str:
+    p = pathlib.Path(cwd or ".").expanduser()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return str(p if p.is_dir() else p.parent)
+
+
+def _git_turn_state(root: str) -> Tuple[str, str, str]:
+    try:
+        gd_res = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--git-dir"],
+            capture_output=True, text=True, errors="replace", timeout=1.5,
+        )
+        if gd_res.returncode != 0 or not gd_res.stdout.strip():
+            return "", "", ""
+        gd = pathlib.Path(gd_res.stdout.strip())
+        if not gd.is_absolute():
+            gd = pathlib.Path(root) / gd
+        head_res = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, errors="replace", timeout=1.5,
+        )
+        has_head = head_res.returncode == 0
+        expected_base = head_res.stdout.strip() if has_head else "UNBORN"
+        br_res = subprocess.run(
+            ["git", "-C", root, "branch", "--show-current"],
+            capture_output=True, text=True, errors="replace", timeout=1.5,
+        )
+        branch = br_res.stdout.strip()
+        if not branch and not has_head:
+            sym = subprocess.run(
+                ["git", "-C", root, "symbolic-ref", "--short", "HEAD"],
+                capture_output=True, text=True, errors="replace", timeout=1.5,
+            )
+            branch = sym.stdout.strip()
+        if not branch:
+            branch = "DETACHED" if has_head else "main"
+        return str(gd), branch, expected_base
+    except Exception:
+        return "", "", ""
+
+
+def _turn_lock_matches(git_dir: str, branch: str, expected_base: str) -> bool:
+    if not git_dir or not branch or not expected_base:
+        return False
+    lp = pathlib.Path(git_dir) / "baton-pre-turn.lock"
+    if not lp.is_file():
+        return False
+    try:
+        data = json.loads(lp.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("branch") == branch and data.get("base") == expected_base
+    except Exception:
+        return False
+
+
+def _write_clean_turn_lock(git_dir: str, branch: str, expected_base: str) -> None:
+    if not git_dir or not branch or not expected_base:
+        return
+    lp = pathlib.Path(git_dir) / "baton-pre-turn.lock"
+    try:
+        lp.write_text(
+            json.dumps({"branch": branch, "base": expected_base, "kind": "clean"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(lp, 0o600)
+        subprocess.run(
+            ["git", "--git-dir", git_dir, "update-ref", "-d", f"refs/baton/pre-turn/{branch.strip('/') or 'main'}"],
+            capture_output=True, text=True, errors="replace", timeout=1.0,
+        )
+    except Exception:
+        pass
+
+
+def _clear_turn_lock(root: str) -> None:
+    if not root:
+        return
+    git_dir, _, _ = _git_turn_state(root)
+    if not git_dir:
+        return
+    try:
+        (pathlib.Path(git_dir) / "baton-pre-turn.lock").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def git_repo_state(cwd: str, *, timeout: float = 2.0) -> Tuple[str, str, str, int]:
     try:
+        start_dir = _dir_for_git_hint(cwd)
         rv = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            ["git", "-C", start_dir, "rev-parse", "--show-toplevel"],
             capture_output=True, text=True, timeout=timeout,
         )
         if rv.returncode != 0 or not rv.stdout.strip():
@@ -330,7 +416,7 @@ def _load_push_gate(hook_dir: pathlib.Path):
     return module
 
 
-def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any]) -> Tuple[bool, str, str]:
+def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any], *, host: Optional[str] = None) -> Tuple[bool, str, str]:
     """Return (handled, allowed, reason) for shell commands and protected writes."""
     fallback_cwd = extract_cwd(payload) or os.environ.get("BATON_PROJECT") or os.getcwd()
     try:
@@ -338,11 +424,14 @@ def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any]) -> Tuple[b
         if gate is None:
             # Fail-closed when the sibling gate module is missing and payload looks like a command/write.
             raw_s = json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else str(payload)
-            if re.search(r"\b(?:push|send-pack|sync-git|approve_push\.py|push-approved\.json|push-gate\.json)\b", raw_s, re.I):
+            if re.search(r"\b(?:push|send-pack|sync-git|push-gate\.json)\b", raw_s, re.I):
                 return True, False, "baton: 缺失 agent_push_gate.py，已按 fail-closed 策略阻止疑似推送或门禁篡改操作"
             return False, True, ""
         if hasattr(gate, "check_payload"):
-            allowed, reason = gate.check_payload(payload, fallback_cwd=fallback_cwd)
+            try:
+                allowed, reason = gate.check_payload(payload, fallback_cwd=fallback_cwd, host=host)
+            except TypeError:
+                allowed, reason = gate.check_payload(payload, fallback_cwd=fallback_cwd)
         else:
             cmd = gate.extract_command(payload) if hasattr(gate, "extract_command") else ""
             if not cmd:
@@ -356,7 +445,7 @@ def _push_gate_check(hook_dir: pathlib.Path, payload: Dict[str, Any]) -> Tuple[b
 def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
     payload = read_payload()
     cur_tool = canon_tool(os.environ.get("BATON_TOOL") or "codex")
-    handled, gate_allowed, gate_reason = _push_gate_check(hook_dir, payload)
+    handled, gate_allowed, gate_reason = _push_gate_check(hook_dir, payload, host=cur_tool)
     if handled and not gate_allowed:
         print_context(gate_reason, "PreToolUse", also_stderr=True)
         return 2
@@ -367,10 +456,18 @@ def run_pre_tool_use(hook_dir: pathlib.Path) -> int:
     cur_session = session_id_from_payload(payload)
     touched_list = extract_touched_paths(payload)
     cli = find_baton_cli(hook_dir)
-    if not handled and cli:
-        root, _, _, dirty_count = git_repo_state(str(touched_list[0] if touched_list else project_dir), timeout=1.5)
-        if root and dirty_count > 0:
-            _maybe_auto_checkpoint(cli, root, "PreToolUse", payload, dirty_count, timeout=2.0, phase="pre-turn")
+    if not handled and cli and os.environ.get("BATON_AUTO_CHECKPOINT") != "0":
+        hint_target = str(touched_list[0] if touched_list else project_dir)
+        if not os.path.isabs(hint_target):
+            hint_target = os.path.normpath(os.path.join(project_dir, hint_target))
+        root, _, _, dirty_count = git_repo_state(hint_target, timeout=1.5)
+        if root:
+            git_dir, branch, expected_base = _git_turn_state(root)
+            if not _turn_lock_matches(git_dir, branch, expected_base):
+                if dirty_count > 0:
+                    _maybe_auto_checkpoint(cli, root, "PreToolUse", payload, dirty_count, timeout=2.0, phase="pre-turn")
+                else:
+                    _write_clean_turn_lock(git_dir, branch, expected_base)
     try:
         state = _check_pre_tool_lease(cli, project_dir, touched_list, cur_tool, cur_session)
     except Exception:
@@ -487,6 +584,8 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
         except Exception:
             pass
     auto_cp = _maybe_auto_checkpoint(cli, root, ev_name, payload, dirty_count, timeout=cp_timeout)
+    if root and default_event in ("stop", "session_end"):
+        _clear_turn_lock(root)
     if root and (not is_session_end or auto_cp):
         try:
             write_last_anchor(root, payload, ev_name, branch, head, dirty_count, auto_cp=auto_cp)

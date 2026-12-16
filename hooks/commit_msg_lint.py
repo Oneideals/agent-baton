@@ -82,7 +82,7 @@ HINT = (
 
 
 def _strip_comments_and_verbose_diff(message: str) -> str:
-    """Strip git `#` comment lines and everything at/below the `-- >8 --` verbose diff cut line."""
+    """Strip git `#` comment lines, leading blanks left by stripped comments, and `-- >8 --` diff."""
     kept: list[str] = []
     for line in message.splitlines():
         if SCISSORS_LINE_RE.match(line):
@@ -90,6 +90,8 @@ def _strip_comments_and_verbose_diff(message: str) -> str:
         if GIT_COMMENT_LINE_RE.match(line):
             continue
         kept.append(line)
+    while kept and not kept[0].strip():
+        kept.pop(0)
     return "\n".join(kept)
 
 

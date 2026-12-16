@@ -1,4 +1,6 @@
 """Comprehensive unit and integration tests for the redesigned Git commit & checkpoint workflow."""
+from __future__ import annotations
+
 import json
 import os
 import pathlib
@@ -299,6 +301,22 @@ class CommitRedesignTests(unittest.TestCase):
         body = _git(self.repo, "log", "-1", "--pretty=%B", env=self.env).stdout
         self.assertIn("## 2. 根因与决策", body)
         self.assertNotIn("未提供", body)
+
+        # Manifest `"tier": "full"` is NOT shadowed by default CLI `--tier=None`
+        (self.repo / "tier_mf.py").write_text("t = 1\n", encoding="utf-8")
+        bad_mf = self.home / "tier_full_incomplete.json"
+        bad_mf.write_text(json.dumps({
+            "type": "fix",
+            "tier": "full",
+            "summary": "manifest full tier check",
+            "why": "only why without release_notes/verifications",
+        }, ensure_ascii=False), encoding="utf-8")
+        r_bad_mf = self._run_cli(
+            "commit", "--project", str(self.repo), "--tool", "codex",
+            "--all", "--manifest", f"@{bad_mf}", "--json", env=real_hook_env,
+        )
+        self.assertNotEqual(r_bad_mf.returncode, 0)
+        self.assertIn("--release-note", r_bad_mf.stderr + r_bad_mf.stdout)
 
     def test_amend_and_trace_and_pushed_guard_and_hook_drift(self):
         # Local unpushed commit + amend merges notes and saves undo backup

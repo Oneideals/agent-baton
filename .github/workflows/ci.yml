@@ -41,7 +41,7 @@ jobs:
         run: python3 scripts/lint_docs_cli.py
 
       - name: Validate hook shell syntax
-        run: sh -n hooks/pre-push hooks/session-context.sh hooks/pre-commit hooks/commit-msg hooks/codex/*.sh
+        run: sh -n hooks/pre-push hooks/prepare-commit-msg hooks/post-commit hooks/session-context.sh hooks/pre-commit hooks/commit-msg hooks/codex/*.sh
 
       - name: Run test suite
         run: pytest -q tests/

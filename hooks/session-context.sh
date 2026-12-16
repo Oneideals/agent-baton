@@ -123,16 +123,43 @@ if root:
             lines.append(f"pending-handoffs: {len(st_json.get('pending_handoffs') or [])}")
             lines.append(f"events: {st_json.get('events', 0)}")
             priority_parts.append("[租约与状态]\n" + "\n".join(lines) + "\n")
-            if git_i.get("state") == "dirty" and os.environ.get("BATON_AUTO_CHECKPOINT") != "0":
+            if os.environ.get("BATON_AUTO_CHECKPOINT") != "0":
                 try:
-                    subprocess.run(
-                        [
-                            baton_bin, "checkpoint", "--project", root, "--tool", tool_arg,
-                            "--mode", "ref", "--auto", "--phase", "pre-turn",
-                            "--summary", "auto pre-turn baseline on SessionStart", "--json",
-                        ],
-                        capture_output=True, text=True, errors="replace", timeout=2,
+                    gd_r = subprocess.run(
+                        ["git", "-C", root, "rev-parse", "--git-dir"],
+                        capture_output=True, text=True, errors="replace", timeout=1.5,
                     )
+                    if gd_r.returncode == 0 and gd_r.stdout.strip():
+                        gd_p = gd_r.stdout.strip()
+                        if not os.path.isabs(gd_p):
+                            gd_p = os.path.join(root, gd_p)
+                        lock_p = os.path.join(gd_p, "baton-pre-turn.lock")
+                        if os.path.exists(lock_p):
+                            os.unlink(lock_p)
+                        if git_i.get("state") == "dirty":
+                            subprocess.run(
+                                [
+                                    baton_bin, "checkpoint", "--project", root, "--tool", tool_arg,
+                                    "--mode", "ref", "--auto", "--phase", "pre-turn",
+                                    "--summary", "auto pre-turn baseline on SessionStart", "--json",
+                                ],
+                                capture_output=True, text=True, errors="replace", timeout=2,
+                            )
+                        else:
+                            hd_r = subprocess.run(
+                                ["git", "-C", root, "rev-parse", "--verify", "HEAD"],
+                                capture_output=True, text=True, errors="replace", timeout=1.5,
+                            )
+                            has_h = hd_r.returncode == 0
+                            base_v = hd_r.stdout.strip() if has_h else "UNBORN"
+                            br_v = git_i.get("branch") or ("DETACHED" if has_h else "main")
+                            with open(lock_p, "w", encoding="utf-8") as lf:
+                                lf.write(json.dumps({"branch": br_v, "base": base_v, "kind": "clean"}) + "\n")
+                            os.chmod(lock_p, 0o600)
+                            subprocess.run(
+                                ["git", "-C", root, "update-ref", "-d", f"refs/baton/pre-turn/{br_v.strip('/') or 'main'}"],
+                                capture_output=True, text=True, errors="replace", timeout=1.0,
+                            )
                 except Exception:
                     pass
     except Exception:

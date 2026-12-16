@@ -229,3 +229,8 @@ def test_daily_feat_compact_and_release_tag_requires_five_sections():
     assert ok_rel is False
     assert v_rel
     assert lint_mod.classify_tier(release_bad) == "full"
+
+
+def test_leading_comment_and_blank_lines_stripped_before_classification():
+    msg = "# git edit comment\n\nfix(a): ok\n\n变更动机：剥离前导注释与空行后再判定级别。\n"
+    assert lint_message(msg) == (True, [])
