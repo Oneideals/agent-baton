@@ -4346,14 +4346,6 @@ class Store:
             include_private=include_private, strict=strict,
         )
 
-    @staticmethod
-    def _memory_not_expired(event: Dict[str, Any]) -> bool:
-        expires_at = event.get("expires_at")
-        if not expires_at:
-            return True
-        expires = parse_ts(expires_at)
-        return expires is None or expires > dt.datetime.now(dt.timezone.utc)
-
     def why(self, key: str, include_private: bool = False, project: Optional[pathlib.Path] = None) -> Dict[str, Any]:
         key = key.strip()
         if not key:
@@ -5377,13 +5369,6 @@ class Store:
     def security_report(self) -> Dict[str, Any]:
         issues: List[str] = []
         paths = [self.workbench_path, self.projects_path, self.root / "index.sqlite3"]
-        semantic_dir = self.root / "semantic"
-        paths.append(semantic_dir)
-        if semantic_dir.is_dir() and not semantic_dir.is_symlink():
-            try:
-                paths.extend(semantic_dir.iterdir())
-            except OSError:
-                issues.append(f"cannot inspect semantic state directory: {semantic_dir}")
         secret_scan_paths: List[pathlib.Path] = [self.workbench_path]
         hook_paths: List[tuple[pathlib.Path, bool]] = []  # (path, require_exec)
 

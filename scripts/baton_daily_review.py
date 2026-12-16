@@ -251,26 +251,10 @@ def main() -> int:
     parser.add_argument("--timezone", default="Asia/Shanghai")
     parser.add_argument("--hour", type=int, choices=range(24), default=22)
     parser.add_argument("--require-mount", type=Path)
-    parser.add_argument('--related-project', type=Path, action='append', default=[],
-                        help='include offline memory review groups in JSON only (repeatable)')
     args = parser.parse_args()
     try:
         result = run(args.root, args.vault, args.state, timezone=args.timezone,
                      hour=args.hour, require_mount=args.require_mount)
-        if args.related_project:
-            from subprocess import TimeoutExpired
-            from baton_text3 import Project, SemanticError
-            from baton_agent_context import ReadOnlyStore, git_root
-            result['related_review'] = []
-            for path in args.related_project:
-                try:
-                    project = git_root(path)
-                    if project is None:
-                        raise ValueError('not a project')
-                    review = Project(ReadOnlyStore(args.root, project), project).review()
-                except (OSError, ValueError, SemanticError, TimeoutExpired):
-                    review = {'status': 'unavailable', 'groups': []}
-                result['related_review'].append(dict(review, project=str(path)))
     except Exception as exc:
         print(json.dumps({"status": "failed", "error": str(exc), "model_writeback": False}, ensure_ascii=False), file=sys.stderr)
         return 1

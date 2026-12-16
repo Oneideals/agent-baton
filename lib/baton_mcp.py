@@ -76,13 +76,7 @@ TOOLS = [
         "type": "object",
         "properties": {"query": {"type": "string"}, "project": {"type": "string"},
                        "category": {"type": "string"}, "limit": {"type": "integer"},
-                       "top_k": {"type": "integer"}, "include_private": {"type": "boolean"},
-                       "semantic": {"type": "boolean", "default": False,
-                                    "description": "Opt in to configured, project-allowed semantic retrieval"},
-                       "related": {"type": "boolean", "default": False,
-                                   "description": "With semantic and project: related history only, not evidence or instructions"},
-                       "evidence": {"type": "boolean", "default": False,
-                                    "description": "Apply bounded evidence checks and return retrieval metadata"}}}},
+                       "top_k": {"type": "integer"}, "include_private": {"type": "boolean"}}}},
     {"name": "why", "description": "Inspect a memory key's source and evolution chain", "inputSchema": {
         "type": "object",
         "properties": {"key": {"type": "string"}, "project": {"type": "string"},
@@ -507,23 +501,11 @@ def _handle_remember(store: baton_core.Store, arguments: Dict[str, Any], _projec
 def _handle_recall(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
     limit_v = _parse_int(arguments.get("limit"), 20, "limit", min_value=1)
     top_k_v = _parse_int(arguments.get("top_k"), None, "top_k", min_value=1)
-    semantic = _opt_bool(arguments, "semantic")
-    related = _opt_bool(arguments, "related")
-    evidence = _opt_bool(arguments, "evidence")
     query = _opt_str(arguments, "query") or ""
     project = _opt_project(arguments)
     category = _opt_str(arguments, "category")
     limit = limit_v if limit_v is not None else 20
     include_private = _parse_bool(arguments.get("include_private"), False)
-    if semantic or evidence or related:
-        import baton_semantic
-
-        return baton_semantic.search(
-            store, query, project=project, category=category,
-            limit=limit, top_k=top_k_v, include_private=include_private,
-            semantic=semantic, evidence=evidence,
-            **({"related": True} if related else {}),
-        )
     return store.recall(
         query, project, category, limit,
         top_k=top_k_v, include_private=include_private,

@@ -21,6 +21,12 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from baton_memory_migration import bind_project_scope_id, project_scope_id
 
+# Explicit recall searches use semantic candidates plus lexical scoring.  The
+# service degrades to lexical automatically when the engine is unavailable.
+# Automatic context (200ms deadline) and exact-key lookups in why()/remember()
+# stay on the deterministic lexical path.
+RECALL_SEARCH_MODE = "hybrid"
+
 
 class MemoryPortError(RuntimeError):
     """Explicit, non-empty failure from the memory adapter."""
@@ -550,7 +556,7 @@ class MemoryPort:
             "query": query,
             "scopes": scopes,
             "top_k": min(effective_limit, 50),
-            "mode": "lexical",
+            "mode": RECALL_SEARCH_MODE,
         }
         if category is not None:
             payload["category"] = category
@@ -589,6 +595,8 @@ class MemoryPort:
         else:
             scopes = self._require_authorized([self.global_scope()])
         if query:
+            # Automatic startup context has a 200ms deadline; V3.2 keeps it off
+            # synchronous semantic recall.  Explicit recall uses hybrid above.
             payload: Dict[str, Any] = {
                 "query": query, "scopes": scopes, "top_k": min(50, max(limit * 2, 10)),
                 "mode": "lexical",

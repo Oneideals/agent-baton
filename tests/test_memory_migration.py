@@ -20,7 +20,6 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from baton_core import Store
-import baton_semantic as semantic
 
 
 class MemoryMigrationTests(unittest.TestCase):
@@ -112,8 +111,6 @@ class MemoryMigrationTests(unittest.TestCase):
         self.assertEqual(recalled[0]["project"], str(self.project))
         self.assertEqual(self.store.recall(), [])
         self.assertEqual(self.store.recall(project=self.other), [])
-        self.assertEqual(semantic._project_sources(self.store, self.project), recalled)
-        self.assertFalse((self.store.root / "semantic").exists())
         chain = self.store.why("legacy", project=self.project)["chain"]
         self.assertEqual([e["id"] for e in chain], [self.legacy["id"]])
         self.assertEqual(self.metadata.stat().st_mode & 0o777, 0o600)
@@ -381,7 +378,6 @@ class MemoryMigrationTests(unittest.TestCase):
         self.assertTrue(all(e["project"] == str(self.project) for e in recalled))
         self.assertFalse(any("memory scope" in p for p in self.store.doctor()))
         self.assertEqual(self.path.read_bytes(), history)
-        self.assertFalse((self.store.root / "semantic").exists())
         self.assertTrue(self.store.migrate_memory_scope(self.project, scopes[0], apply=True)["already_mapped"])
 
     def test_second_move_explicit_a_then_b_without_inheritance(self):
@@ -560,7 +556,6 @@ class MemoryMigrationTests(unittest.TestCase):
                      if e.get("project") == str(self.project)]
         self.assertEqual([e["id"] for e in canonical], [middle["id"]])
         self.assertEqual(self.path.read_bytes(), history)
-        self.assertFalse((self.store.root / "semantic").exists())
 
     def test_second_move_cli_preview_apply_and_recall_share_rehosting_plan(self):
         previous, middle = self.second_move()

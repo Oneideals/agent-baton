@@ -15,10 +15,10 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-from baton_memory_rerank import independent_scores
 spec = importlib.util.spec_from_file_location("optional_hindsight_service", ROOT / "integrations/hindsight/service.py")
 service = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(service)
+independent_scores = service.independent_scores
 
 
 class ServiceTests(unittest.TestCase):

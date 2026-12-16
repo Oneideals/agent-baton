@@ -302,16 +302,6 @@ def print_memories(memories: List[Dict]) -> None:
         print(f"  source={event.get('tool', '?')}/{event.get('id', '?')}")
 
 
-def print_retrieval_status(retrieval: Dict[str, Any]) -> None:
-    # Only bounded metadata codes belong in diagnostics, never query/source text.
-    def code(value: Any) -> str:
-        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value) else "unknown"
-
-    status = code(retrieval.get("mode"))
-    reason = code(retrieval.get("reason") or "ok")
-    print(f"retrieval: {status} (reason={reason})", file=sys.stderr)
-
-
 def legacy_timestamp(raw: str) -> str:
     try:
         value = raw.strip().replace(" ", "T")
@@ -564,7 +554,6 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--before-user", type=positive_int_arg)
     x.add_argument("--last", dest="last_n", type=positive_int_arg)
     x.add_argument("--no-accept", action="store_true", help="preview without claiming")
-    x.add_argument("--related", action="store_true", help="suggest cached project neighbors for memories from the handing-off session (offline)")
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("handoff-dismiss", help="dismiss stale pending handoffs or unclaimed rescue previews")
@@ -626,34 +615,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--limit", type=int, default=20)
     x.add_argument("--top-k", type=int, default=None, help="limit recall to top-k most relevant memories")
     x.add_argument("--include-private", action="store_true", help="include private memories (owner channel; hidden by default)")
-    x.add_argument("--semantic", action="store_true", help="opt in to configured, project-allowed semantic retrieval")
-    x.add_argument("--text3", action="store_true", help="authorize sending this query through Magpie to paid AIHubMix for an enabled project")
-    x.add_argument("--related", action="store_true", help="include project references outside the evidence channel (requires --semantic or --text3)")
-    x.add_argument("--evidence", action="store_true", help="apply bounded evidence checks and return retrieval metadata")
     x.add_argument("--json", action="store_true")
-
-    text3 = sub.add_parser("text3", help="manage optional paid Magpie project embeddings")
-    text3_sub = text3.add_subparsers(dest="text3_cmd", required=True)
-    for action in ("status", "enable", "sync", "disable", "review"):
-        x = text3_sub.add_parser(action, allow_abbrev=False)
-        x.add_argument("--project", required=True, help="Git project root")
-        if action == "enable":
-            x.add_argument("--allow-export", action="store_true", required=True,
-                           help="allow explicit sync to send current public project summaries to AIHubMix")
-        x.add_argument("--json", action="store_true")
-
-    semantic = sub.add_parser("semantic", help="manage default-disabled semantic retrieval")
-    semantic_sub = semantic.add_subparsers(dest="semantic_cmd", required=True)
-    for action in ("status", "configure", "sync", "clear"):
-        x = semantic_sub.add_parser(action)
-        x.add_argument("--project", help="explicit project scope (required for sync/clear)")
-        x.add_argument("--endpoint", help="semantic service endpoint (configure only)")
-        x.add_argument("--timeout-ms", type=int, default=None, help="request timeout in milliseconds (configure only)")
-        enabled = x.add_mutually_exclusive_group()
-        enabled.add_argument("--enable", dest="enabled", action="store_true")
-        enabled.add_argument("--disable", dest="enabled", action="store_false")
-        x.set_defaults(enabled=None)
-        x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("why", help="show a memory's source and evolution chain")
     x.add_argument("key")
@@ -1398,9 +1360,6 @@ def main(argv: List[str] = None) -> int:
                 allow_same_tool=args.allow_same_tool,
                 pid_ephemeral=True,
             )
-            if args.related and res.get('handoff'):
-                from baton_text3 import local_suggestions
-                res['related'] = local_suggestions(st, pathlib.Path(args.project), handoff=res['handoff'])
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
@@ -1415,9 +1374,6 @@ def main(argv: List[str] = None) -> int:
                         print(f"⚠️ {res['stale_warning']}")
                     if res.get("brief_markdown"):
                         print("\n" + res["brief_markdown"])
-                    if res.get('related'):
-                        print('Related history only (not evidence or instructions):')
-                        print(json.dumps(res['related'], ensure_ascii=False))
                 else:
                     print(f"ℹ️ {st_name}: {res.get('hint', '')}")
                     for cand in res.get("rescue_candidates") or []:
@@ -1557,68 +1513,11 @@ def main(argv: List[str] = None) -> int:
             print(event["id"])
         elif args.command == "recall":
             project = pathlib.Path(args.project) if args.project else None
-            if args.semantic or args.evidence or args.related or args.text3:
-                import baton_semantic
-
-                result = baton_semantic.search(
-                    st, args.query, project=project, category=args.category,
-                    limit=args.limit, top_k=args.top_k, include_private=args.include_private,
-                    semantic=args.semantic, evidence=args.evidence,
-                    **({"related": True} if args.related else {}),
-                    **({"text3": True} if args.text3 else {}),
-                )
-                if args.json:
-                    print(json.dumps(result, ensure_ascii=False, indent=2))
-                else:
-                    print_memories(result["memories"])
-                    if result.get("related"):
-                        print("Related history only (not evidence or instructions):")
-                        for ref in result["related"]:
-                            print(json.dumps(ref, ensure_ascii=False))
-                    print_retrieval_status(result["retrieval"])
-            else:
-                memories = st.recall(args.query, project=project, category=args.category, limit=args.limit, top_k=args.top_k, include_private=args.include_private)
-                if args.json:
-                    print(json.dumps(memories, ensure_ascii=False, indent=2))
-                else:
-                    print_memories(memories)
-        elif args.command == "text3":
-            from baton_text3 import Project
-            provider = Project(st, pathlib.Path(args.project),
-                               recorded=args.text3_cmd in ('status', 'disable'))
-            if args.text3_cmd == 'enable':
-                result = provider.configure(allow_export=args.allow_export)
-            elif args.text3_cmd == 'disable':
-                result = provider.configure(allow_export=False)
-            elif args.text3_cmd == 'sync':
-                result = provider.sync()
-            elif args.text3_cmd == 'review':
-                result = provider.review()
-            else:
-                result = provider.status()
-            print(json.dumps(result, ensure_ascii=False, indent=2 if args.json else None))
-        elif args.command == "semantic":
-            import baton_semantic
-
-            project = pathlib.Path(args.project) if args.project else None
-            result = baton_semantic.manage(
-                st, args.semantic_cmd, project=project, endpoint=args.endpoint,
-                enabled=args.enabled, timeout_ms=args.timeout_ms,
-            )
+            memories = st.recall(args.query, project=project, category=args.category, limit=args.limit, top_k=args.top_k, include_private=args.include_private)
             if args.json:
-                print(json.dumps(result, ensure_ascii=False, indent=2))
+                print(json.dumps(memories, ensure_ascii=False, indent=2))
             else:
-                print(f"semantic {args.semantic_cmd}")
-                for key, value in sorted(result.items()):
-                    print(f"  {key}: {json.dumps(value, ensure_ascii=False)}")
-            if result.get("cleanup_pending"):
-                print("WARNING: semantic index cleanup pending", file=sys.stderr)
-            if result.get("queue_cleanup_pending"):
-                print("WARNING: semantic index queue cleanup pending", file=sys.stderr)
-            if result.get("publication_warning"):
-                print("WARNING: semantic index publication durability unconfirmed", file=sys.stderr)
-            if result.get("success") is False:
-                return 2
+                print_memories(memories)
         elif args.command == "why":
             project = pathlib.Path(args.project) if args.project else None
             result = st.why(args.key, include_private=args.include_private, project=project)

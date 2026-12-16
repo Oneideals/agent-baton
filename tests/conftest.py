@@ -60,8 +60,8 @@ def is_memory_service_target(target):
 
     M6 routes every memory read/write through the local Memory API v1, so a
     test that means "no network" must still let the port reach its own
-    loopback service.  Everything else -- the semantic/text3 backends, any
-    remote host -- stays forbidden.
+    loopback service.  Everything else -- Hindsight, any remote host -- stays
+    forbidden.
     """
     address = memory_service_address()
     if address is None:

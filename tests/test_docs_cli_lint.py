@@ -39,18 +39,18 @@ class DocsCliLintTests(unittest.TestCase):
             link_errs = ldc.check_markdown_links([bad_doc])
             self.assertTrue(any("missing-file.md" in e for e in link_errs), link_errs)
 
-    def test_linter_checks_nested_semantic_commands_and_flags(self):
+    def test_linter_checks_nested_fleet_commands_and_flags(self):
         top_flags, fleet_flags = ldc.extract_cli_schema(ROOT / "bin" / "baton")
-        with tempfile.TemporaryDirectory(prefix="baton-lint-semantic-") as td:
-            doc = pathlib.Path(td) / "SEMANTIC.md"
-            doc.write_text("```bash\nbaton semantic status --json\n"
-                           "baton semantic configure --project . --endpoint http://127.0.0.1:18888 --enable\n"
-                           "baton semantic sync --project . --json\n```\n")
+        with tempfile.TemporaryDirectory(prefix="baton-lint-fleet-") as td:
+            doc = pathlib.Path(td) / "FLEET.md"
+            doc.write_text("```bash\nbaton fleet list --limit 5 --json\n"
+                           "baton fleet collect --full all --json\n"
+                           "baton fleet clean --purge --json\n```\n")
             self.assertEqual(ldc.check_docs_cli([doc], top_flags, fleet_flags), [])
-            doc.write_text("```bash\nbaton semantic bogus --json\n"
-                           "baton semantic status --nonexistent\n```\n")
+            doc.write_text("```bash\nbaton fleet bogus --json\n"
+                           "baton fleet list --nonexistent\n```\n")
             errors = "\n".join(ldc.check_docs_cli([doc], top_flags, fleet_flags))
-            self.assertIn("semantic bogus", errors)
+            self.assertIn("fleet bogus", errors)
             self.assertIn("--nonexistent", errors)
 
     def test_linter_handles_quoted_hashes_alternations_env_prefixes_and_pipelines(self):

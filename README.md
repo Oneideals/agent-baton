@@ -139,25 +139,6 @@ baton recall npm
 baton why npm-prefix-collision
 ```
 
-### 可选语义记忆检索（默认关闭）
-
-默认 `baton recall` 仍是离线词法检索，JSON 仍返回记忆列表，不访问模型服务。CLI 与 MCP 的显式增强查询共用来源校验和门禁：
-
-```bash
-baton semantic status --json
-baton recall "random_seed 的具体值是多少？" --project . --evidence --json
-# 只有服务已启用、项目已授权且索引有效时，才会访问本地语义服务
-baton recall "如何处理数据库锁竞争？" --project . --semantic --top-k 5 --json
-```
-
-`--evidence` / `--semantic` 的 JSON 返回 `memories` 与 `retrieval` 元数据对象；具体值和路径检查是有限语法，不是通用问答。语义索引仅同步明确授权项目的当前公开记忆，私有、过期、被替换的来源不能通过增强或降级复活。记忆写入先提交 BATON，再记录本地待同步标记；Hooks 和 Fleet 不等待语义服务。
-
-部署、开关、同步与删除边界见 [语义检索集成指南](docs/runbooks/semantic-retrieval.md)。可选服务的第三方依赖仅在 [独立 Hindsight 环境](integrations/hindsight/README.md)，不进入 BATON runtime。
-
-在 `--semantic` 查询上加 `--related` 可另看相关经验。`related` 仅供核对，不能使 `answer_sufficient` 成立。MCP 对应 `semantic=true, related=true`。
-
-[可选 Text-3 与记忆整理](docs/runbooks/text3.md) 使用独立授权和缓存，默认关闭。`baton text3 status --project . --json` 可离线查看状态。显式同步会通过 Magpie 将公开项目摘要发送至 AIHubMix，`recall --text3` 授权本次查询外发并可能计费。启动、交接和每日复盘的可选推荐均只读本地结果。
-
 ---
 
 ## 3. 核心机制：租约防踩踏与漂移检测

@@ -5,11 +5,13 @@ The adapter changes this process only; installed package files are never edited.
 """
 import argparse
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import importlib.metadata
 import inspect
 import json
+import math
+import numbers
 import os
 from pathlib import Path
 import sys
@@ -19,6 +21,71 @@ import time
 PREDICTOR_SHA256 = "bb0aeb58545b86fde0f2191760d16af96ea1b5c24be81b7d322150ef975fc47b"
 VERSIONS = {"hindsight-api-slim": "1.3.2", "FlashRank": "0.2.10", "onnxruntime": "1.32.0"}
 RERANKER_SHA256 = "ff24c4abf96a982ce24b021bab80d9d8a1c3c2ba6926fb41e372a9be1d8cba9b"
+
+
+def _validate_pairs(pairs, lengths):
+    if len(pairs) != len(lengths):
+        raise ValueError("one token length is required for every pair")
+    for pair, length in zip(pairs, lengths):
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                or any(not isinstance(value, str) for value in pair)):
+            raise ValueError("pairs must contain query and text strings")
+        if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+            raise ValueError("token lengths must be positive integers")
+
+
+def _restore_scores(order, scores):
+    if (len(order) != len(scores)
+            or any(isinstance(index, bool) or not isinstance(index, int) for index in order)
+            or sorted(order) != list(range(len(order)))):
+        raise ValueError("scores require a complete original-position permutation")
+    restored = [0.] * len(order)
+    for index, score in zip(order, scores):
+        if isinstance(score, bool) or not isinstance(score, numbers.Real) or not math.isfinite(score):
+            raise ValueError("model scores must be finite real numbers")
+        restored[index] = float(score)
+    return restored
+
+
+def independent_scores(pairs, score_one, executor, cancelled=None, order=None):
+    """Score each pair alone; dynamic quantization otherwise couples passages."""
+    _validate_pairs(pairs, [1] * len(pairs))
+    order = list(range(len(pairs))) if order is None else list(order)
+    _restore_scores(order, [0.] * len(pairs))
+
+    def check_cancelled():
+        if cancelled is not None and cancelled.is_set():
+            raise asyncio.CancelledError()
+
+    def invoke(index):
+        check_cancelled()
+        value = score_one(pairs[index], index)
+        check_cancelled()
+        return index, value
+
+    check_cancelled()
+    futures = []
+    values = [0.] * len(pairs)
+    try:
+        for index in order:
+            check_cancelled()
+            futures.append(executor.submit(invoke, index))
+        for future in as_completed(futures):
+            check_cancelled()
+            index, value = future.result()
+            values[index] = value
+        check_cancelled()
+        return _restore_scores(list(range(len(pairs))), values)
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        for future in futures:
+            if not future.cancelled():
+                try:
+                    future.result()
+                except BaseException:
+                    pass
+        raise
 
 
 def predictor(score_pairs, request_factory, executor, release, emit):
@@ -181,8 +248,6 @@ def main(argv=None):
         "HINDSIGHT_API_RERANKER_FLASHRANK_CACHE_DIR": str(cache / "reranker"),
         "HINDSIGHT_API_DATABASE_URL": "pg0://" + args.database,
         "HINDSIGHT_API_ENABLE_OBSERVATIONS": "false"})
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-    from baton_memory_rerank import independent_scores
     from flashrank import RerankRequest
     from hindsight_api.engine.cross_encoder import FlashRankCrossEncoder, release_local_inference_memory
     from hindsight_api.main import main as api_main

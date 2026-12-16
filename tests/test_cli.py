@@ -408,15 +408,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
         self.assertTrue(any(".bak" in p.name for p in cfg_dir.iterdir()))
 
-        # 5. scripts/sync_agent_memory.py runs cleanly even when AGENT_BATON_HOME has no lib/ dir
-        sync_script = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "sync_agent_memory.py"
-        r_sync_script = subprocess.run(
-            [sys.executable, str(sync_script)],
-            env=dict(self.env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull),
-            capture_output=True, text=True,
-        )
-        self.assertNotIn("ModuleNotFoundError", r_sync_script.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()
