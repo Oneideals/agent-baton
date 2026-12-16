@@ -58,7 +58,7 @@ def expected_from_git(repo: pathlib.Path, commit: str) -> dict[str, dict]:
         mode, kind, blob = meta.split()
         if kind != "blob":
             raise VerifyError(f"unsupported tree entry {kind}: {path}")
-        entries[path] = {"git_mode": mode, "blob": blob}
+        entries[path] = {"mode": mode, "blob": blob}
     return entries
 
 
