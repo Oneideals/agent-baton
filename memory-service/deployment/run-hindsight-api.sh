@@ -4,7 +4,20 @@
 set -euo pipefail
 unset all_proxy ALL_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
 
-STATE="__REPO_ROOT__-hindsight-formal"
+# Resolve the external runtime root without a machine path.  This script is
+# executed straight from the checkout by launchd, so it derives the infra root
+# from its own location: the repository may be standalone (<infra>/memory-service)
+# or merged (<infra>/agent-baton/memory-service).
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Merged layout: <infra>/agent-baton/memory-service, so REPO_ROOT/../lib is the
+# baton library.  Standalone layout: <infra>/memory-service, where it is not.
+if [ -f "$REPO_ROOT/../lib/baton_core.py" ]; then
+  INFRA_ROOT="$(cd "$REPO_ROOT/../.." && pwd)"
+else
+  INFRA_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
+fi
+STATE="$INFRA_ROOT/memory-service-hindsight-formal"
 VENV="$STATE/venv"
 MODELS="$STATE/models"
 

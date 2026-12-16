@@ -24,14 +24,17 @@ class EngineHomePathTest(unittest.TestCase):
         self.assertEqual(m3_dependency_lock.ENGINE_HOME, ENGINE_HOME)
         self.assertEqual(m3_dependency_lock.ENGINE_VENV, ENGINE_HOME / "venv")
 
-    def test_launch_script_uses_external_engine_home_only(self) -> None:
+    def test_launch_script_resolves_the_engine_home_itself(self) -> None:
+        """The launcher runs straight from the checkout, so it resolves its own
+        infra root for both the merged and the standalone layout."""
         script = (ROOT / "deployment" / "run-hindsight-api.sh").read_text(encoding="utf-8")
-        # The tracked script carries a placeholder, not a machine path; the
-        # installer resolves it to <repo>-hindsight-formal.
-        self.assertIn('STATE="__REPO_ROOT__-hindsight-formal"', script)
+        self.assertIn('INFRA_ROOT="$(cd "$REPO_ROOT/../.." && pwd)"', script)
+        self.assertIn('INFRA_ROOT="$(cd "$REPO_ROOT/.." && pwd)"', script)
+        self.assertIn('STATE="$INFRA_ROOT/memory-service-hindsight-formal"', script)
         self.assertIn('VENV="$STATE/venv"', script)
         self.assertIn('MODELS="$STATE/models"', script)
         self.assertNotIn("m0/", script)
+        self.assertNotIn("__REPO_ROOT__", script)
 
     def test_tracked_deployment_files_carry_no_home_path(self) -> None:
         """The public repository must not contain this machine's home path."""

@@ -38,18 +38,21 @@ def _defaults() -> tuple[str, str, str]:
                 repo = str(parent)
                 break
     if not repo:
-        # Installed copy: look for the conventional sibling layout under Infra.
-        for base in (home / "Documents" / "Infra", here.parents[-1]):
-            candidate = base / "memory-service"
+        # Installed copy under ~/.config: search the usual infra layouts.
+        # Merged: <infra>/agent-baton/memory-service
+        # Standalone: <infra>/memory-service
+        infra = home / "Documents" / "Infra"
+        for candidate in (infra / "agent-baton" / "memory-service", infra / "memory-service"):
             if (candidate / "clients" / "memory_client.py").is_file():
                 repo = str(candidate)
                 break
     if not repo:
-        repo = str(home / "Documents" / "Infra" / "memory-service")
+        repo = str(home / "Documents" / "Infra" / "agent-baton" / "memory-service")
 
-    baton = os.environ.get("MEMORY_BATON_BIN") or str(
-        pathlib.Path(repo).parent / "agent-baton-prod" / "bin" / "baton"
-    )
+    # The production baton CLI sits beside the checkout, whichever layout.
+    checkout = pathlib.Path(repo)
+    infra = checkout.parent.parent if checkout.parent.name == "agent-baton" else checkout.parent
+    baton = os.environ.get("MEMORY_BATON_BIN") or str(infra / "agent-baton-prod" / "bin" / "baton")
     return str(token), repo, baton
 
 

@@ -38,8 +38,17 @@ PLIST_GLOB = "*.plist"
 
 
 def resolve() -> dict[str, str]:
+    """Absolute values for every placeholder, derived from this checkout.
+
+    The repository is supported both standalone (<infra>/memory-service) and
+    merged (<infra>/agent-baton/memory-service), so the infra root comes from
+    tools/paths.py rather than a fixed number of parent hops.
+    """
     home = pathlib.Path.home()
-    infra = REPO.parent
+    sys.path.insert(0, str(REPO))
+    from tools.paths import infra_root
+
+    infra = infra_root()
     return {
         "__REPO_ROOT__": str(REPO),
         "__STATE_ROOT__": str(infra / f"{REPO.name}-formal"),
