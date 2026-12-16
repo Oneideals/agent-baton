@@ -858,6 +858,7 @@ class CoreTests(unittest.TestCase):
         # 2. rollback(force=False) does NOT treat .agent-baton-notes.txt as baton metadata
         subprocess.run(["git", "-C", str(self.project), "reset", "HEAD"], capture_output=True)
         subprocess.run(["git", "-C", str(self.project), "checkout", "--", "partial.py"], check=True)
+        self.store._consume_active_checkpoints_after_commit(self.project, "main", self.store._git_env())
         (self.project / ".agent-baton-notes.txt").write_text("user file\n", encoding="utf-8")
         with self.assertRaises(ValueError):
             self.store.rollback(self.project, steps=1, force=False)

@@ -55,6 +55,7 @@ TOOLS = [
                        "summary": {"type": "string"}, "session": {"type": "string"},
                        "files": {"type": "array", "items": {"type": "string"}},
                        "mode": {"type": "string", "enum": ["ref", "commit"]},
+                       "phase": {"type": "string", "enum": ["manual", "pre-turn", "post-turn", "pre-destructive"]},
                        "auto": {"type": "boolean"}},
         "required": ["tool"]}},
     {"name": "remember", "description": "Store a durable memory", "inputSchema": {
@@ -92,6 +93,7 @@ TOOLS = [
         "type": "object",
         "properties": {"project": {"type": "string"}, "steps": {"type": "integer"},
                        "sha": {"type": "string"}, "checkpoint": {"type": "string"},
+                       "pre_turn": {"type": "boolean"},
                        "undo": {"type": "boolean"}, "tool": {"type": "string"},
                        "session": {"type": "string"}, "force": {"type": "boolean"},
                        "files": {"type": "array", "items": {"type": "string"}}}}},
@@ -476,6 +478,7 @@ def _handle_checkpoint(store: baton_core.Store, arguments: Dict[str, Any], proje
         files=_opt_str_list(arguments, "files"),
         mode=_opt_str(arguments, "mode"),
         auto=auto_v,
+        phase=_opt_str(arguments, "phase"),
     )
 
 
@@ -545,6 +548,7 @@ def _handle_rollback(store: baton_core.Store, arguments: Dict[str, Any], project
         files=_opt_str_list(arguments, "files"),
         checkpoint=_opt_str(arguments, "checkpoint"),
         undo=_parse_bool(arguments.get("undo"), False),
+        pre_turn=_parse_bool(arguments.get("pre_turn"), False),
     )
 
 

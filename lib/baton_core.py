@@ -151,6 +151,7 @@ DIFF_SECRET_PATTERNS = [
 _DUMMY_SECRET_MARKERS = (
     "example", "placeholder", "your_", "dummy", "test_", "sample",
     "replace", "changeme", "${", "fake",
+    "marker", "mock", "fixture", "redacted", "secret_user", "token_type",
 )
 
 _FALLBACK_TOOL_ALIASES = {
@@ -605,8 +606,12 @@ class Store:
         try:
             progress_path = project / "PROGRESS.md"
             progress_content = self.render_progress_md(project, status)
+            sha_marker = project / ".agent-baton" / ".progress-sha256"
             if _projection_content_changed(progress_path, progress_content):
                 atomic_write(progress_path, progress_content, mode=0o644)
+                atomic_write(sha_marker, hashlib.sha256(progress_content.encode("utf-8")).hexdigest() + "\n")
+            elif progress_path.exists() and not sha_marker.exists():
+                atomic_write(sha_marker, hashlib.sha256(progress_path.read_bytes()).hexdigest() + "\n")
         except Exception:
             pass
 
@@ -802,21 +807,36 @@ class Store:
 
         `checkpoint` rewrites PROGRESS.md as a projection, so it is almost always
         dirty right after one — treating that as "uncommitted changes" would block
-        rollback entirely. But a hand-edit IS destroyed by the rollback's hard
-        reset, so compare durable content (volatile timestamp line stripped) against
-        a fresh render. If re-rendering fails, assume hand-edited and protect it.
+        rollback entirely. When `.progress-sha256` exists, compare the file digest
+        directly so subsequent worktree edits never misclassify a generated
+        PROGRESS.md as hand-edited; otherwise compare durable non-status sections.
         """
         path = project / "PROGRESS.md"
         try:
             on_disk = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return False
+        sha_marker = project / ".agent-baton" / ".progress-sha256"
+        try:
+            if sha_marker.exists():
+                recorded = sha_marker.read_text(encoding="utf-8").strip()
+                if recorded:
+                    actual = hashlib.sha256(on_disk.encode("utf-8")).hexdigest()
+                    return actual != recorded
+        except (OSError, UnicodeDecodeError):
+            pass
         try:
             regenerated = self.render_progress_md(project)
         except Exception:
             return True
-        strip = _VOLATILE_PROJECTION_LINE.sub
-        return strip("", on_disk).strip() != strip("", regenerated).strip()
+        strip_ts = _VOLATILE_PROJECTION_LINE.sub
+        strip_wt = lambda s: re.sub(
+            r"## 📝 Working Tree Changes.*?(?=## 💡 Handoff Instructions|\Z)",
+            "",
+            strip_ts("", s),
+            flags=re.S,
+        )
+        return strip_wt(on_disk).strip() != strip_wt(regenerated).strip()
 
     def normalize_files(self, project: pathlib.Path, files: List[str]) -> List[str]:
         # 返回仓库相对路径的**原始大小写**。重叠比较时再各自 casefold。
@@ -2990,10 +3010,12 @@ class Store:
                 )
 
     CHECKPOINT_MODES = ("commit", "ref")
+    CHECKPOINT_PHASES = ("manual", "pre-turn", "post-turn", "pre-destructive")
     CHECKPOINT_REF_PREFIX = "refs/baton/checkpoints"
+    PRE_TURN_REF_PREFIX = "refs/baton/pre-turn"
     UNDO_REF_PREFIX = "refs/baton/undo"
     BATON_NOTES_REF = "refs/notes/baton"
-    _TRAILING_TAG_RE = re.compile(r"^Baton-(Base|Branch|Tool|Session|Auto|Prev-Head|Prev-Latest-Ref|Undo-Action):\s*(.*)$")
+    _TRAILING_TAG_RE = re.compile(r"^Baton-(Base|Branch|Tool|Session|Auto|Phase|Prev-Head|Prev-Latest-Ref|Undo-Action):\s*(.*)$")
 
     @staticmethod
     def _git_env() -> Dict[str, str]:
@@ -3040,6 +3062,11 @@ class Store:
     def _latest_ref_for_branch(branch: str) -> str:
         safe = (branch or "main").strip("/") or "main"
         return f"refs/baton/checkpoints/{safe}/latest"
+
+    @staticmethod
+    def _pre_turn_ref_for_branch(branch: str) -> str:
+        safe = (branch or "main").strip("/") or "main"
+        return f"refs/baton/pre-turn/{safe}"
 
     @classmethod
     def _parse_ref_trailers(cls, message: str) -> Dict[str, str]:
@@ -3129,6 +3156,7 @@ class Store:
                 "session_id": "" if trailers.get("Baton-Session") in ("", "none", None) else trailers["Baton-Session"],
                 "base": trailers.get("Baton-Base", ""),
                 "auto": trailers.get("Baton-Auto") == "true",
+                "phase": trailers.get("Baton-Phase") or ("post-turn" if trailers.get("Baton-Auto") == "true" else "manual"),
             })
         return chain
 
@@ -3141,8 +3169,9 @@ class Store:
         files: Optional[List[str]] = None,
         base_ref: Optional[str] = None,
         scan_secrets: bool = True,
+        isolate_secret_files: bool = False,
         abort_prefix: str = "Ref checkpoint",
-    ) -> Tuple[str, List[str]]:
+    ) -> Tuple[str, List[str], List[str]]:
         """Build a tree SHA for the current worktree using an isolated temp GIT_INDEX_FILE."""
         with tempfile.NamedTemporaryFile(prefix="baton-checkpoint-index-", delete=False) as fh:
             tmp_index = pathlib.Path(fh.name)
@@ -3172,14 +3201,47 @@ class Store:
 
             unstaged = self.filter_staged_sensitive_files(project, ref_env, timeout=timeout)
             self._unstage_baton_meta(project, ref_env, timeout=timeout)
+            isolated_secrets: List[str] = []
             if scan_secrets:
-                secret_violation = self.scan_staged_diff_for_secrets(project, ref_env, timeout=timeout)
-                if secret_violation:
-                    rule_name, redacted, filepath = secret_violation
-                    raise ValueError(
-                        f"SECURITY ALERT: {abort_prefix} aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. "
-                        "HEAD and your index were never touched."
-                    )
+                if isolate_secret_files:
+                    has_head_repo = subprocess.run(
+                        ["git", "-C", str(project), "rev-parse", "--verify", "HEAD"],
+                        capture_output=True, env=ref_env, timeout=timeout,
+                    ).returncode == 0
+                    seen_secret_paths: set[str] = set()
+                    while True:
+                        secret_violation = self.scan_staged_diff_for_secrets(project, ref_env, timeout=timeout)
+                        if not secret_violation:
+                            break
+                        _rule_name, _redacted, filepath = secret_violation
+                        if not filepath or filepath == "unknown" or filepath in seen_secret_paths:
+                            break
+                        seen_secret_paths.add(filepath)
+                        isolated_secrets.append(filepath)
+                        if base_ref or has_head_repo:
+                            target_restore = base_ref or "HEAD"
+                            chk = subprocess.run(
+                                ["git", "-C", str(project), "cat-file", "-e", f"{target_restore}:{filepath}"],
+                                capture_output=True, env=ref_env, timeout=timeout,
+                            )
+                            if chk.returncode == 0:
+                                subprocess.run(
+                                    ["git", "-C", str(project), "reset", target_restore, "--", filepath],
+                                    capture_output=True, env=ref_env, timeout=timeout,
+                                )
+                                continue
+                        subprocess.run(
+                            ["git", "-C", str(project), "rm", "--cached", "-f", "--ignore-unmatch", "--", filepath],
+                            capture_output=True, env=ref_env, timeout=timeout,
+                        )
+                else:
+                    secret_violation = self.scan_staged_diff_for_secrets(project, ref_env, timeout=timeout)
+                    if secret_violation:
+                        rule_name, redacted, filepath = secret_violation
+                        raise ValueError(
+                            f"SECURITY ALERT: {abort_prefix} aborted. Detected secret ({rule_name}: `{redacted}`) in `{filepath}`. "
+                            "HEAD and your index were never touched."
+                        )
 
             tree_res = subprocess.run(
                 ["git", "-C", str(project), "write-tree"],
@@ -3187,7 +3249,7 @@ class Store:
             )
             if tree_res.returncode != 0:
                 raise ValueError(f"ref checkpoint failed to write tree: {tree_res.stderr.strip()}")
-            return tree_res.stdout.strip(), unstaged
+            return tree_res.stdout.strip(), unstaged, isolated_secrets
         finally:
             try:
                 tmp_index.unlink(missing_ok=True)
@@ -3258,16 +3320,22 @@ class Store:
         timeout: int,
         *,
         auto: bool = False,
+        phase: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Snapshot the worktree into a chained git ref without touching HEAD or the index."""
         clean_summary = summary.strip()
+        resolved_phase = (phase or ("post-turn" if auto else "manual")).strip().lower()
+        if resolved_phase not in self.CHECKPOINT_PHASES:
+            raise ValueError(f"invalid checkpoint phase {phase!r}; expected one of {', '.join(self.CHECKPOINT_PHASES)}")
+
         has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
         chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
         prev_ref_sha = chain[-1]["sha"] if chain else None
 
         base_ref = prev_ref_sha if (files and prev_ref_sha) else (head_sha if has_head else None)
-        tree, unstaged = self._build_worktree_snapshot_tree(
-            project, git_env, timeout=timeout, files=files, base_ref=base_ref, scan_secrets=True,
+        tree, unstaged, isolated_secrets = self._build_worktree_snapshot_tree(
+            project, git_env, timeout=timeout, files=files, base_ref=base_ref,
+            scan_secrets=True, isolate_secret_files=True,
         )
 
         if chain:
@@ -3281,9 +3349,48 @@ class Store:
         else:
             compare_tree = self._empty_tree_sha(project, git_env, timeout=timeout)
 
+        pre_destructive_undo: Optional[str] = None
+        pre_destructive_trash: Optional[str] = None
+        if resolved_phase == "pre-destructive":
+            dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
+            if dirty_paths or chain:
+                pre_destructive_undo = self._save_undo_snapshot(
+                    project,
+                    f"pre-destructive:{clean_summary[:60]}",
+                    branch,
+                    head_sha,
+                    prev_ref_sha,
+                    git_env,
+                    timeout=timeout,
+                )
+                pre_destructive_trash = self._backup_untracked_before_clean(project, git_env, timeout=timeout)
+
         if tree == compare_tree:
+            if isolated_secrets:
+                out_sec: Dict[str, Any] = {
+                    "project": str(project),
+                    "committed": False,
+                    "deduped": False,
+                    "commit": None,
+                    "ref": None,
+                    "mode": "ref",
+                    "phase": resolved_phase,
+                    "summary": clean_summary,
+                    "excluded_secret_files": isolated_secrets,
+                    "message": "no non-secret changes to checkpoint",
+                }
+                if pre_destructive_undo:
+                    out_sec["undo_ref"] = pre_destructive_undo
+                if pre_destructive_trash:
+                    out_sec["backed_up_untracked"] = pre_destructive_trash
+                return out_sec
             if chain:
-                return {
+                if resolved_phase == "pre-turn":
+                    subprocess.run(
+                        ["git", "-C", str(project), "update-ref", self._pre_turn_ref_for_branch(branch), chain[-1]["sha"]],
+                        capture_output=True, text=True, env=git_env, timeout=timeout,
+                    )
+                dedup_res: Dict[str, Any] = {
                     "project": str(project),
                     "committed": True,
                     "deduped": True,
@@ -3292,19 +3399,31 @@ class Store:
                     "parent_ref": prev_ref_sha,
                     "ref": self._latest_ref_for_branch(branch),
                     "mode": "ref",
+                    "phase": resolved_phase,
                     "summary": clean_summary,
                     "message": "unchanged since latest ref checkpoint (deduplicated)",
                 }
-            return {
+                if pre_destructive_undo:
+                    dedup_res["undo_ref"] = pre_destructive_undo
+                if pre_destructive_trash:
+                    dedup_res["backed_up_untracked"] = pre_destructive_trash
+                return dedup_res
+            clean_res: Dict[str, Any] = {
                 "project": str(project),
                 "committed": False,
                 "deduped": False,
                 "commit": None,
                 "ref": None,
                 "mode": "ref",
+                "phase": resolved_phase,
                 "summary": clean_summary,
                 "message": "no changes to checkpoint",
             }
+            if pre_destructive_undo:
+                clean_res["undo_ref"] = pre_destructive_undo
+            if pre_destructive_trash:
+                clean_res["backed_up_untracked"] = pre_destructive_trash
+            return clean_res
 
         parent_sha = prev_ref_sha or head_sha
         message_lines = [
@@ -3315,6 +3434,7 @@ class Store:
             f"Baton-Tool: {_canon_tool_name(tool) or tool}",
             f"Baton-Session: {session_id or 'none'}",
             f"Baton-Auto: {'true' if auto else 'false'}",
+            f"Baton-Phase: {resolved_phase}",
         ]
         commit_cmd = ["git", "-C", str(project), "commit-tree", tree]
         if parent_sha:
@@ -3333,6 +3453,11 @@ class Store:
             ["git", "-C", str(project), "update-ref", latest_ref, commit_sha],
             capture_output=True, text=True, env=git_env, timeout=timeout,
         )
+        if resolved_phase == "pre-turn":
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", self._pre_turn_ref_for_branch(branch), commit_sha],
+                capture_output=True, text=True, env=git_env, timeout=timeout,
+            )
 
         changed_files: List[str] = []
         if parent_sha:
@@ -3358,11 +3483,14 @@ class Store:
             "full_commit": commit_sha,
             "ref": ref_name,
             "mode": "ref",
+            "phase": resolved_phase,
             "files": changed_files,
             "project": str(project),
         }
         if auto:
             ev_payload["auto"] = True
+        if isolated_secrets:
+            ev_payload["excluded_secret_files"] = isolated_secrets
         event = self._append_unlocked(ev_path, self._event(ev_payload))
         try:
             self.write_project_view(project)
@@ -3370,6 +3498,7 @@ class Store:
             event = dict(event, projection_error=str(exc))
         event["committed"] = True
         event["mode"] = "ref"
+        event["phase"] = resolved_phase
         event["ref"] = ref_name
         event["commit"] = commit_sha
         event["deduped"] = False
@@ -3377,6 +3506,12 @@ class Store:
             event["parent_ref"] = prev_ref_sha
         if unstaged:
             event["unstaged_sensitive"] = unstaged
+        if isolated_secrets:
+            event["excluded_secret_files"] = isolated_secrets
+        if pre_destructive_undo:
+            event["undo_ref"] = pre_destructive_undo
+        if pre_destructive_trash:
+            event["backed_up_untracked"] = pre_destructive_trash
         return event
 
     def checkpoint(
@@ -3389,14 +3524,21 @@ class Store:
         timeout: int = 15,
         mode: Optional[str] = None,
         auto: bool = False,
+        phase: Optional[str] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         resolved_mode = self.checkpoint_mode(mode)
+        resolved_phase = (phase or ("post-turn" if auto else "manual")).strip().lower()
+        if resolved_phase not in self.CHECKPOINT_PHASES:
+            raise ValueError(f"invalid checkpoint phase {phase!r}; expected one of {', '.join(self.CHECKPOINT_PHASES)}")
         git_env = self._git_env()
         if resolved_mode == "ref":
             ev_path = project / ".agent-baton" / "events.jsonl"
             with locked(self._lock_for(ev_path)):
-                return self._checkpoint_ref(project, tool, summary, session_id, files, git_env, timeout, auto=auto)
+                return self._checkpoint_ref(
+                    project, tool, summary, session_id, files, git_env, timeout,
+                    auto=auto, phase=resolved_phase,
+                )
         # add 之前用户自己的暂存集。密钥中止的 reset 会把整棵暂存树清空,
         # 这里先记下来,中止后原样恢复 —— 快照失败不能顺带毁掉人的暂存状态。
         ev_path = project / ".agent-baton" / "events.jsonl"
@@ -3471,6 +3613,7 @@ class Store:
                 "summary": clean_summary,
                 "commit": sha,
                 "mode": "commit",
+                "phase": resolved_phase,
                 "files": [f[1] for f in change_info.get("all_files", [])],
                 "project": str(project),
             }))
@@ -3480,6 +3623,7 @@ class Store:
             event = dict(event, projection_error=str(exc))
         event["committed"] = True
         event["mode"] = "commit"
+        event["phase"] = resolved_phase
         event["commit"] = sha
         if unstaged:
             event["unstaged_sensitive"] = unstaged
@@ -3583,7 +3727,7 @@ class Store:
     ) -> Optional[str]:
         """Capture current worktree state under refs/baton/undo/ before any destructive rewrite."""
         try:
-            tree, _ = self._build_worktree_snapshot_tree(
+            tree, _, _ = self._build_worktree_snapshot_tree(
                 project, git_env, timeout=timeout, base_ref=head_sha, scan_secrets=False,
             )
             msg = "\n".join([
@@ -3610,6 +3754,39 @@ class Store:
             return undo_ref
         except Exception:
             return None
+
+    def save_pre_destructive_backup(
+        self,
+        project: pathlib.Path,
+        reason: str,
+        tool: str = "agent",
+        timeout: int = 5,
+    ) -> Dict[str, Any]:
+        """Save an undo snapshot and untracked backup before a destructive workspace command."""
+        project = self.project_root(project)
+        git_env = self._git_env()
+        has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
+        chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
+        dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
+        if not dirty_paths and not chain:
+            return {"project": str(project), "backed_up": False, "reason": "clean worktree"}
+        undo_ref = self._save_undo_snapshot(
+            project,
+            f"pre-destructive:{(reason or 'command').strip()[:60]}",
+            branch,
+            head_sha,
+            chain[-1]["sha"] if chain else None,
+            git_env,
+            timeout=timeout,
+        )
+        backed_up_dir = self._backup_untracked_before_clean(project, git_env, timeout=timeout)
+        return {
+            "project": str(project),
+            "backed_up": bool(undo_ref or backed_up_dir),
+            "undo_ref": undo_ref,
+            "backed_up_untracked": backed_up_dir,
+            "dirty_count": len(dirty_paths),
+        }
 
     def _restore_undo_snapshot(
         self,
@@ -3842,20 +4019,11 @@ class Store:
             facts = self.git_facts(project)
             if facts.get("state") == "unknown":
                 raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
-            if chain:
-                cur_tree, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
-                if cur_tree != chain[-1]["tree"] or self._progress_md_hand_edited(project):
-                    raise ValueError(
-                        "cannot rollback: working tree has uncheckpointed changes since latest ref snapshot. "
-                        "Run baton checkpoint first, or pass force=True."
-                    )
-            else:
-                dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
-                if dirty_paths:
-                    raise ValueError(
-                        f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. "
-                        "Stash or checkpoint them first, or pass force=True."
-                    )
+            if self._progress_md_hand_edited(project):
+                raise ValueError(
+                    "cannot rollback: PROGRESS.md has manual edits since last projection. "
+                    "Pass force=True to override."
+                )
 
         undo_ref = self._save_undo_snapshot(
             project, f"rollback-ref:{target_sha}", branch, head_sha,
@@ -3872,6 +4040,7 @@ class Store:
                 ["git", "-C", str(project), "update-ref", self._latest_ref_for_branch(branch), target_full],
                 capture_output=True, env=git_env, timeout=timeout,
             )
+            self._sync_pre_turn_ref_after_rollback(project, branch, chain, target_full, git_env, timeout=timeout)
 
         event_payload: Dict[str, Any] = {
             "kind": "rollback",
@@ -3898,6 +4067,68 @@ class Store:
             event["backed_up_untracked"] = backed_up_dir
         return event
 
+    def _sync_pre_turn_ref_after_rollback(
+        self,
+        project: pathlib.Path,
+        branch: str,
+        chain: List[Dict[str, Any]],
+        target_sha: Optional[str],
+        git_env: Dict[str, str],
+        timeout: int = 15,
+    ) -> None:
+        """Keep refs/baton/pre-turn/<branch> aligned with remaining active checkpoints."""
+        pt_ref = self._pre_turn_ref_for_branch(branch)
+        if not target_sha:
+            subprocess.run(["git", "-C", str(project), "update-ref", "-d", pt_ref], capture_output=True, env=git_env, timeout=timeout)
+            return
+        idx = next((i for i, c in enumerate(chain) if c["sha"] == target_sha), -1)
+        if idx < 0:
+            return
+        remaining_pt = [c for c in chain[: idx + 1] if c.get("phase") == "pre-turn"]
+        if remaining_pt:
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", pt_ref, remaining_pt[-1]["sha"]],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
+        else:
+            subprocess.run(["git", "-C", str(project), "update-ref", "-d", pt_ref], capture_output=True, env=git_env, timeout=timeout)
+
+    def _resolve_pre_turn_target(
+        self,
+        project: pathlib.Path,
+        branch: str,
+        has_head: bool,
+        head_sha: Optional[str],
+        chain: List[Dict[str, Any]],
+        cur_tree: str,
+        git_env: Dict[str, str],
+        timeout: int = 15,
+    ) -> Tuple[int, str, str, bool]:
+        """Return `(target_idx, target_ref, target_sha, empty_unborn)` for `--pre-turn` rollback."""
+        pt_ref = self._pre_turn_ref_for_branch(branch)
+        pt_res = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--verify", pt_ref],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        expected_base = head_sha if has_head else "UNBORN"
+        if pt_res.returncode == 0 and pt_res.stdout.strip():
+            pt_sha = pt_res.stdout.strip()
+            pt_meta = self._read_commit_meta(project, pt_sha, git_env, timeout=timeout)
+            if pt_meta and pt_meta["trailers"].get("Baton-Base") == expected_base and pt_meta["tree"] != cur_tree:
+                idx_in_chain = next((i for i, c in enumerate(chain) if c["sha"] == pt_sha), -1)
+                if idx_in_chain >= 0:
+                    return idx_in_chain + 1, pt_sha, pt_sha[:7], False
+                return -1, pt_sha, pt_sha[:7], False
+
+        for idx in range(len(chain) - 1, -1, -1):
+            item = chain[idx]
+            if item.get("phase") == "pre-turn" and item["tree"] != cur_tree:
+                return idx + 1, item["sha"], item["sha"][:7], False
+
+        if has_head and head_sha:
+            return 0, head_sha, head_sha[:7], False
+        return 0, "UNBORN", "UNBORN", True
+
     def rollback(
         self,
         project: pathlib.Path,
@@ -3910,35 +4141,128 @@ class Store:
         files: Optional[List[str]] = None,
         checkpoint: Optional[str] = None,
         undo: bool = False,
+        pre_turn: bool = False,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         git_env = self._git_env()
 
         if undo:
+            if pre_turn or checkpoint or sha:
+                raise ValueError("--undo cannot be combined with --pre-turn, --checkpoint, or --commit")
             return self._restore_undo_snapshot(project, tool=tool, session_id=session_id, git_env=git_env, timeout=timeout, force=force)
 
         if checkpoint:
+            if pre_turn or sha:
+                raise ValueError("--checkpoint cannot be combined with --pre-turn or --commit")
             return self._rollback_ref_checkpoint(
                 project, checkpoint, tool=tool, session_id=session_id,
                 timeout=timeout, force=force, files=files,
             )
 
+        if pre_turn and sha:
+            raise ValueError("--pre-turn cannot be combined with --commit")
+
         # steps=0 → "HEAD~0" 是合法的 git 目标,会把「回退」执行成 reset 到
         # HEAD —— 白白丢弃全部未提交改动。负数同理无意义。提前拦住。
-        if not sha:
+        if not sha and not pre_turn:
             if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
                 raise ValueError("rollback steps must be a positive integer (or pass --commit)")
 
         has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
         chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout) if not sha else []
 
+        if pre_turn:
+            cur_tree, _, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
+            target_idx, target_ref, target_sha, empty_unborn = self._resolve_pre_turn_target(
+                project, branch, has_head, head_sha, chain, cur_tree, git_env, timeout=timeout,
+            )
+            if files:
+                normalized_files = self._checkout_rollback_files(
+                    project, target_ref, files, git_env, timeout, "rollback --pre-turn failed",
+                    empty_unborn=empty_unborn,
+                )
+                event = self.append_project_event(project, {
+                    "kind": "rollback",
+                    "tool": tool,
+                    "session_id": session_id,
+                    "summary": f"Rolled back {len(normalized_files)} file(s) to pre-turn baseline ({target_sha})",
+                    "target": target_ref,
+                    "target_sha": target_sha,
+                    "files": normalized_files,
+                    "mode": "ref",
+                })
+                event["rolled_back"] = True
+                event["mode"] = "ref"
+                event["target_sha"] = target_sha
+                event["files"] = normalized_files
+                return event
+
+            if not force:
+                facts = self.git_facts(project)
+                if facts.get("state") == "unknown":
+                    raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
+                if self._progress_md_hand_edited(project):
+                    raise ValueError(
+                        "cannot rollback: PROGRESS.md has manual edits since last projection. Pass force=True to override."
+                    )
+
+            undo_ref = self._save_undo_snapshot(
+                project, "rollback-pre-turn", branch, head_sha,
+                chain[-1]["sha"] if chain else None, git_env, timeout=timeout,
+            )
+            backed_up_dir = self._restore_tree_to_worktree(
+                project, target_ref, git_env, timeout=timeout, empty_unborn=empty_unborn,
+            )
+            latest_ref = self._latest_ref_for_branch(branch)
+            if target_idx == 0:
+                subprocess.run(["git", "-C", str(project), "update-ref", "-d", latest_ref], capture_output=True, env=git_env, timeout=timeout)
+                subprocess.run(["git", "-C", str(project), "update-ref", "-d", self._pre_turn_ref_for_branch(branch)], capture_output=True, env=git_env, timeout=timeout)
+            else:
+                subprocess.run(["git", "-C", str(project), "update-ref", latest_ref, target_ref], capture_output=True, env=git_env, timeout=timeout)
+                if target_idx > 0:
+                    # Step past this pre-turn on any subsequent --pre-turn call
+                    earlier = [c for c in chain[: target_idx - 1] if c.get("phase") == "pre-turn"]
+                    pt_ref = self._pre_turn_ref_for_branch(branch)
+                    if earlier:
+                        subprocess.run(["git", "-C", str(project), "update-ref", pt_ref, earlier[-1]["sha"]], capture_output=True, env=git_env, timeout=timeout)
+                    else:
+                        subprocess.run(["git", "-C", str(project), "update-ref", "-d", pt_ref], capture_output=True, env=git_env, timeout=timeout)
+            payload: Dict[str, Any] = {
+                "kind": "rollback",
+                "tool": tool,
+                "session_id": session_id,
+                "summary": f"Rolled back worktree to pre-turn baseline ({target_sha})",
+                "target": target_ref,
+                "target_sha": target_sha,
+                "mode": "ref",
+            }
+            if undo_ref:
+                payload["undo_ref"] = undo_ref
+            if backed_up_dir:
+                payload["backed_up_untracked"] = backed_up_dir
+            event = self.append_project_event(project, payload)
+            event["rolled_back"] = True
+            event["mode"] = "ref"
+            event["target_sha"] = target_sha
+            if undo_ref:
+                event["undo_ref"] = undo_ref
+            if backed_up_dir:
+                event["backed_up_untracked"] = backed_up_dir
+            return event
+
         if chain and not sha:
-            if steps > len(chain):
+            cur_tree, _, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
+            # When `force=True` (explicit override of dirty post-snapshot edits), `steps` counts
+            # checkpoints in `chain` (`len(chain) - steps`), matching existing `rollback --force` semantics.
+            # When `force=False` and dirty edits exist after `chain[-1]`, `steps=1` restores `chain[-1]`.
+            has_uncheckpointed = (not force) and (cur_tree != chain[-1]["tree"])
+            max_steps = len(chain) + 1 if has_uncheckpointed else len(chain)
+            if steps > max_steps:
                 raise ValueError(
                     f"cannot rollback {steps} step(s): only {len(chain)} un-committed ref checkpoint(s) on current HEAD. "
                     "Pass --commit <sha> to roll back committed history."
                 )
-            target_idx = len(chain) - steps
+            target_idx = (len(chain) + 1 - steps) if has_uncheckpointed else (len(chain) - steps)
             empty_unborn = (target_idx == 0 and not has_head)
             if target_idx == 0:
                 target_ref = head_sha if has_head else "UNBORN"
@@ -3972,11 +4296,10 @@ class Store:
                 facts = self.git_facts(project)
                 if facts.get("state") == "unknown":
                     raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
-                cur_tree, _ = self._build_worktree_snapshot_tree(project, git_env, timeout=timeout, scan_secrets=False)
-                if cur_tree != chain[-1]["tree"] or self._progress_md_hand_edited(project):
+                if self._progress_md_hand_edited(project):
                     raise ValueError(
-                        "cannot rollback: working tree has uncheckpointed changes since latest checkpoint. "
-                        "Run baton checkpoint first, or pass force=True."
+                        "cannot rollback: PROGRESS.md has manual edits since last projection. "
+                        "Pass force=True to override."
                     )
 
             undo_ref = self._save_undo_snapshot(
@@ -3992,12 +4315,14 @@ class Store:
                     ["git", "-C", str(project), "update-ref", "-d", latest_ref],
                     capture_output=True, env=git_env, timeout=timeout,
                 )
+                self._sync_pre_turn_ref_after_rollback(project, branch, chain, None, git_env, timeout=timeout)
             else:
                 subprocess.run(
                     ["git", "-C", str(project), "update-ref", latest_ref, target_ref],
                     capture_output=True, env=git_env, timeout=timeout,
                 )
-            payload: Dict[str, Any] = {
+                self._sync_pre_turn_ref_after_rollback(project, branch, chain, target_ref, git_env, timeout=timeout)
+            payload = {
                 "kind": "rollback",
                 "tool": tool,
                 "session_id": session_id,
@@ -4050,7 +4375,11 @@ class Store:
                 raise ValueError(f"cannot rollback: {facts.get('error', 'unknown git state')}. Pass force=True to override.")
             dirty_paths = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
             if dirty_paths:
-                raise ValueError(f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. Stash or checkpoint them first, or pass force=True.")
+                raise ValueError(
+                    f"cannot rollback: working tree has uncommitted changes in {dirty_paths}. "
+                    "Run `baton rollback --pre-turn` to discard uncommitted edits back to HEAD (with undo backup), "
+                    "stash/checkpoint them first, or pass force=True."
+                )
 
         undo_ref = self._save_undo_snapshot(
             project, f"rollback-commit:{target_sha}", branch, head_sha,
@@ -4146,27 +4475,28 @@ class Store:
                 if dres.returncode == 0:
                     deleted_refs.append(rname)
 
-        # Also clean stale /latest pointers that belong to ancestors of HEAD (already committed)
+        # Also clean stale /latest and pre-turn pointers that belong to ancestors of HEAD (already committed)
         if has_head and head_sha:
-            latest_res = subprocess.run(
-                ["git", "-C", str(project), "for-each-ref", "--format=%(refname)%09%(objectname)", self.CHECKPOINT_REF_PREFIX],
-                capture_output=True, text=True, env=git_env, timeout=timeout,
-            )
-            if latest_res.returncode == 0:
-                for line in latest_res.stdout.splitlines():
-                    parts = line.split("\t")
-                    if len(parts) == 2 and parts[0].endswith("/latest") and parts[1] not in active_shas:
-                        meta = self._read_commit_meta(project, parts[1], git_env, timeout=timeout)
-                        base = (meta or {}).get("trailers", {}).get("Baton-Base", "")
-                        if base and base != "UNBORN" and base != head_sha:
-                            anc = subprocess.run(
-                                ["git", "-C", str(project), "merge-base", "--is-ancestor", base, head_sha],
-                                capture_output=True, env=git_env, timeout=timeout,
-                            )
-                            if anc.returncode == 0:
-                                subprocess.run(["git", "-C", str(project), "update-ref", "-d", parts[0]],
-                                               capture_output=True, env=git_env, timeout=timeout)
-                                deleted_refs.append(parts[0])
+            for prefix, need_latest_suffix in ((self.CHECKPOINT_REF_PREFIX, True), (self.PRE_TURN_REF_PREFIX, False)):
+                latest_res = subprocess.run(
+                    ["git", "-C", str(project), "for-each-ref", "--format=%(refname)%09%(objectname)", prefix],
+                    capture_output=True, text=True, env=git_env, timeout=timeout,
+                )
+                if latest_res.returncode == 0:
+                    for line in latest_res.stdout.splitlines():
+                        parts = line.split("\t")
+                        if len(parts) == 2 and (not need_latest_suffix or parts[0].endswith("/latest")) and parts[1] not in active_shas:
+                            meta = self._read_commit_meta(project, parts[1], git_env, timeout=timeout)
+                            base = (meta or {}).get("trailers", {}).get("Baton-Base", "")
+                            if base and base != "UNBORN" and base != head_sha:
+                                anc = subprocess.run(
+                                    ["git", "-C", str(project), "merge-base", "--is-ancestor", base, head_sha],
+                                    capture_output=True, env=git_env, timeout=timeout,
+                                )
+                                if anc.returncode == 0:
+                                    subprocess.run(["git", "-C", str(project), "update-ref", "-d", parts[0]],
+                                                   capture_output=True, env=git_env, timeout=timeout)
+                                    deleted_refs.append(parts[0])
 
         # Cap undo refs beyond keep_undo
         undo_res = subprocess.run(
@@ -4222,6 +4552,7 @@ class Store:
                     })
 
         active_chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=timeout)
+        active_meta = {c["sha"]: c for c in active_chain}
         active_order = {c["sha"]: idx for idx, c in enumerate(reversed(active_chain))}
         latest_sha = active_chain[-1]["sha"] if active_chain else None
 
@@ -4239,6 +4570,12 @@ class Store:
                 parts = line.split("\t")
                 if len(parts) >= 5 and not parts[0].endswith("/latest"):
                     full_sha = parts[1].strip()
+                    phase_val = active_meta.get(full_sha, {}).get("phase")
+                    if not phase_val and len(ref_checkpoints) < 30:
+                        cmeta = self._read_commit_meta(project, full_sha, git_env, timeout=timeout)
+                        if cmeta:
+                            tr = cmeta["trailers"]
+                            phase_val = tr.get("Baton-Phase") or ("post-turn" if tr.get("Baton-Auto") == "true" else "manual")
                     ref_checkpoints.append({
                         "ref": parts[0],
                         "sha": parts[2],
@@ -4246,6 +4583,7 @@ class Store:
                         "time": parts[3],
                         "summary": parts[4],
                         "mode": "ref",
+                        "phase": phase_val or "manual",
                         "active": full_sha in active_order,
                         "is_latest": full_sha == latest_sha,
                     })
@@ -6045,8 +6383,21 @@ class Store:
                 continue
             if name == "Generic API Token Assignment":
                 matched = m.group(0)
-                value_part = matched.rsplit("=", 1)[-1].rsplit(":", 1)[-1].strip().strip("'\"")
-                if any(d in value_part.lower() for d in _DUMMY_SECRET_MARKERS):
+                rhs_raw = matched.rsplit("=", 1)[-1] if "=" in matched else matched.rsplit(":", 1)[-1]
+                rhs_raw = rhs_raw.strip()
+                is_quoted = (
+                    (len(rhs_raw) >= 2 and rhs_raw[0] == '"' and rhs_raw[-1] == '"')
+                    or (len(rhs_raw) >= 2 and rhs_raw[0] == "'" and rhs_raw[-1] == "'")
+                )
+                value_part = rhs_raw[1:-1].strip() if is_quoted else rhs_raw
+                if not is_quoted and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", value_part):
+                    continue
+                if (
+                    re.fullmatch(r"[A-Z][A-Z0-9_]+", value_part)
+                    or value_part.startswith(("/", "./", "../", "~/"))
+                    or re.fullmatch(r"[A-Za-z_]+", value_part)
+                    or any(d in value_part.lower() for d in _DUMMY_SECRET_MARKERS)
+                ):
                     continue
             snippet = m.group(0)
             redacted = snippet[:2] + "***" + f"(len={len(snippet)})" if len(snippet) > 8 else "[REDACTED]"
@@ -6781,12 +7132,12 @@ class Store:
         git_env: Dict[str, str],
         timeout: int = 10,
     ) -> None:
-        """Advance/clear branch latest checkpoint pointer cleanly once changes are committed."""
-        latest_ref = self._latest_ref_for_branch(branch)
-        subprocess.run(
-            ["git", "-C", str(project), "update-ref", "-d", latest_ref],
-            capture_output=True, env=git_env, timeout=timeout,
-        )
+        """Advance/clear branch latest & pre-turn checkpoint pointers cleanly once changes are committed."""
+        for ref_name in (self._latest_ref_for_branch(branch), self._pre_turn_ref_for_branch(branch)):
+            subprocess.run(
+                ["git", "-C", str(project), "update-ref", "-d", ref_name],
+                capture_output=True, env=git_env, timeout=timeout,
+            )
 
     def _is_head_pushed(self, project: pathlib.Path, branch: str, git_env: Dict[str, str], timeout: int = 10) -> bool:
         """Return True if HEAD is already present on any remote tracking branch."""

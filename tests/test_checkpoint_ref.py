@@ -193,6 +193,81 @@ class RefCheckpointTests(unittest.TestCase):
         backup_dir = pathlib.Path(rb_info["backed_up_untracked"])
         self.assertEqual((backup_dir / "draft-notes.md").read_text(), "valuable draft\n")
 
+    def test_secret_false_positive_all_caps_marker_and_single_file_isolation(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        from baton_core import Store
+        store = Store(pathlib.Path(self.env["AGENT_BATON_HOME"]))
+
+        # 1) ALL_CAPS_SNAKE_CASE 常量赋值与路径赋值不再误报为 Generic API Token Assignment
+        marker_line = "secret_" + 'marker = "SECRET_USER_PROMPT_MARKER"\n'
+        path_line = "token_" + 'path = "/Users/dev/project/token_store.json"\n'
+        (self.repo / "test_fixture.py").write_text(marker_line + path_line, encoding="utf-8")
+        cp_clean = store.checkpoint(self.repo, "codex", "fixture constants", phase="pre-turn")
+        self.assertTrue(cp_clean["committed"])
+        self.assertEqual(cp_clean["phase"], "pre-turn")
+        self.assertFalse(cp_clean.get("excluded_secret_files"))
+
+        # 2) 某单个文件含真实 sk-... 密钥时，ref 快照仅剔除该文件并保护其余干净文件
+        fake_sk = "sk-" + ("A1b2C3d4" * 4)
+        (self.repo / "leaked.py").write_text(f'API_KEY = "{fake_sk}"\n', encoding="utf-8")
+        (self.repo / "safe_feature.py").write_text("x = 42\n", encoding="utf-8")
+        cp_iso = store.checkpoint(self.repo, "codex", "isolate secret file", phase="post-turn")
+        self.assertTrue(cp_iso["committed"])
+        self.assertIn("leaked.py", cp_iso.get("excluded_secret_files", []))
+        tree_files = self.git(["ls-tree", "--name-only", "-r", cp_iso["full_commit"]], env=self.env).stdout.splitlines()
+        self.assertIn("safe_feature.py", tree_files)
+        self.assertNotIn("leaked.py", tree_files)
+
+        # 3) Review Focus #4: 若唯一新增脏文件是真实密钥，剔除后树与上一快照一致，返回 committed=False 而非崩溃
+        cp_all_sec = store.checkpoint(self.repo, "codex", "only secret dirty")
+        self.assertFalse(cp_all_sec["committed"])
+        self.assertIn("leaked.py", cp_all_sec.get("excluded_secret_files", []))
+
+        # 4) 正式 baton commit 面对真实密钥依然严格报错中止
+        with self.assertRaises(ValueError):
+            store.commit(self.repo, tool="codex", summary="must block real secret", stage_all=True)
+        (self.repo / "leaked.py").unlink()
+
+    def test_pre_turn_and_uncheckpointed_dirty_rollback_plus_unborn_head(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        from baton_core import Store
+        store = Store(pathlib.Path(self.env["AGENT_BATON_HOME"]))
+
+        # 工作区原有未提交好代码 -> pre-turn 基线
+        (self.repo / "a.txt").write_text("user-dirty-good\n", encoding="utf-8")
+        cp_pre = store.checkpoint(self.repo, "antigravity", "auto pre-turn", auto=True, phase="pre-turn")
+        self.assertEqual(cp_pre["phase"], "pre-turn")
+
+        # Agent 改到一半改坏文件且未打 post-turn 快照，直接裸跑 rollback(steps=1) 免 force 退回 cp_pre
+        (self.repo / "a.txt").write_text("broken-mid-turn\n", encoding="utf-8")
+        (self.repo / "stray.py").write_text("bad\n", encoding="utf-8")
+        rb_mid = store.rollback(self.repo, steps=1)
+        self.assertTrue(rb_mid["rolled_back"])
+        self.assertTrue(rb_mid.get("undo_ref"))
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "user-dirty-good\n")
+        self.assertFalse((self.repo / "stray.py").exists())
+
+        # Agent 完整跑完一轮并打了 post-turn 快照，--pre-turn 一步跨过 post-turn 退回 cp_pre
+        (self.repo / "a.txt").write_text("turn-finished-wrong\n", encoding="utf-8")
+        store.checkpoint(self.repo, "antigravity", "post turn", auto=True, phase="post-turn")
+        rb_pre = store.rollback(self.repo, pre_turn=True)
+        self.assertTrue(rb_pre["rolled_back"])
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "user-dirty-good\n")
+
+        # Review Focus #1: unborn HEAD 空仓库执行 rollback --pre-turn 先存 undo 再清空工作区
+        unborn = self.home / "unborn-rb"
+        unborn.mkdir()
+        subprocess.run(["git", "-C", str(unborn), "init", "-q", "-b", "main"], env=self.env, check=True)
+        store.register_project(unborn)
+        (unborn / "draft.py").write_text("draft = 1\n", encoding="utf-8")
+        rb_unborn = store.rollback(unborn, pre_turn=True)
+        self.assertTrue(rb_unborn["rolled_back"])
+        self.assertFalse((unborn / "draft.py").exists())
+        store.rollback(unborn, undo=True, force=True)
+        self.assertEqual((unborn / "draft.py").read_text(encoding="utf-8"), "draft = 1\n")
+
 
 if __name__ == "__main__":
     unittest.main()

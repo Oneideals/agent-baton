@@ -469,6 +469,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--session")
     x.add_argument("--file", action="append", default=[])
     x.add_argument("--auto", action="store_true", help="mark snapshot as automatic safety checkpoint (used by Stop/PreCompact hooks)")
+    x.add_argument("--phase", choices=["manual", "pre-turn", "post-turn", "pre-destructive"], default=None,
+                   help="snapshot phase tag (default: auto->post-turn, manual->manual)")
     x.add_argument("--mode", choices=["commit", "ref"], help="snapshot mode: ref (default) writes chained snapshots to refs/baton/checkpoints without touching HEAD; commit creates a local WIP commit")
     x.add_argument("--json", action="store_true")
 
@@ -477,6 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_project_arg(x)
     x.add_argument("--commit", dest="sha", help="specific commit SHA to roll back to")
     x.add_argument("--checkpoint", help="restore a ref-mode checkpoint (full ref, short name, 'latest', or sha)")
+    x.add_argument("--pre-turn", action="store_true", help="roll back worktree to the latest pre-turn baseline (or HEAD if clean at turn start)")
     x.add_argument("--undo", action="store_true", help="restore from the latest pre-rollback / pre-amend undo safety snapshot (refs/baton/undo/*)")
     x.add_argument("--tool", default="agent")
     x.add_argument("--session")
@@ -1178,6 +1181,7 @@ def main(argv: List[str] = None) -> int:
                 files=args.file,
                 mode=args.mode,
                 auto=args.auto,
+                phase=args.phase,
             )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -1186,20 +1190,25 @@ def main(argv: List[str] = None) -> int:
                     sha = res.get("commit")
                     summary = res.get("summary")
                     tag = ":auto" if res.get("auto") else ""
-                    print(f"📌 [CHECKPOINT:{res.get('mode', 'ref')}{tag}] {sha} — {summary}")
+                    phase_tag = f":{res['phase']}" if res.get("phase") and res.get("phase") != "manual" else ""
+                    print(f"📌 [CHECKPOINT:{res.get('mode', 'ref')}{tag}{phase_tag}] {sha} — {summary}")
                     if res.get("deduped"):
                         print("   (deduped: worktree matches latest checkpoint)")
+                    if res.get("excluded_secret_files"):
+                        print(f"   ⚠️  excluded secret file(s) from snapshot: {', '.join(res['excluded_secret_files'])}")
                     if res.get("ref"):
                         print(f"   ref: {res['ref']}")
-                        print(f"   ↩️  Rollback: `baton rollback --checkpoint {res['ref']} --force`")
+                        print(f"   ↩️  Rollback: `baton rollback --checkpoint {res['ref']}`")
                     else:
                         print(f"   ↩️  Rollback: `baton rollback` or `baton rollback --commit {sha}`")
                 else:
+                    if res.get("excluded_secret_files"):
+                        print(f"⚠️  excluded secret file(s): {', '.join(res['excluded_secret_files'])}")
                     print(f"checkpoint: {res.get('message', 'clean')}")
         elif args.command == "rollback":
-            chosen_modes = sum([bool(args.checkpoint), bool(args.sha), bool(args.undo)])
+            chosen_modes = sum([bool(args.checkpoint), bool(args.sha), bool(args.undo), bool(args.pre_turn)])
             if chosen_modes > 1:
-                raise ValueError("--checkpoint, --commit, and --undo are mutually exclusive")
+                raise ValueError("--checkpoint, --commit, --pre-turn, and --undo are mutually exclusive")
             res = st.rollback(
                 pathlib.Path(args.project),
                 steps=args.steps,
@@ -1210,6 +1219,7 @@ def main(argv: List[str] = None) -> int:
                 files=args.file,
                 checkpoint=args.checkpoint,
                 undo=args.undo,
+                pre_turn=args.pre_turn,
             )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
