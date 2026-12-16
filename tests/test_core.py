@@ -418,7 +418,8 @@ class CoreTests(unittest.TestCase):
         self.assertIn("[TODO]", log)
         self.assertNotIn("Agent Tool:", log)
         self.assertIn("partial feature", log)
-        self.assertIn("[TODO] `test1`: write unit tests", log)
+        # 日常 sync-git 默认 auto -> 紧凑分级，待办以「关联事项」形式呈现；五段式仅 --release/tier=full 才出现
+        self.assertIn("待办 `test1`: write unit tests", log)
 
     def test_git_sync_unstages_sensitive_files(self):
         self.store.register_project(self.project)

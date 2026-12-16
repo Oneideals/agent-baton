@@ -397,13 +397,12 @@ def main() -> None:
         rule = (
             "【Baton 协作与交付硬性约定】\n"
             "1. 动手改代码前登记租约: `baton start --project <root> --tool antigravity --session <session-id> --summary '<任务>' --file <path1> <path2>`（`<session-id>` 可直接取自上下文 `Artifact Directory Path` 中的 `brain/<conversation-id>` UUID）\n"
-            "2. 每轮代码修改完成时: 执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'`（默认写零历史污染的 `ref` 链式快照，无须制造 wip commit），并释放租约 `baton finish --project <root> ...`（严禁擅自 --push）\n"
-            "3. 需要形成清晰本地 Git 提交时: 使用 `baton commit --project <root> --all --from-context --why '<原因>'`（`docs/test/chore/refactor/fix` 自动走 Tier 1 紧凑结构，含变更动机与验证；`feat/perf/revert` 走 Tier 2 五段式；支持 `--file`/`--lease`/`--manifest`/`--dry-run`）；未推送修正用 `baton amend`，溯源查询用 `baton trace`。\n"
-            "4. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA/ref、修改摘要与快捷回退指令（如 `baton rollback`、`baton rollback --checkpoint <ref>`；误操作可用 `baton rollback --undo --force` 撤回）！\n"
-            "5. 用户确认验证通过 / 明确指示推送时: 方可带授权执行 `USER_APPROVED=1 baton sync-git <root> --tool antigravity --squash --from-context --summary '<type>(<scope>): <总结> [DONE]' --problem '<现象>' --cause '<根因>' --solution '<方案>' --release-note '<用户向发布日志>' --verification '<验证证据>'`（`main`/`master` 禁止推送未合并的 `wip:`/`checkpoint:` 提交，且禁止 `未提供` 空占位）\n"
+            "2. 双锚点零污染快照与一键退回: 改前/启动自动留存 `pre-turn` 基线，每轮改完执行 `baton checkpoint --project <root> --tool antigravity --summary '<需求简述>'`（默认零污染 `ref` 快照），并释放租约 `baton finish --project <root> ...`（严禁擅自 `--push`）；误改随时 `baton rollback --pre-turn` 退回本轮前状态。\n"
+            "3. 本地 Git 提交（无感规范化 + 防漏提醒）: 使用 `baton commit --project <root> --all --from-context --why '<原因>'`（全部常规类型日常均默认走 Tier 1 紧凑结构；直接 `git commit -m` 也会由 `prepare-commit-msg` 自动剥离 AI 署名并补齐前缀与改动明细，`post-commit` 自动提醒未提交文件；仅正式发版加 `--release` 或 `[RELEASE]` 走 Tier 2 五段式）；未推送修正用 `baton amend`，溯源用 `baton trace`。\n"
+            "4. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA/ref、修改摘要与快捷回退指令（`baton rollback`、`baton rollback --pre-turn` 或 `baton rollback --checkpoint <ref>`；误操作可用 `baton rollback --undo --force` 撤回）！\n"
+            "5. 用户确认验证通过 / 明确指示推送时: 方可带授权执行 `USER_APPROVED=1 baton sync-git <root> --tool antigravity --squash --release --from-context --summary '<type>(<scope>): <总结> [DONE]' --problem '<现象>' --cause '<根因>' --solution '<方案>' --release-note '<用户向发布日志>' --verification '<验证证据>'`（`hooks/pre-push` 拦截未授权推送及主干强推；禁止 `未提供` 占位）\n"
             "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
-            "7. 严禁使用单行 `git commit -m` 绕过分级提交标准。\n"
-            "8. `PROGRESS.md` 是自动生成的只读投影，**严禁手工编辑**——下一次 baton 事件就会整文件覆盖它。"
+            "7. `PROGRESS.md` 是自动生成的只读投影，**严禁手工编辑**——下一次 baton 事件就会整文件覆盖它。"
             "要记里程碑用 `baton remember --category progress`，或写项目自己的 `docs/milestones.md`。"
         )
     else:

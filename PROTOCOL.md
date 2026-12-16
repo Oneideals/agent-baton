@@ -47,8 +47,8 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
      - **Review Pending Checkpoints & Provenance**: Run `baton checkpoints` to inspect active chained `[ref]` snapshots and unpushed WIP commits, or `baton trace` to inspect `refs/notes/baton` provenance + undo safety refs.
      - **Atomic Local Commit (`baton commit` / `baton amend`)**: Before delivery (or whenever separating clean commits locally without pushing), run:
        `baton commit --project <root> --all --from-context --why "<motivation>" [--problem ... --cause ... --solution ...] [--verification "..."] [--release-note "..."]`
-       Supports `--file`, `--lease`, `--manifest <json>`, `--dry-run`, Tier 1 compact (`docs/test/chore/style/ci/build/refactor/fix`), and Tier 2 five-section (`feat/perf/revert/!/[RELEASE]`), writing provenance to `refs/notes/baton` and advancing the checkpoint chain cleanly. Fix an unpushed `HEAD` with `baton amend`.
-     - **Deterministic Rollback**: Run `baton rollback [steps]`, `baton rollback --checkpoint <ref>`, or `baton rollback --file <path>`. Every destructive reset or amend first saves an automatic safety backup under `refs/baton/undo/<branch>/*` restorable via `baton rollback --undo --force`.
+       Supports `--file`, `--lease`, `--manifest <json>`, `--dry-run`, Tier 1 compact (all regular commit types by default: `docs/test/chore/style/ci/build/refactor/fix/feat/perf/revert`), and Tier 2 five-section (`--release` or `[RELEASE]`), writing provenance to `refs/notes/baton` and advancing the checkpoint chain cleanly. Partial commits check remaining dirty files and re-anchor a fresh `post-turn` checkpoint on the new `HEAD`. Fix an unpushed `HEAD` with `baton amend` (or normalize standard `git commit` via `hooks/prepare-commit-msg` & warn via `hooks/post-commit`).
+     - **Deterministic Rollback**: Run `baton rollback [steps]`, `baton rollback --pre-turn`, `baton rollback --checkpoint <ref>`, or `baton rollback --file <path>`. When uncommitted edits sit on top of an active checkpoint chain, `baton rollback` automatically steps back to the latest snapshot first; `Write`/`Edit` and destructive workspace commands automatically save `pre-turn` baselines and `refs/baton/undo/<branch>/*` backups restorable via `baton rollback --undo --force`.
      - **STRICT GATE**: Present the results to the user and **WAIT FOR USER VALIDATION in UI/environment**. Do NOT push to remote!
    - **Phase 3: User Verified & Explicit Push Instruction (Delivery & Push)**:
      ONLY after the user explicitly verifies and instructs to commit/push.
@@ -68,12 +68,14 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
      ```
      *(Clean formal commits in local history are preserved while trailing unconsolidated `wip:`/`checkpoint:` commits are squashed cleanly with `refs/notes/baton` provenance merged.)*
 
-   ### 🚫 Physical Human-in-the-Loop Pre-Push Approval Gate
-   All projects managed by Baton have physical Git hooks (`hooks/pre-push` & `hooks/commit-msg`):
-   - **Enforcement**: Any `git push` attempt containing code commits without `USER_APPROVED=1` is **hard-blocked** by Git at the transport layer. Pushing unconsolidated `wip:`/`checkpoint:` commits to `main`/`master` or non-draft branches is also blocked unless `ALLOW_WIP_PUSH=1` or targeting `wip/*`/`draft/*`.
-   - **Tiered Commit-Msg Enforcement**:
-     - **Tier 1 (`docs`, `test`, `chore`, `style`, `ci`, `build`, `refactor`, `fix`)**: Requires Conventional Commit header + substantive body explaining motivation/changes (single-line commits & `"未提供"` placeholders rejected).
-     - **Tier 2 (`feat`, `perf`, `revert`, `!`, `[RELEASE]`)**: Requires all five sections below plus non-placeholder real content.
+   ### 🚫 Non-Blocking Safety Net & Physical Transport-Layer Push Gate
+   All projects managed by Baton install the 7-piece Git hook suite (`pre-push`, `prepare-commit-msg`, `commit_msg_prepare.py`, `commit-msg`, `commit_msg_lint.py`, `post-commit`, `pre-commit`) plus the lightweight agent safety net (`hooks/agent_push_gate.py`):
+   - **Reversible Safety Net**: Local edits, config files, and multiline heredocs never trigger confirmation popups. Instead, `hooks/agent_push_gate.py` & lifecycle hooks automatically record `pre-turn` baselines before edits and `refs/baton/undo/*` backups before destructive local commands (`git reset --hard`, `git clean -fd`, `git checkout --`, `git restore`), unless the user explicitly enables `BATON_AGENT_BLOCK_PUSH=1` or `~/.config/baton/push-gate.json` `{"block_push": true}`.
+   - **Remote Transport Enforcement (`hooks/pre-push`)**: Any `git push` attempt containing code commits without `USER_APPROVED=1` is **hard-blocked** by Git at the transport layer. Force-rewinding or deleting `main`/`master` additionally requires `ALLOW_FORCE_PUSH=1`, and pushing unconsolidated `wip:`/`checkpoint:` commits to non-draft branches requires `ALLOW_WIP_PUSH=1` or targeting `wip/*`/`draft/*`.
+   - **Auto-Normalization & Tiered Commit-Msg Enforcement**:
+     - `hooks/prepare-commit-msg` strips AI identity lines (`Agent Tool:`, `Session ID:`, AI `Co-Authored-By:` while keeping human co-authors), infers `<type>(<scope>):` prefixes, and inserts per-file diff stats (`改动明细` / `改动文件`). `hooks/post-commit` prints a non-blocking warning whenever modified/untracked files remain after a commit.
+     - **Tier 1 (`docs`, `test`, `chore`, `style`, `ci`, `build`, `refactor`, `fix`, `feat`, `perf`, `revert`)**: Default for daily commits; requires Conventional Commit header + substantive body (`>= 8` non-space chars; `"未提供"` placeholders rejected).
+     - **Tier 2 (`--release`, `[RELEASE]`, or explicit five-section release flags)**: Requires all five sections below plus non-placeholder real content.
      - `wip(...)`, `checkpoint(...)`, `chore(baton)`, `Merge`, `fixup!`, and `squash!` subjects are exempt from body structure checks.
    - **Rule**: AI agents are strictly forbidden from bypassing this check. Premature commits or pushes before user verification will be rejected.
 
