@@ -2,9 +2,11 @@
 
 本目录存放**不适合公开**的个人授权、维护窗口与验收档案，例如 M6 正式迁移期间的授权记录、窗口执行记录、预检证据与冻结哈希清单。
 
-公开仓库只保留本说明文件。实际正文留在本地工作树，并在外部备份中留档：
+公开仓库只保留本说明文件。实际正文不进入仓库工作树，归档在外部私有记录包中：
 
-- 外部备份：`/Volumes/External/memory-service-m6-backup/`
+- 归档包：`/Volumes/External/memory-service-m6-backup/merge-prep-20261217-010654/memory-service-private-records.tar.gz`
+- 备份根目录：`/Volumes/External/memory-service-m6-backup/`
+- 包内路径：`docs/private/` 下同名子目录与文件
 
 ## 为什么单独放置
 
@@ -14,9 +16,9 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `m6-formal-migration/` | M6 正式迁移的授权、预检、窗口执行与复核记录 |
-| `runbooks/` | M6 期间的本机部署与只读复核手册 |
-| `M6-*.json` | M6 预检证据与冻结哈希清单 |
+| `docs/private/m6-formal-migration/` | M6 正式迁移的授权、预检、窗口执行与复核记录 |
+| `docs/private/runbooks/` | M6 期间的本机部署与只读复核手册 |
+| `docs/private/M6-*.json` | M6 预检证据与冻结哈希清单 |
 
 ## 与产品代码的关系
 

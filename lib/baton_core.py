@@ -14,13 +14,14 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
 import subprocess
 import tempfile
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 try:
@@ -146,13 +147,108 @@ DIFF_SECRET_PATTERNS = [
     (re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}\b"), "Basic Auth Token"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "JWT Token"),
     (re.compile(r"(?i)(?:api_key|access_token|secret_key|private_token|private_key|password|passwd|secret|token)(?:_[a-z0-9_]+)?\s*[:=]\s*(?:['\"][^'\"\s]{12,}['\"]|(?!(?:self|cls|os|sys|arguments|params|kwargs)\.)(?![A-Za-z_][A-Za-z0-9_.]*\s*\()[A-Za-z0-9_\-+/=!@#$%^&*.]{16,})"), "Generic API Token Assignment"),
+    (re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|redis(?:s)?|mongodb(?:\+srv)?|amqp(?:s)?|mssql)://[^\s:@/]+:(?!\{|\$)[^\s@/]{6,}@"), "Database URL with credentials"),
 ]
+
+_CLIENT_EXEC_PREFIX_RE = re.compile(
+    r"""^(?P<prefix>(?:"[^"]*client-exec(?:\.py)?"|'[^']*client-exec(?:\.py)?'|\S*client-exec(?:\.py)?)\s+)"""
+)
+
+
+def client_exec_wrapper_prefix(command: str) -> str:
+    """Leading ``client-exec`` wrapper invocation (with trailing space), if any.
+
+    Hook installers rewrite the command after the wrapper; they must keep the
+    wrapper because it injects the protected memory environment for the hook.
+    """
+    match = _CLIENT_EXEC_PREFIX_RE.match(str(command or "").strip())
+    return match.group("prefix") if match else ""
+
 
 _DUMMY_SECRET_MARKERS = (
     "example", "placeholder", "your_", "dummy", "test_", "sample",
     "replace", "changeme", "${", "fake",
     "marker", "mock", "fixture", "redacted", "secret_user", "token_type",
 )
+
+
+def scan_text_for_secret(added_content: str) -> Optional[Tuple[str, str]]:
+    """Match one added line against the secret patterns, returning ``(name, redacted)``.
+
+    The ``dummy_markers`` allowlist is applied only to the *matched value*, never to
+    the whole line: a live credential next to a ``# sample`` comment must still be
+    reported. A genuine placeholder (``api_key = "your_example_key_here"``) is still
+    skipped because the marker sits inside the value itself.
+    """
+    for pat, name in DIFF_SECRET_PATTERNS:
+        m = pat.search(added_content)
+        if not m:
+            continue
+        if name == "Generic API Token Assignment":
+            matched = m.group(0)
+            sep_m = re.search(r"[:=]", matched)
+            rhs_raw = matched[sep_m.end():] if sep_m else matched
+            rhs_raw = rhs_raw.strip()
+            is_quoted = (
+                (len(rhs_raw) >= 2 and rhs_raw[0] == '"' and rhs_raw[-1] == '"')
+                or (len(rhs_raw) >= 2 and rhs_raw[0] == "'" and rhs_raw[-1] == "'")
+            )
+            value_part = rhs_raw[1:-1].strip() if is_quoted else rhs_raw
+            if not is_quoted and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", value_part):
+                continue
+            if (
+                re.fullmatch(r"[A-Z][A-Z0-9_]+", value_part)
+                or value_part.startswith(("/", "./", "../", "~/"))
+                or re.fullmatch(r"[A-Za-z_]+", value_part)
+                or any(d in value_part.lower() for d in _DUMMY_SECRET_MARKERS)
+            ):
+                continue
+        snippet = m.group(0)
+        redacted = snippet[:2] + "***" + f"(len={len(snippet)})" if len(snippet) > 8 else "[REDACTED]"
+        return (name, redacted)
+    return None
+
+
+def text_contains_secret(text: str) -> bool:
+    """True when any line of ``text`` matches the secret patterns."""
+    for line in text.split("\n"):
+        if scan_text_for_secret(line.rstrip("\r")):
+            return True
+    return False
+
+
+def parse_diff_added_lines(diff_text: str) -> Dict[str, List[str]]:
+    """Map paths to added lines from a unified diff (use with ``--no-renames``)."""
+    added: Dict[str, List[str]] = {}
+    current: Optional[str] = None
+    in_hunk = False
+    for raw in diff_text.split("\n"):
+        line = raw.rstrip("\r")
+        if line.startswith("diff --git "):
+            current = None
+            in_hunk = False
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            header = line[4:].strip().strip('"')
+            if header.startswith("b/"):
+                header = header[2:]
+            current = None if header == "/dev/null" else header
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if in_hunk and line.startswith("+") and current:
+            added.setdefault(current, []).append(line[1:])
+    return added
+
+
+def diff_secret_paths(diff_text: str) -> List[str]:
+    """Paths whose added lines in a unified diff match a secret pattern."""
+    paths: List[str] = []
+    for path, lines in parse_diff_added_lines(diff_text).items():
+        if any(scan_text_for_secret(line) for line in lines):
+            paths.append(path)
+    return paths
 
 _FALLBACK_TOOL_ALIASES = {
     "claude-code": "claude",
@@ -2859,6 +2955,12 @@ class Store:
         verifications: Optional[List[str]] = None,
         risks: Optional[List[str]] = None,
         rollback: Optional[str] = None,
+        why: Optional[str] = None,
+        problem: Optional[str] = None,
+        cause: Optional[str] = None,
+        solution: Optional[str] = None,
+        tradeoff: Optional[str] = None,
+        compat: Optional[str] = None,
     ) -> Dict[str, Any]:
         project = self.project_root(project)
         event = self._transition(project, tool, session_id, {"kind": "finish", "summary": summary, "git": self.git_facts(project), "issues": issues or []})
@@ -2869,6 +2971,9 @@ class Store:
                     root_causes=root_causes, release_notes=release_notes, file_notes=file_notes,
                     no_squash=no_squash, squash=squash,
                     verifications=verifications, risks=risks, rollback=rollback,
+                    why=why, problem=problem, cause=cause, solution=solution,
+                    tradeoff=tradeoff, compat=compat,
+                    allow_placeholders=False,
                 )
                 event["git_sync"] = sync_result
             except Exception as exc:
@@ -3195,8 +3300,39 @@ class Store:
         )
         if rev_res.returncode != 0:
             return []
+        refs_by_sha: Dict[str, List[str]] = {}
+        refs_res = subprocess.run(
+            [
+                "git", "-C", str(project), "for-each-ref",
+                "--format=%(objectname)%09%(refname)",
+                self.CHECKPOINT_REF_PREFIX, self.PRE_TURN_REF_PREFIX, self.UNDO_REF_PREFIX,
+            ],
+            capture_output=True, text=True, env=git_env, timeout=timeout,
+        )
+        if refs_res.returncode == 0:
+            for line in refs_res.stdout.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) == 2:
+                    refs_by_sha.setdefault(parts[0].strip(), []).append(parts[1].strip())
+
+        def _pick_ref(sha: str, is_latest: bool) -> str:
+            refs = refs_by_sha.get(sha, [])
+            unique_ckpt = sorted(
+                r for r in refs
+                if r.startswith(self.CHECKPOINT_REF_PREFIX + "/") and not r.endswith("/latest")
+            )
+            if unique_ckpt:
+                return unique_ckpt[0]
+            if is_latest and latest_ref in refs:
+                return latest_ref
+            others = sorted(r for r in refs if not r.endswith("/latest"))
+            if others:
+                return others[0]
+            return ""
+
         chain: List[Dict[str, Any]] = []
-        for sha in [x.strip() for x in rev_res.stdout.splitlines() if x.strip()]:
+        rev_shas = [x.strip() for x in rev_res.stdout.splitlines() if x.strip()]
+        for sha in rev_shas:
             cmeta = self._read_commit_meta(project, sha, git_env, timeout=timeout)
             if not cmeta:
                 continue
@@ -3204,6 +3340,7 @@ class Store:
             subj = cmeta["subject"]
             clean_subj = subj[len("baton checkpoint: "):].strip() if subj.startswith("baton checkpoint: ") else subj
             chain.append({
+                "ref": _pick_ref(cmeta["sha"], is_latest=(cmeta["sha"] == latest_sha)),
                 "sha": cmeta["sha"],
                 "tree": cmeta["tree"],
                 "subject": subj,
@@ -5454,6 +5591,31 @@ class Store:
         if session_context_script.exists():
             desired["SessionStart"] = f'"{session_context_script}" codex'
 
+        # Keep the memory-service client wrapper if the installed entries run
+        # under it; replacing the command naively would drop the protected
+        # BATON_MEMORY_* environment for every hook.
+        wrapper = ""
+        for entries in hooks_map.values():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                hooks_list = entry.get("hooks")
+                if not isinstance(hooks_list, list):
+                    continue
+                for h in hooks_list:
+                    if isinstance(h, dict):
+                        wrapper = client_exec_wrapper_prefix(str(h.get("command", "")))
+                        if wrapper:
+                            break
+                if wrapper:
+                    break
+            if wrapper:
+                break
+        if wrapper:
+            desired = {event: wrapper + command for event, command in desired.items()}
+
         def _is_baton_entry(entry: Any) -> bool:
             if not isinstance(entry, dict):
                 return False
@@ -6088,6 +6250,8 @@ class Store:
         canonical: Dict[str, Optional[str]],
         timeout: int = 15,
     ) -> Tuple[Dict[str, Any], bool, bool]:
+        req_exec = {name: flag for name, flag in Store.GIT_HOOK_SPECS}
+
         def _file_state(target: pathlib.Path, name: str) -> str:
             want = canonical.get(name)
             if want is None:
@@ -6098,7 +6262,13 @@ class Store:
                 got = hashlib.sha256(target.read_bytes()).hexdigest()
             except OSError:
                 return "missing"
-            return "ok" if got == want else "drift"
+            if got != want:
+                return "drift"
+            # Git silently skips a hook without the execute bit; mode drift is
+            # drift even when the content matches the canonical hook.
+            if req_exec.get(name, False) and target.is_file() and not os.access(target, os.X_OK):
+                return "drift"
+            return "ok"
 
         def _run_git(*args: str) -> subprocess.CompletedProcess:
             return subprocess.run(
@@ -6190,9 +6360,9 @@ class Store:
         missing = [k for k, v in files.items() if v == "missing"]
         hooks_dir = row.get("hooks_dir") or ""
         fix_cmd = (
-            f"baton install-hooks --git --hooks-dir {hooks_dir} --force"
+            f"baton install-hooks --git --hooks-dir {shlex.quote(hooks_dir)}"
             if row.get("hooks_source") not in ("", "default") and hooks_dir
-            else f"baton install-hooks --git --project {project} --force"
+            else f"baton install-hooks --git --project {shlex.quote(str(project))}"
         )
         if state == "stale-git-dir":
             msg = f"git hooks check skipped ({row.get('reason', 'stale git dir')})"
@@ -6476,6 +6646,38 @@ class Store:
                 i += 1
         return records
 
+    def _unstage_staged_paths(
+        self,
+        project: pathlib.Path,
+        env: Dict[str, str],
+        paths: List[str],
+        timeout: int = 15,
+        *,
+        base_rev: Optional[str] = None,
+    ) -> None:
+        """Remove staged changes to paths from the index without touching the worktree.
+
+        Normal commits restore HEAD content when tracked (``git reset HEAD``).
+        Amend diffs against ``base_rev`` (HEAD~1 or the empty tree), so resetting
+        to HEAD would leave a sensitive path introduced in the amended commit in
+        place.  Resetting to ``base_rev`` restores the parent version when the
+        path existed there and removes it from the index otherwise.
+        """
+        unique = list(dict.fromkeys(path for path in paths if path))
+        if not unique:
+            return
+        target = base_rev or "HEAD"
+        res = subprocess.run(
+            ["git", "-C", str(project), "reset", target, "--", *unique],
+            capture_output=True, env=env, timeout=timeout,
+        )
+        if res.returncode != 0:
+            for path in unique:
+                subprocess.run(
+                    ["git", "-C", str(project), "rm", "--cached", "-f", "--ignore-unmatch", "--", path],
+                    capture_output=True, env=env, timeout=timeout,
+                )
+
     def filter_staged_sensitive_files(
         self,
         project: pathlib.Path,
@@ -6487,52 +6689,26 @@ class Store:
     ) -> List[str]:
         unstaged: List[str] = []
         for _status, paths in self._staged_path_records(project, env, timeout=timeout, base_rev=base_rev, pathspecs=pathspecs):
-            for path in paths:
-                if any(w.search(path) for w in SENSITIVE_WHITELIST_PATTERNS):
-                    continue
-                if any(p.search(path) for p in SENSITIVE_FILE_PATTERNS):
-                    res = subprocess.run(["git", "-C", str(project), "reset", "HEAD", "--", path], capture_output=True, env=env, timeout=timeout)
-                    if res.returncode != 0:
-                        subprocess.run(["git", "-C", str(project), "rm", "--cached", "-f", "--", path], capture_output=True, env=env, timeout=timeout)
-                    if path not in unstaged:
-                        unstaged.append(path)
+            sensitive = [
+                path for path in paths
+                if not any(w.search(path) for w in SENSITIVE_WHITELIST_PATTERNS)
+                and any(p.search(path) for p in SENSITIVE_FILE_PATTERNS)
+            ]
+            if not sensitive:
+                continue
+            # A rename/copy stages both sides (old deletion + new addition), so
+            # resetting only the sensitive source would leave the same content
+            # staged under an innocuous destination name.  Unstage the whole
+            # record atomically and report every sensitive path found.
+            self._unstage_staged_paths(project, env, paths, timeout=timeout, base_rev=base_rev)
+            for path in sensitive:
+                if path not in unstaged:
+                    unstaged.append(path)
         return unstaged
 
     def _scan_text_for_secret(self, added_content: str) -> Optional[Tuple[str, str]]:
-        """Match one added line against the secret patterns, returning `(name, redacted)`.
-
-        The `dummy_markers` allowlist is applied only to the *matched value*, never to
-        the whole line: a live credential next to a `# sample` comment must still be
-        reported. A genuine placeholder (`api_key = "your_example_key_here"`) is still
-        skipped because the marker sits inside the value itself.
-        """
-        for pat, name in DIFF_SECRET_PATTERNS:
-            m = pat.search(added_content)
-            if not m:
-                continue
-            if name == "Generic API Token Assignment":
-                matched = m.group(0)
-                sep_m = re.search(r"[:=]", matched)
-                rhs_raw = matched[sep_m.end():] if sep_m else matched
-                rhs_raw = rhs_raw.strip()
-                is_quoted = (
-                    (len(rhs_raw) >= 2 and rhs_raw[0] == '"' and rhs_raw[-1] == '"')
-                    or (len(rhs_raw) >= 2 and rhs_raw[0] == "'" and rhs_raw[-1] == "'")
-                )
-                value_part = rhs_raw[1:-1].strip() if is_quoted else rhs_raw
-                if not is_quoted and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", value_part):
-                    continue
-                if (
-                    re.fullmatch(r"[A-Z][A-Z0-9_]+", value_part)
-                    or value_part.startswith(("/", "./", "../", "~/"))
-                    or re.fullmatch(r"[A-Za-z_]+", value_part)
-                    or any(d in value_part.lower() for d in _DUMMY_SECRET_MARKERS)
-                ):
-                    continue
-            snippet = m.group(0)
-            redacted = snippet[:2] + "***" + f"(len={len(snippet)})" if len(snippet) > 8 else "[REDACTED]"
-            return (name, redacted)
-        return None
+        """Match one added line against the secret patterns, returning `(name, redacted)`."""
+        return scan_text_for_secret(added_content)
 
     def _staged_blobs_missing_from_diff(
         self,
@@ -6561,9 +6737,9 @@ class Store:
         }
         # `+++ b/<path>` covers the added side; deletions show `+++ /dev/null`.
         binary_or_hidden: List[str] = []
-        for status, paths in records:
-            if status[:1] in ("R", "C"):
-                continue
+        for _status, paths in records:
+            # Rename/copy destinations can carry new content invisible to the
+            # text diff (binary or `-diff`); scan their staged blobs too.
             dest = paths[-1]
             if dest in covered:
                 continue
@@ -6893,7 +7069,10 @@ class Store:
         if file_notes_merged:
             merged["file_notes"] = file_notes_merged
 
-        for scalar_key in ("tier", "commit_type", "summary", "why", "compat", "rollback"):
+        for scalar_key in (
+            "tier", "commit_type", "summary", "why", "compat", "rollback",
+            "problem", "cause", "solution", "tradeoff", "root_causes",
+        ):
             for item in reversed(items):
                 val = item.get(scalar_key)
                 if val:
@@ -7237,19 +7416,26 @@ class Store:
         chain = self._active_ref_chain(project, branch, head_sha, git_env, timeout=10)
         cp_refs = [c.get("ref") or c.get("sha") for c in chain if c.get("ref") or c.get("sha")]
         cp_reasons = [str(c.get("summary") or "").strip() for c in chain if str(c.get("summary") or "").strip()]
-        recent_resolved = [
-            f"{i.get('id')}: {i.get('text')}"
-            for i in (st.get("recently_resolved") or [])[:5]
-            if isinstance(i, dict)
-        ]
+        open_issues = [i for i in (st.get("open_issues") or []) if isinstance(i, dict)]
+        open_issue_notes = []
+        for issue in open_issues:
+            issue_id = str(issue.get("id") or "").strip()
+            issue_text = str(issue.get("text") or "").strip()
+            if issue_text:
+                open_issue_notes.append(f"{issue_id}: {issue_text}" if issue_id else issue_text)
+        why_parts = list(dict.fromkeys(lease_summaries + cp_reasons[-2:]))
+        if open_issue_notes:
+            why_parts.append("未解决问题：" + "；".join(open_issue_notes[:5]))
+        summary_hint = lease_summaries[-1] if lease_summaries else (
+            cp_reasons[-1] if cp_reasons else (open_issue_notes[0] if open_issue_notes else None)
+        )
         return {
-            "summary_hint": lease_summaries[-1] if lease_summaries else (cp_reasons[-1] if cp_reasons else None),
-            "why_hint": "；".join(dict.fromkeys(lease_summaries + cp_reasons[-2:])) if (lease_summaries or cp_reasons) else None,
+            "summary_hint": summary_hint,
+            "why_hint": "；".join(why_parts) if why_parts else None,
             "lease_ids": lease_ids,
             "lease_files": lease_files,
             "checkpoints": cp_refs,
-            "open_issues": st.get("open_issues") or [],
-            "recently_resolved": recent_resolved,
+            "open_issues": open_issues,
         }
 
     def _consume_active_checkpoints_after_commit(
@@ -7605,6 +7791,18 @@ class Store:
             }
             if why and why.strip():
                 note_payload["why"] = why.strip()
+            if problem and problem.strip():
+                note_payload["problem"] = problem.strip()
+            if cause and cause.strip():
+                note_payload["cause"] = cause.strip()
+            if solution and solution.strip():
+                note_payload["solution"] = solution.strip()
+            if tradeoff and tradeoff.strip():
+                note_payload["tradeoff"] = tradeoff.strip()
+            if root_causes:
+                rc_clean = [dict(x) for x in root_causes if isinstance(x, dict)]
+                if rc_clean:
+                    note_payload["root_causes"] = rc_clean
             if eff_verifications:
                 note_payload["verifications"] = [v for v in eff_verifications if v.strip()]
             if eff_release_notes:
@@ -7613,6 +7811,8 @@ class Store:
                 note_payload["file_notes"] = dict(file_notes)
             if eff_risks:
                 note_payload["risks"] = eff_risks
+            if eff_compat and eff_compat.strip():
+                note_payload["compat"] = eff_compat.strip()
             if rollback and rollback.strip():
                 note_payload["rollback"] = rollback.strip()
             if issues:
@@ -7623,9 +7823,15 @@ class Store:
                 note_payload["lease_ids"] = ctx["lease_ids"]
             note_written = self._write_baton_note(project, commit_full, note_payload, timeout=timeout)
 
-            remaining_dirty, rem_cp_ref = self._finalize_post_commit_checkpoints(
-                project, branch, tool, git_env, timeout,
-            )
+            if use_only_mode:
+                # Match _git_sync_staged: a targeted --only commit leaves the
+                # rest of the staged work under its original safety checkpoints.
+                remaining_dirty = self._uncommitted_dirty_paths(project, git_env, timeout=timeout)
+                rem_cp_ref = ""
+            else:
+                remaining_dirty, rem_cp_ref = self._finalize_post_commit_checkpoints(
+                    project, branch, tool, git_env, timeout,
+                )
 
             self.append_project_event(project, {
                 "schema": 2,
@@ -7689,6 +7895,7 @@ class Store:
         lease_id: Optional[str] = None,
         stage_all: bool = False,
         dry_run: bool = False,
+        from_context: bool = False,
         strict_hooks: bool = False,
         allow_placeholders: bool = False,
         timeout: int = 30,
@@ -7704,6 +7911,14 @@ class Store:
         self.write_project_view(project)
         status = self.project_status(project)
         git_env = self._git_env()
+        ctx: Dict[str, Any] = {}
+        if from_context or lease_id:
+            ctx = self._collect_commit_context(project, lease_id=lease_id, status=status)
+            if from_context:
+                if not summary:
+                    summary = ctx.get("summary_hint")
+                if not why:
+                    why = ctx.get("why_hint")
         has_head, head_sha, branch = self._head_and_branch(project, git_env, timeout=timeout)
         if not has_head or not head_sha:
             raise ValueError("cannot amend: repository has no commits yet")
@@ -7783,6 +7998,11 @@ class Store:
             merged_rollback = rollback if rollback is not None else existing_note.get("rollback")
             merged_why = why if why is not None else existing_note.get("why")
             merged_issues = issues if issues is not None else existing_note.get("issues")
+            merged_problem = problem if problem is not None else existing_note.get("problem")
+            merged_cause = cause if cause is not None else existing_note.get("cause")
+            merged_solution = solution if solution is not None else existing_note.get("solution")
+            merged_tradeoff = tradeoff if tradeoff is not None else existing_note.get("tradeoff")
+            merged_root_causes = root_causes if root_causes is not None else existing_note.get("root_causes")
 
             if has_overrides or existing_note:
                 first_existing = existing_msg.splitlines()[0] if existing_msg else "Update project state"
@@ -7815,7 +8035,7 @@ class Store:
                     req_tier,
                     default_tier="auto",
                     has_full_args=any([
-                        root_causes, problem, cause, solution, tradeoff,
+                        merged_root_causes, merged_problem, merged_cause, merged_solution, merged_tradeoff,
                         merged_release_notes, merged_compat, merged_risks, merged_rollback,
                     ]),
                 )
@@ -7824,10 +8044,10 @@ class Store:
                 if eff_tier_pre == "full":
                     eff_risks_val, eff_compat_val = self._validate_full_tier_fields(
                         why=merged_why,
-                        root_causes=root_causes,
-                        problem=problem,
-                        cause=cause,
-                        solution=solution,
+                        root_causes=merged_root_causes,
+                        problem=merged_problem,
+                        cause=merged_cause,
+                        solution=merged_solution,
                         release_notes=merged_release_notes,
                         verifications=merged_verifications,
                         risks=eff_risks_val,
@@ -7843,11 +8063,11 @@ class Store:
                     requested_tier=req_tier,
                     default_tier="auto",
                     why=merged_why,
-                    problem=problem,
-                    cause=cause,
-                    solution=solution,
-                    tradeoff=tradeoff,
-                    root_causes=root_causes,
+                    problem=merged_problem,
+                    cause=merged_cause,
+                    solution=merged_solution,
+                    tradeoff=merged_tradeoff,
+                    root_causes=merged_root_causes,
                     release_notes=merged_release_notes,
                     file_notes=merged_file_notes or None,
                     verifications=merged_verifications,
@@ -7919,6 +8139,11 @@ class Store:
                     "commit_type": resolved_type,
                     "summary": eff_summary,
                     "why": merged_why,
+                    "problem": merged_problem,
+                    "cause": merged_cause,
+                    "solution": merged_solution,
+                    "tradeoff": merged_tradeoff,
+                    "root_causes": merged_root_causes,
                     "files": committed_files,
                     "file_notes": merged_file_notes or None,
                     "verifications": merged_verifications,
@@ -7927,6 +8152,8 @@ class Store:
                     "compat": merged_compat,
                     "rollback": merged_rollback,
                     "issues": merged_issues,
+                    "checkpoints": ctx.get("checkpoints") if ctx else None,
+                    "lease_ids": ctx.get("lease_ids") if ctx else None,
                     "superseded_commits": [head_sha],
                     "recorded_at": now_utc(),
                 },
@@ -8335,21 +8562,6 @@ class Store:
 
         if has_staged_changes:
             change_info = self._extract_git_changes(project, git_env, timeout=timeout, pathspecs=active_pathspecs)
-            merged_root_causes = self._build_root_causes_from_args(
-                (summary or "").strip() or "Update project state",
-                root_causes=root_causes,
-                problem=problem,
-                cause=cause,
-                solution=solution,
-                tradeoff=tradeoff,
-                why=None,  # Keep git_sync backwards compat when neither root_causes nor structured args provided
-            )
-            if not merged_root_causes and why and tier in ("compact", "auto", "1"):
-                merged_root_causes = self._build_root_causes_from_args(
-                    (summary or "").strip() or "Update project state",
-                    why=why,
-                )
-
             summary_text = (summary or "").strip() or "Update project state"
             pre_type = self._infer_commit_type(
                 summary_text,
@@ -8370,7 +8582,7 @@ class Store:
                 try:
                     eff_risks, eff_compat = self._validate_full_tier_fields(
                         why=why,
-                        root_causes=merged_root_causes,
+                        root_causes=root_causes,
                         problem=problem,
                         cause=cause,
                         solution=solution,
@@ -8399,7 +8611,7 @@ class Store:
                 cause=cause,
                 solution=solution,
                 tradeoff=tradeoff,
-                root_causes=merged_root_causes,
+                root_causes=root_causes,
                 release_notes=release_notes,
                 file_notes=file_notes,
                 verifications=verifications,
@@ -8446,6 +8658,18 @@ class Store:
                 }
                 if why and why.strip():
                     current_note["why"] = why.strip()
+                if problem and problem.strip():
+                    current_note["problem"] = problem.strip()
+                if cause and cause.strip():
+                    current_note["cause"] = cause.strip()
+                if solution and solution.strip():
+                    current_note["solution"] = solution.strip()
+                if tradeoff and tradeoff.strip():
+                    current_note["tradeoff"] = tradeoff.strip()
+                if root_causes:
+                    rc_clean = [dict(x) for x in root_causes if isinstance(x, dict)]
+                    if rc_clean:
+                        current_note["root_causes"] = rc_clean
                 if verifications:
                     current_note["verifications"] = [v for v in verifications if v and v.strip()]
                 if release_notes:
@@ -8454,6 +8678,8 @@ class Store:
                     current_note["file_notes"] = dict(file_notes)
                 if risks:
                     current_note["risks"] = [r for r in risks if r and r.strip()]
+                if eff_compat and eff_compat.strip():
+                    current_note["compat"] = eff_compat.strip()
                 if rollback and rollback.strip():
                     current_note["rollback"] = rollback.strip()
                 if issues:

@@ -282,6 +282,60 @@ class SwapRecoveryTest(unittest.TestCase):
             self.assertIsNone(auto.recover_interrupted_swap())
             self.assertTrue((m0 / "hindsight-venv").is_dir())
 
+    def test_crash_before_rename_keeps_healthy_venv_with_stale_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            m0 = pathlib.Path(tmp)
+            venv = m0 / "hindsight-venv"
+            venv.mkdir()
+            (venv / "good").write_text("healthy")
+            # A completed earlier upgrade left a stale backup behind while the
+            # new swap died right after writing its marker, before the rename.
+            stale = m0 / "hindsight-venv-prev-1.3.2"
+            stale.mkdir()
+            (stale / "good").write_text("stale")
+            intended = m0 / "hindsight-venv-prev-1.4.0"
+            self._patch(m0)
+            auto._write_swap_marker("1.5.0", intended)
+            auto.recover_interrupted_swap()
+            self.assertEqual((venv / "good").read_text(), "healthy")
+            self.assertFalse((m0 / "hindsight-venv.swap-in-progress").exists())
+            self.assertTrue(stale.is_dir())
+
+    def test_crash_after_rename_restores_named_backup_among_several(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            m0 = pathlib.Path(tmp)
+            stale = m0 / "hindsight-venv-prev-1.3.2"
+            stale.mkdir()
+            (stale / "good").write_text("stale")
+            previous = m0 / "hindsight-venv-prev-1.4.0"
+            previous.mkdir()
+            (previous / "good").write_text("real")
+            partial = m0 / "hindsight-venv"
+            partial.mkdir()
+            (partial / "good").write_text("truncated")
+            self._patch(m0)
+            auto._write_swap_marker("1.5.0", previous)
+            self.assertIsNotNone(auto.recover_interrupted_swap())
+            self.assertEqual((m0 / "hindsight-venv" / "good").read_text(), "real")
+            self.assertTrue(stale.is_dir())
+            self.assertFalse((m0 / "hindsight-venv.swap-in-progress").exists())
+            self.assertIsNone(auto.recover_interrupted_swap())
+
+    def test_previous_venvs_sort_by_semver_and_prune_keeps_newest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            m0 = pathlib.Path(tmp)
+            for version in ("1.9.0", "1.10.0", "1.8.0"):
+                (m0 / f"hindsight-venv-prev-{version}").mkdir()
+            self._patch(m0)
+            self.assertEqual([p.name for p in auto._previous_venvs()],
+                             ["hindsight-venv-prev-1.8.0",
+                              "hindsight-venv-prev-1.9.0",
+                              "hindsight-venv-prev-1.10.0"])
+            removed = auto.prune_previous(keep=1)
+            self.assertEqual(removed, ["hindsight-venv-prev-1.8.0",
+                                       "hindsight-venv-prev-1.9.0"])
+            self.assertTrue((m0 / "hindsight-venv-prev-1.10.0").is_dir())
+
 
 class RollbackVenvTest(unittest.TestCase):
     def test_rollback_venv_restores_the_previous_directory(self) -> None:
@@ -452,6 +506,39 @@ class LocalDriftTest(unittest.TestCase):
                 "runtime_source_files": [],
                 "migration_source_files": [],
                 "pyproject_sha256": "0" * 64,
+            }) + "\n", encoding="utf-8")
+            (base / "pyproject.toml").write_text('[project]\nname = "memory-service"\n', encoding="utf-8")
+            with mock.patch.object(auto, "ROOT", base), \
+                    mock.patch.object(auto, "SOURCE_LOCK", lock), \
+                    mock.patch.object(auto, "_source_files", return_value=[]):
+                drift = auto.local_drift()
+            self.assertIn("pyproject.toml", drift)
+
+    def test_missing_pyproject_hash_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            (base / "locks").mkdir()
+            lock = base / "locks" / "source-lock.json"
+            lock.write_text(json.dumps({
+                "runtime_source_files": [],
+                "migration_source_files": [],
+            }) + "\n", encoding="utf-8")
+            (base / "pyproject.toml").write_text('[project]\nname = "memory-service"\n', encoding="utf-8")
+            with mock.patch.object(auto, "ROOT", base), \
+                    mock.patch.object(auto, "SOURCE_LOCK", lock), \
+                    mock.patch.object(auto, "_source_files", return_value=[]):
+                drift = auto.local_drift()
+            self.assertIn("pyproject.toml", drift)
+
+    def test_empty_pyproject_hash_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            (base / "locks").mkdir()
+            lock = base / "locks" / "source-lock.json"
+            lock.write_text(json.dumps({
+                "runtime_source_files": [],
+                "migration_source_files": [],
+                "pyproject_sha256": "",
             }) + "\n", encoding="utf-8")
             (base / "pyproject.toml").write_text('[project]\nname = "memory-service"\n', encoding="utf-8")
             with mock.patch.object(auto, "ROOT", base), \

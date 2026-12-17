@@ -27,10 +27,18 @@ def baton_root() -> pathlib.Path | None:
     # Merged layout: this tree is <baton>/memory-service.
     if _looks_like_baton(REPO.parent):
         return REPO.parent
-    # Standalone layout: <infra>/memory-service next to <infra>/agent-baton.
+    # Standalone layout: <infra>/memory-service next to <infra>/agent-baton
+    # (or a renamed checkout with the same content markers).
     sibling = REPO.parent / "agent-baton"
     if _looks_like_baton(sibling):
         return sibling
+    try:
+        children = sorted(REPO.parent.iterdir())
+    except OSError:
+        children = []
+    for child in children:
+        if child != REPO and _looks_like_baton(child):
+            return child
     for parent in REPO.parents:
         if _looks_like_baton(parent):
             return parent

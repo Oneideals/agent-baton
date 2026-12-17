@@ -168,7 +168,9 @@ class AgentContextTests(unittest.TestCase):
         for tool in ["claude", "pi", "omp"]:
             rules = context.instructions(tool)
             self.assertIn("remember --tool " + tool, rules)
-            self.assertIn("--source-session", rules)
+            self.assertIn("--private", rules)
+            self.assertNotIn("--source-session '<", rules)
+            self.assertIn("旧字段 --source-session", rules)
             self.assertIn("项目事实必须传当前项目", rules)
             self.assertIn("模型回写关闭", rules)
             self.assertIn("没有稳定事实就不记", rules)

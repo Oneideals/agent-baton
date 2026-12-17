@@ -82,8 +82,13 @@ def _locate_memory_service() -> pathlib.Path:
     here = pathlib.Path(__file__).resolve()
     candidates.extend(here.parents)
     for candidate in candidates:
-        if (candidate / "clients" / "memory_client.py").is_file():
-            return candidate
+        # The merged monorepo keeps the service inside the baton checkout
+        # (<baton>/memory-service); the standalone layout is either the
+        # candidate itself or a sibling <infra>/memory-service seen from a
+        # parent candidate (<infra>).
+        for root in (candidate, candidate / "memory-service"):
+            if (root / "clients" / "memory_client.py").is_file():
+                return root
     raise MemoryPortUnavailable("memory service client is not configured (set BATON_MEMORY_SERVICE_ROOT)")
 
 
@@ -133,9 +138,14 @@ class MemoryPort:
         self.tenant_id = os.environ.get("BATON_MEMORY_TENANT") or "local"
         self.global_scope_id = os.environ.get("BATON_MEMORY_GLOBAL_SCOPE") or "global"
         raw_scopes = os.environ.get("BATON_MEMORY_SCOPES")
-        self.allowed_scope_ids = (
-            frozenset(part for part in raw_scopes.split(",") if part) if raw_scopes else None
-        )
+        if raw_scopes is None:
+            self.allowed_scope_ids = None
+        else:
+            # An empty variable is an explicit deny-all grant (token with
+            # scopes=[]), not an unrestricted identity.
+            self.allowed_scope_ids = frozenset(
+                part.strip() for part in raw_scopes.split(",") if part.strip()
+            )
         page_raw = os.environ.get("BATON_MEMORY_PAGE_SIZE")
         self.page_size = self._parse_page_size(page_raw)
         try:
@@ -716,6 +726,16 @@ class MemoryPort:
         for revision in history.get("revisions", []):
             if not isinstance(revision, dict):
                 continue
+            revision_visibility = revision.get("visibility")
+            if revision_visibility is None:
+                revision_visibility = (target_projection or {}).get("visibility")
+            revision_private = revision_visibility == "private"
+            # Privacy tightening applies to history too: a default why() that
+            # did not opt into private memories must not surface private
+            # historical revisions merely because the current revision was
+            # later republished as public.
+            if revision_private and not include_private:
+                continue
             item_status = revision.get("status", "")
             chain.append({
                 "kind": "memory",
@@ -726,10 +746,10 @@ class MemoryPort:
                 "ts": revision.get("occurred_start") or revision.get("recorded_at"),
                 "tool": "memory-service",
                 "summary": revision.get("text", ""),
-                "category": (target_projection or {}).get("category"),
+                "category": revision.get("category") or (target_projection or {}).get("category"),
                 "memory_status": item_status,
                 "verified": False,
-                "private": bool((target_projection or {}).get("visibility") == "private"),
+                "private": revision_private,
                 "files": [],
                 "project": str(project.resolve()) if project is not None else None,
                 "source_id": revision.get("source_id"),
@@ -799,6 +819,22 @@ class MemoryPort:
             if expected != projection.get("revision"):
                 raise MemoryPortConflict("memory revision conflict", code="revision_conflict", status_code=409,
                                          body={"current_revision": projection.get("revision")})
+            # Public -> private tightening must happen before the new text is
+            # committed: revise copies the previous revision visibility, so
+            # revising first would briefly commit/index the secret publicly and
+            # leave it public if the follow-up visibility call failed.
+            if private and projection.get("visibility") != "private":
+                vis_response = self._call(
+                    lambda: self.client.set_visibility(
+                        memory_id,
+                        {"visibility": "private", "expected_revision": expected,
+                         "reason": (reason or "baton remember visibility")[:500]},
+                        idempotency_key=operation + "_vis",
+                    ),
+                    operation=operation + "_vis",
+                )
+                vis_result = self._raise_for_response(vis_response, operation=operation + "_vis")
+                expected = vis_result.get("revision", expected + 1)
             revise_payload: Dict[str, Any] = {
                 "expected_revision": expected,
                 "text": text.strip(),
@@ -812,18 +848,6 @@ class MemoryPort:
             )
             result = self._raise_for_response(response, operation=operation)
             new_revision = result.get("revision")
-            if private != (projection.get("visibility") == "private"):
-                vis_response = self._call(
-                    lambda: self.client.set_visibility(
-                        memory_id,
-                        {"visibility": visibility, "expected_revision": new_revision,
-                         "reason": (reason or "baton remember visibility")[:500]},
-                        idempotency_key=operation + "_vis",
-                    ),
-                    operation=operation + "_vis",
-                )
-                vis_result = self._raise_for_response(vis_response, operation=operation + "_vis")
-                new_revision = vis_result.get("revision", new_revision)
             event = self._event_from_result(result, memory_id, scope_dict, project, tool, key, category,
                                             text, private, expires_at, source_session, confidence, operation,
                                             files or [], verified)

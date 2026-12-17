@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -10,6 +11,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -17,9 +20,144 @@ sys.path.insert(0, str(ROOT / "lib"))
 BATON = ROOT / "bin" / "baton"
 COMMIT_MSG = ROOT / "hooks" / "commit-msg"
 
+# Ephemeral loopback Memory Service env injected into isolated scenario envs.
+_MEMORY_ENV: dict = {}
+
+_SCRUB_PREFIXES = ("BATON_", "GIT_", "MEMORY_")
+_SCRUB_NAMES = frozenset()
+
+
+def _sanitized_base_env(env) -> dict:
+    """Drop inherited Baton, Git and memory-service configuration."""
+    return {
+        key: value for key, value in env.items()
+        if not key.startswith(_SCRUB_PREFIXES) and key not in _SCRUB_NAMES
+    }
+
+
+def _isolated_git_env() -> dict:
+    env = _sanitized_base_env(os.environ)
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    return env
+
+
+def _memory_service_root():
+    """Locate the in-repo memory-service checkout (merged or standalone layout)."""
+    candidates = [
+        ROOT / "memory-service",
+        ROOT.parent / "memory-service",
+    ]
+    explicit = os.environ.get("BATON_MEMORY_SERVICE_ROOT")
+    if explicit:
+        candidates.append(pathlib.Path(explicit).expanduser())
+    for candidate in candidates:
+        try:
+            if (candidate / "clients" / "memory_client.py").is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+@contextlib.contextmanager
+def _ephemeral_memory_service():
+    """Start a throwaway loopback Memory API v1 for the recall scenario."""
+    root = _memory_service_root()
+    if root is None:
+        yield {}
+        return
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        from service.api.app import TokenRegistry
+        from service.api.server import build_server
+        from service.api import server as server_module
+    except Exception:
+        yield {}
+        return
+
+    tmp = tempfile.TemporaryDirectory(prefix="baton-eval-memory-")
+    server = None
+    thread = None
+    original_sys = None
+    sink = None
+    try:
+        try:
+            home = pathlib.Path(tmp.name) / "home"
+            home.mkdir()
+            token = "e" * 32
+            token_path = pathlib.Path(tmp.name) / "tokens.json"
+            token_path.write_text(
+                json.dumps(
+                    {
+                        "tokens": [
+                            {
+                                "token": token,
+                                "tenant_id": "local",
+                                "can_read_private": True,
+                                "actor": "baton-eval",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(token_path, 0o600)
+            server = build_server(
+                home, TokenRegistry.from_file(token_path), host="127.0.0.1", port=0
+            )
+            original_sys = server_module.sys
+            sink = open(pathlib.Path(tmp.name) / "service.log", "w", encoding="utf-8")
+            server_module.sys = types.SimpleNamespace(stderr=sink)
+            thread = threading.Thread(
+                target=lambda: server.serve_forever(poll_interval=0.01), daemon=True
+            )
+            thread.start()
+            host, port = server.server_address[:2]
+            memory_env = {
+                "BATON_MEMORY_BACKEND": "service",
+                "BATON_MEMORY_URL": f"http://{host}:{port}",
+                "BATON_MEMORY_TOKEN": token,
+                "BATON_MEMORY_TENANT": "local",
+                "BATON_MEMORY_SERVICE_ROOT": str(root),
+            }
+        except Exception:
+            yield {}
+            return
+        yield memory_env
+    finally:
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        if thread is not None:
+            try:
+                thread.join(timeout=5)
+            except Exception:
+                pass
+        if server is not None and getattr(server, "service", None) is not None:
+            try:
+                server.service.close()
+            except Exception:
+                pass
+        if original_sys is not None:
+            server_module.sys = original_sys
+        if sink is not None:
+            try:
+                sink.close()
+            except Exception:
+                pass
+        tmp.cleanup()
+
 
 def git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, env=_isolated_git_env(),
+    )
 
 
 def cli(repo: pathlib.Path, env, *args: str) -> subprocess.CompletedProcess:
@@ -38,8 +176,8 @@ def make_repo(base: pathlib.Path) -> pathlib.Path:
 def isolated_env(base: pathlib.Path, env) -> dict:
     xdg = base / ".xdg"
     xdg.mkdir(parents=True, exist_ok=True)
-    return dict(
-        env,
+    isolated = dict(
+        _sanitized_base_env(env),
         HOME=str(base),
         AGENT_BATON_HOME=str(base / ".agent-baton"),
         GIT_CONFIG_GLOBAL=os.devnull,
@@ -55,6 +193,8 @@ def isolated_env(base: pathlib.Path, env) -> dict:
         PI_HOME=str(base / "iso_pi"),
         OMP_HOME=str(base / "iso_omp"),
     )
+    isolated.update(_MEMORY_ENV)
+    return isolated
 
 
 def scenario_conflict(root: pathlib.Path, env) -> bool:
@@ -141,9 +281,12 @@ def scenario_five_section(root: pathlib.Path, env) -> bool:
         git(repo, "init", "-q")
         message = pathlib.Path(tmp) / "bad-msg"
         message.write_text("bad commit\n")
+        hook_env = _sanitized_base_env(
+            {key: value for key, value in env.items() if key != "BATON_TEST"}
+        )
         bad = subprocess.run(
             [str(COMMIT_MSG), str(message)],
-            capture_output=True, text=True, env={key: value for key, value in env.items() if key != "BATON_TEST"},
+            capture_output=True, text=True, env=hook_env,
         )
         return bad.returncode != 0 and "5段式" in bad.stdout + bad.stderr
 
@@ -343,21 +486,25 @@ SCENARIOS = {
 
 
 def main() -> int:
+    global _MEMORY_ENV
     parser = argparse.ArgumentParser(prog="baton-eval")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--only", help="run one scenario by name")
     args = parser.parse_args()
     names = [args.only] if args.only else list(SCENARIOS)
     results = []
-    for name in names:
-        runner = SCENARIOS.get(name)
-        try:
-            passed = bool(runner and runner(ROOT, dict(os.environ, BATON_TEST="1")))
-            error = None if passed else ("unknown scenario" if runner is None else "scenario failed")
-        except Exception as exc:
-            passed = False
-            error = str(exc)
-        results.append({"name": name, "passed": passed, "error": error})
+    with _ephemeral_memory_service() as memory_env:
+        _MEMORY_ENV = memory_env
+        for name in names:
+            runner = SCENARIOS.get(name)
+            try:
+                passed = bool(runner and runner(ROOT, dict(os.environ, BATON_TEST="1")))
+                error = None if passed else ("unknown scenario" if runner is None else "scenario failed")
+            except Exception as exc:
+                passed = False
+                error = str(exc)
+            results.append({"name": name, "passed": passed, "error": error})
+        _MEMORY_ENV = {}
     report = {"passed": all(result["passed"] for result in results), "scenarios": results}
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))

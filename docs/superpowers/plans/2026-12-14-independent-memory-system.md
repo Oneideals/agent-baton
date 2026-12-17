@@ -1,14 +1,14 @@
 # 独立记忆系统重构实施方案 V3.2
 
-2026-12-14 · 主实施计划 · **M0.7.9 已通过用户验收；V3.2 技术基线已冻结；M1 治理核心已复验通过；M2 独立服务实现完成，独立复验发现项已修复并复验通过，等待用户验收。** 本文取代此前的 V3.1 与分批迁移方案。下列接口、目录、指标和流程均为建设目标，已有实验结果单独列出。V3.2 的完整选型、证据、未验证项与默认关闭能力见 `../../../../memory-service/docs/architecture/V3.2-TECHNICAL-BASELINE.md` 和 `../../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-VALIDATION-REPORT.md`。
+2026-12-14 · 主实施计划 · **M0.7.9 已通过用户验收；V3.2 技术基线已冻结；M1 治理核心已复验通过；M2 独立服务实现完成，独立复验发现项已修复并复验通过，等待用户验收。** 本文取代此前的 V3.1 与分批迁移方案。下列接口、目录、指标和流程均为建设目标，已有实验结果单独列出。V3.2 的完整选型、证据、未验证项与默认关闭能力见 `../../../memory-service/docs/architecture/V3.2-TECHNICAL-BASELINE.md` 和 `../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-VALIDATION-REPORT.md`。
 
 **旧 BATON 在 M0～M5 继续正常读写。** 新系统在独立环境开发和验收。仅在 M6 获准的维护窗口内停写，一次性全量迁移并统一切换。切换后仅 Memory Service 接受长期记忆写入。
 
 | 决策点 | 执行依据 | 下一步 |
 |---|---|---|
 | M0.7 验收前（已完成） | 用户已验收 M0.7.9，V3.2 已冻结 | — |
-| M1 治理核心（已完成） | 治理库/幂等/账本/恢复复验通过（`../../../../memory-service/docs/milestones/01-governance-core/`、`../../../../memory-service/eval/acceptance/governance-core.json`，9 场景，27 项治理测试） | — |
-| M2 独立服务（已完成） | **用户 2026-12-14 验收通过**：Memory API v1 loopback HTTP、词法/键路径检索、上下文、快照、状态、客户端/CLI/MCP、stdlib 依赖锁（`../../../../memory-service/docs/milestones/02-independent-service/`、`../../../../memory-service/eval/acceptance/independent-service.json`，10 场景，37 项 M2 测试，全套 248 项） | — |
+| M1 治理核心（已完成） | 治理库/幂等/账本/恢复复验通过（`../../../memory-service/docs/milestones/01-governance-core/`、`../../../memory-service/eval/acceptance/governance-core.json`，9 场景，27 项治理测试） | — |
+| M2 独立服务（已完成） | **用户 2026-12-14 验收通过**：Memory API v1 loopback HTTP、词法/键路径检索、上下文、快照、状态、客户端/CLI/MCP、stdlib 依赖锁（`../../../memory-service/docs/milestones/02-independent-service/`、`../../../memory-service/eval/acceptance/independent-service.json`，10 场景，37 项 M2 测试，全套 248 项） | — |
 | M3 智能记忆（当前） | 进行中：Hindsight 公开接口适配器、索引同步、服务层重排/多跳/证据/弃答 | 完成异常/乱序/迟到/重试/清理/全量重建测试并按第 9 节验收检索 |
 | M5b 验收后 | 按第 7 节核对停写窗口、授权及演练证据 | 单独安排 M6，不随代码部署自动迁移 |
 | 后续引擎升级 | 按 [Hindsight 升级、切换与回滚手册](../../runbooks/hindsight-upgrade.md) 执行 | 只更换引擎，保留治理库和客户端契约 |
@@ -54,7 +54,7 @@
 
 任一时刻每个作用域有一个对用户生效的引擎目标。升级期间允许同时维护两个投影。写入只提交到一份治理库。使用者只持有本系统的记忆 ID 和版本，永远不需要指定 Hindsight 实例、bank 或上游版本。
 
-采用独立代码库 `memory-service`，与 BATON 并列管理，单独发布和回滚。第一阶段可在单台机器本地运行。业务模块放在一个服务内，后台任务与引擎独立进程。不要为了模块划分引入多套分布式中间件。
+采用独立工程 `memory-service`（2026-12-17 起合并进 agent-baton 单仓库的 `memory-service/`，保持独立模块边界、独立测试套件与单独回滚能力）。第一阶段可在单台机器本地运行。业务模块放在一个服务内，后台任务与引擎独立进程。不要为了模块划分引入多套分布式中间件。
 
 ```text
 memory-service/
@@ -258,13 +258,13 @@ M0.7 验收后 V3.2 生效，再执行 M1 → M2 → M3 → M4。M2 完成即可
 
 ### 8.2 M0 验证清单
 
-- [x] **M0.1 环境隔离。** 建立独立工程与 BATON 测试副本。记录源码清单、依赖检查和实际解析路径。以临时根和合成项目验证不会读写生产记忆或使用日常后台任务。（证据：`../../../../memory-service/eval/acceptance/isolation-report.json` 13/13，源码清单 tree `b795cdf…`）
+- [x] **M0.1 环境隔离。** 建立独立工程与 BATON 测试副本。记录源码清单、依赖检查和实际解析路径。以临时根和合成项目验证不会读写生产记忆或使用日常后台任务。（证据：`../../../memory-service/eval/acceptance/isolation-report.json` 13/13，源码清单 tree `b795cdf…`）
 - [x] **M0.2 契约与兼容基线。** 固定 API v1、内部引擎协议、错误与兼容样本，提供空引擎。为普通列表、增强对象、空查询、历史、跨项目、启动、交接、Fleet、日报、时间线和导出建立可重复测试。（证据：`contracts/` 17 个冻结样本、36 项契约/语义测试；M0.2 时全套 97 项通过，当前 184 项）
-- [x] **M0.3 复现实验。** 清点 P0 自有测试与复现清单，核实再分发许可。官方样本按固定提交获取并校验摘要。找不到的原始资产标为缺失。剥离本机路径、真实数据、凭据、日志和权重。（证据：`../../../../memory-service/tests/fixtures/p0-assets.json` 40 自有 / 261 上游 / 3 缺失，MIT）
-- [x] **M0.4 冻结评测集。** 在优化规则前单独标注真值、可用证据、禁止引用来源和应弃答案例。锁定样本摘要、评分规则及每类通过条件。目标 320 条，建议分配见下表。（证据：`../../../../memory-service/eval/v4/manifest.json`，320 案例，SHA `28654b9b…`；v3 稳定身份 SHA `9b0afc35…` 为历史基线）
-- [x] **M0.5 技术对比（核心）。** 按第 8.3 节在同一台目标 Mac 上做隔离测试。固定输入和预算，每次只改变一个因素，记录测量方法、样本量、失败原因及资源消耗。（数据库三轮 `all_ok=true`；Hindsight 1.3.2 + E5/rerank ONNX 检索：v4 每案例 Hit@5 230/230、Hit@1 191/230；共享集候选 Hit@5 186/230、证据完整 Hit@5 182/230、Hit@1 65/230。抽取、容器、跨版本未验证，按 V3.2 默认关闭；证据见 `../../../../memory-service/docs/milestones/00-foundation-baseline/M0.5-ENGINE-RESULTS.md`、`../../../../memory-service/eval/reports/m0-baseline/hindsight-retrieval-v4-onnx.json`）
+- [x] **M0.3 复现实验。** 清点 P0 自有测试与复现清单，核实再分发许可。官方样本按固定提交获取并校验摘要。找不到的原始资产标为缺失。剥离本机路径、真实数据、凭据、日志和权重。（证据：`../../../memory-service/tests/fixtures/p0-assets.json` 40 自有 / 261 上游 / 3 缺失，MIT）
+- [x] **M0.4 冻结评测集。** 在优化规则前单独标注真值、可用证据、禁止引用来源和应弃答案例。锁定样本摘要、评分规则及每类通过条件。目标 320 条，建议分配见下表。（证据：`../../../memory-service/eval/v4/manifest.json`，320 案例，SHA `28654b9b…`；v3 稳定身份 SHA `9b0afc35…` 为历史基线）
+- [x] **M0.5 技术对比（核心）。** 按第 8.3 节在同一台目标 Mac 上做隔离测试。固定输入和预算，每次只改变一个因素，记录测量方法、样本量、失败原因及资源消耗。（数据库三轮 `all_ok=true`；Hindsight 1.3.2 + E5/rerank ONNX 检索：v4 每案例 Hit@5 230/230、Hit@1 191/230；共享集候选 Hit@5 186/230、证据完整 Hit@5 182/230、Hit@1 65/230。抽取、容器、跨版本未验证，按 V3.2 默认关闭；证据见 `../../../memory-service/docs/milestones/00-foundation-baseline/M0.5-ENGINE-RESULTS.md`、`../../../memory-service/eval/reports/m0-baseline/hindsight-retrieval-v4-onnx.json`）
 - [x] **M0.6 验证报告与 V3.1（历史）。** 已由 M0.7 取代；保留 `M0.6-VALIDATION-REPORT.md`、`V3.1-TECHNICAL-BASELINE.md` 追溯五项 P0 与七项 P1 缺陷。
-- [x] **M0.7 修订与 V3.2。** 完成稳定身份、单写者/Worker、幂等、删除账本恢复、评测工具修正、v4 时间语义、共享语料、容量与依赖范围。M0.7.9 修复验收发现的 1 项 P0（删除账本缺失/空/截断/篡改时恢复 fail-closed）与 3 项 P1（header-only 幂等、候选/证据完整 Hit 区分、Worker 租约/epoch 参考协议）；全套 184 项通过，恢复 7 场景通过。（证据：`../../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-VALIDATION-REPORT.md`、`../../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-ACCEPTANCE-REVIEW.md`、`../../../../memory-service/docs/architecture/V3.2-TECHNICAL-BASELINE.md`；2026-12-14 用户验收 M0.7.9 并冻结 V3.2）
+- [x] **M0.7 修订与 V3.2。** 完成稳定身份、单写者/Worker、幂等、删除账本恢复、评测工具修正、v4 时间语义、共享语料、容量与依赖范围。M0.7.9 修复验收发现的 1 项 P0（删除账本缺失/空/截断/篡改时恢复 fail-closed）与 3 项 P1（header-only 幂等、候选/证据完整 Hit 区分、Worker 租约/epoch 参考协议）；全套 184 项通过，恢复 7 场景通过。（证据：`../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-VALIDATION-REPORT.md`、`../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-ACCEPTANCE-REVIEW.md`、`../../../memory-service/docs/architecture/V3.2-TECHNICAL-BASELINE.md`；2026-12-14 用户验收 M0.7.9 并冻结 V3.2）
 
 > M0 阶段已随用户验收 M0.7.9 完成，V3.2 冻结；M1 可开始。M1 及以后仍不修改生产 BATON 的运行代码与真实记忆，真实迁移只允许 M5b 隔离试运行、M6 维护窗口执行。
 
@@ -314,7 +314,7 @@ M0.7 验收后 V3.2 生效，再执行 M1 → M2 → M3 → M4。M2 完成即可
 
 ## 10. V3.2 技术基线摘要（M0.7 修订，已冻结）
 
-完整版见 `../../../../memory-service/docs/architecture/V3.2-TECHNICAL-BASELINE.md`；证据与未验证项见 `../../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-VALIDATION-REPORT.md`。
+完整版见 `../../../memory-service/docs/architecture/V3.2-TECHNICAL-BASELINE.md`；证据与未验证项见 `../../../memory-service/docs/milestones/00-foundation-baseline/M0.7-VALIDATION-REPORT.md`。
 
 | 决策 | 内容 | 生效条件 |
 |---|---|---|
@@ -332,4 +332,4 @@ M0.7 验收后 V3.2 生效，再执行 M1 → M2 → M3 → M4。M2 完成即可
 | 依赖锁 | 核心服务当前仅标准库；FastAPI 为全局观察值；Hindsight 传递依赖未锁 | M2 隔离 venv + 哈希锁；M2/M3 锁 Hindsight 完整依赖 |
 | 默认关闭 | LLM 抽取/观察/Reflect、私有语义索引、容器、跨版本升级、多进程直写、远程访问 | 逐项验收与用户授权后再开 |
 
-质量门槛以 `../../../../memory-service/eval/v4/manifest.json` 为准。v4 与 v2/v3 的 320 个案例、逐类分母和真值相同，只给 10 个日期查询加 `time_intent=date`，因此不是放宽。M0.5 的引擎结果按案例原始指标记录，不因门槛修正而改变。
+质量门槛以 `../../../memory-service/eval/v4/manifest.json` 为准。v4 与 v2/v3 的 320 个案例、逐类分母和真值相同，只给 10 个日期查询加 `time_intent=date`，因此不是放宽。M0.5 的引擎结果按案例原始指标记录，不因门槛修正而改变。

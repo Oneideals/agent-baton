@@ -27,6 +27,7 @@ from baton_core import (
     VALID_COMMIT_TYPES,
     atomic_write,
     canon_tool_name,
+    client_exec_wrapper_prefix,
     now_utc,
     parse_ts,
     validate_release_note,
@@ -615,6 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--json", action="store_true")
 
     x = sub.add_parser("workbench")
+    x.add_argument("--project", default=None, help="project path to record the event in its events.jsonl (default: global workbench)")
     x.add_argument("--tool", required=True)
     x.add_argument("--summary", required=True, type=summary_arg)
     x.add_argument("--file", action="append", default=[])
@@ -633,15 +635,17 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--category", required=True, choices=sorted(MEMORY_CATEGORIES))
     x.add_argument("--text", required=True, type=text_arg)
     x.add_argument("--project")
-    x.add_argument("--file", action="append", default=[])
-    x.add_argument("--status", choices=sorted(MEMORY_STATES), default="active")
-    x.add_argument("--verified", action="store_true")
-    x.add_argument("--private", action="store_true")
-    x.add_argument("--scope", help="memory scope label, e.g. global or project")
-    x.add_argument("--source-session", help="session that recorded this memory")
-    x.add_argument("--confidence", choices=["low", "medium", "high"])
-    x.add_argument("--expires-at", help="ISO-8601 timestamp with timezone")
-    x.add_argument("--superseded-by", help="replacement key when status=superseded")
+    # Legacy options stay parseable only so callers get the explicit 422
+    # compatibility error from MemoryPort; they are hidden from help and docs.
+    x.add_argument("--file", action="append", default=[], help=argparse.SUPPRESS)
+    x.add_argument("--status", choices=sorted(MEMORY_STATES), default="active", help=argparse.SUPPRESS)
+    x.add_argument("--verified", action="store_true", help=argparse.SUPPRESS)
+    x.add_argument("--private", action="store_true", help="store as private (owner channel; hidden from shared recall/search)")
+    x.add_argument("--scope", help=argparse.SUPPRESS)
+    x.add_argument("--source-session", help=argparse.SUPPRESS)
+    x.add_argument("--confidence", choices=["low", "medium", "high"], help=argparse.SUPPRESS)
+    x.add_argument("--expires-at", help="ISO-8601 timestamp with timezone (expire this memory)")
+    x.add_argument("--superseded-by", help=argparse.SUPPRESS)
 
     x = sub.add_parser("recall", allow_abbrev=False, help="retrieve active long-term memories by scope and query")
     x.add_argument("query", nargs="?", default="")
@@ -1046,7 +1050,22 @@ def main(argv: List[str] = None) -> int:
 
                     hook_script = baton_root / "hooks" / "antigravity-baton-hook.py"
                     python_bin = "/opt/homebrew/bin/python3" if pathlib.Path("/opt/homebrew/bin/python3").exists() else (sys.executable or "python3")
-                    cmd_str = f"{shlex.quote(python_bin)} {shlex.quote(str(hook_script))}"
+                    # Preserve a client-exec wrapper already present on the
+                    # baton entries; it injects the protected memory env.
+                    wrapper = ""
+                    old_baton = data.get("baton")
+                    if isinstance(old_baton, dict):
+                        for old_entries in old_baton.values():
+                            if not isinstance(old_entries, list):
+                                continue
+                            for old_item in old_entries:
+                                if isinstance(old_item, dict):
+                                    wrapper = client_exec_wrapper_prefix(str(old_item.get("command", "")))
+                                    if wrapper:
+                                        break
+                            if wrapper:
+                                break
+                    cmd_str = wrapper + f"{shlex.quote(python_bin)} {shlex.quote(str(hook_script))}"
 
                     data["baton"] = {
                         "PreInvocation": [
@@ -1091,7 +1110,9 @@ def main(argv: List[str] = None) -> int:
                               root_causes=args.root_cause, release_notes=args.release_note,
                               file_notes=dict(args.file_note), no_squash=args.no_squash,
                               squash=args.squash, verifications=args.verification,
-                              risks=args.risk, rollback=args.rollback)
+                              risks=args.risk, rollback=args.rollback,
+                              why=args.why, problem=args.problem, cause=args.cause,
+                              solution=args.solution, tradeoff=args.tradeoff, compat=args.compat)
             print(event["id"])
             if args.push and event.get("git_sync"):
                 gs = event["git_sync"]
@@ -1234,6 +1255,7 @@ def main(argv: List[str] = None) -> int:
                 lease_id=ck["lease_id"],
                 stage_all=ck["stage_all"],
                 dry_run=args.dry_run,
+                from_context=args.from_context,
                 strict_hooks=ck["strict_hooks"],
             )
             if args.json:
@@ -1565,6 +1587,10 @@ def main(argv: List[str] = None) -> int:
                 "kind": "workbench", "tool": args.tool, "summary": args.summary,
                 "files": args.file, "private": args.private,
             }
+            if args.project:
+                wb_root = st.project_root(pathlib.Path(args.project))
+                ev_payload["project"] = str(wb_root)
+                ev_payload["files"] = st.normalize_files(wb_root, args.file)
             if args.session:
                 ev_payload["session_id"] = args.session
             event = st.append_event(ev_payload)
@@ -1911,6 +1937,7 @@ def main(argv: List[str] = None) -> int:
                     print(f"applied {res['worker']} ({res['agent']}) to working tree: {', '.join(res['files'])}")
                 else:
                     print(res.get("message", "no changes applied"))
+                if not res.get("applied"):
                     # A no-op apply must not look like success to scripts/CI.
                     return 1
             elif args.fleet_cmd == "clean":

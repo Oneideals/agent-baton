@@ -2,6 +2,7 @@ import json
 import multiprocessing
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -340,6 +341,58 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(chain["chain"][1]["summary"], "Use six-section commits")
         self.assertEqual(chain["chain"][1]["revision"], active["revision"])
 
+    def test_why_hides_private_historical_revisions_by_default(self) -> None:
+        from baton_memory_port import make_port
+
+        created = self.store.remember("codex", "private-history", "decision", "public original text")
+        updated = self.store.remember(
+            "codex", "private-history", "decision", "private replacement text", private=True,
+        )
+        port = make_port(self.store)
+        projection = port._get_projection(created["memory_id"])
+        self.assertEqual(projection["visibility"], "private")
+        republish = port.client.set_visibility(
+            created["memory_id"],
+            {"visibility": "public", "expected_revision": projection["revision"], "reason": "republish"},
+            idempotency_key="idem-republish-why",
+        )
+        self.assertIn(republish.status_code, (200, 201), republish.body)
+        default = self.store.why("private-history")
+        self.assertEqual([entry["summary"] for entry in default["chain"]], ["private replacement text"])
+        self.assertEqual([entry["private"] for entry in default["chain"]], [False])
+        self.assertNotIn("public original text", json.dumps(default, ensure_ascii=False))
+        owner = self.store.why("private-history", include_private=True)
+        self.assertEqual(
+            [entry["summary"] for entry in owner["chain"]],
+            ["public original text", "public original text", "private replacement text", "private replacement text"],
+        )
+        self.assertEqual([entry["private"] for entry in owner["chain"]], [True, True, True, False])
+        self.assertEqual(updated["memory_id"], created["memory_id"])
+
+    def test_remember_public_to_private_revises_only_after_privatising(self):
+        from baton_memory_port import MemoryPortUnavailable, make_port
+
+        created = self.store.remember("codex", "switch-private", "decision", "old public text")
+        port = make_port(self.store)
+        revise = port.client.revise_memory
+        port.client.revise_memory = mock.Mock(
+            side_effect=port._client_module.MemoryUnavailable("simulated timeout"),
+        )
+        try:
+            with self.assertRaises(MemoryPortUnavailable):
+                port.remember(
+                    "codex", "switch-private", "decision", "new secret text", private=True,
+                )
+        finally:
+            port.client.revise_memory = revise
+        projection = port._get_projection(created["memory_id"])
+        self.assertEqual(projection["visibility"], "private")
+        self.assertEqual(projection["text"], "old public text")
+        self.assertEqual(projection["revision"], 2)
+        history = port.client.history(created["memory_id"]).body
+        self.assertTrue(all(rev["visibility"] == "private" for rev in history["revisions"]))
+        self.assertNotIn("new secret text", json.dumps(history, ensure_ascii=False))
+
     def test_recall_expires_memory_at_boundary(self):
         self.store.remember("codex", "temporary", "lesson", "Temporary note", expires_at="2026-01-01T00:00:00Z")
         self.assertEqual(self.store.recall(), [])
@@ -442,6 +495,80 @@ class CoreTests(unittest.TestCase):
         self.assertIn(".env.example", committed_files)
         self.assertNotIn(".env", committed_files)
         self.assertNotIn(".claude/settings.local.json", committed_files)
+
+    def test_sensitive_rename_is_unstaged_atomically(self):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        (self.project / ".env").write_text("DB_" + "PASSWORD=value\n")
+        subprocess.run(["git", "add", "-f", ".env"], cwd=self.project, check=True)
+        subprocess.run(["git", "commit", "-qm", "track env"], cwd=self.project, check=True)
+        subprocess.run(["git", "mv", ".env", "config.txt"], cwd=self.project, check=True)
+        diff_text = subprocess.run(
+            ["git", "diff", "--cached", "--no-color"], cwd=self.project,
+            capture_output=True, text=True, check=True,
+        ).stdout
+        missing = self.store._staged_blobs_missing_from_diff(self.project, env, diff_text)
+        self.assertIn("config.txt", missing)
+        unstaged = self.store.filter_staged_sensitive_files(self.project, env)
+        self.assertEqual(unstaged, [".env"])
+        cached = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"], cwd=self.project,
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(cached.strip(), "")
+        self.assertTrue((self.project / "config.txt").is_file())
+        # Renaming an ordinary tracked file onto a sensitive name is unstaged too.
+        subprocess.run(["git", "reset", "HEAD"], cwd=self.project, check=True)
+        subprocess.run(["git", "checkout", "--", ".env"], cwd=self.project, check=True)
+        (self.project / "config.txt").unlink()
+        subprocess.run(["git", "mv", "a.txt", ".env.production"], cwd=self.project, check=True)
+        unstaged = self.store.filter_staged_sensitive_files(self.project, env)
+        self.assertIn(".env.production", unstaged)
+        cached = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"], cwd=self.project,
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(cached.strip(), "")
+
+    def test_secret_scan_matches_database_url_credentials(self):
+        hit = self.store._scan_text_for_secret(
+            "DATABASE_URL=postgresql://app:" + "s3cr3tPass" + "@db.internal:5432/app\n"
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], "Database URL with credentials")
+        self.assertIsNone(self.store._scan_text_for_secret(
+            "reference: postgresql://user:${DB_PASSWORD}@db.internal/app\n"
+        ))
+        self.assertIsNone(self.store._scan_text_for_secret(
+            'DSN = f"postgresql://{PGUSER}:{PGPASSWORD}@127.0.0.1:{PORT}/{DB}"\n'
+        ))
+
+    def test_hook_drift_remediation_command_is_valid(self):
+        import importlib.machinery
+        import importlib.util
+        import re as _re
+
+        self.store.register_project(self.project)
+        hooks_dir = self.project / ".git" / "hooks"
+        for name, req_exec in hc.Store.GIT_HOOK_SPECS:
+            src = ROOT / "hooks" / name
+            if src.exists():
+                shutil.copyfile(src, hooks_dir / name)
+                (hooks_dir / name).chmod(0o755 if req_exec else 0o644)
+        (hooks_dir / "pre-push").write_text("#!/bin/sh\nexit 0\n")
+        msg = self.store._check_project_hooks_sync(self.project, strict=False)
+        self.assertIsNotNone(msg)
+        match = _re.search(r"`([^`]+)`", msg)
+        self.assertIsNotNone(match, msg)
+        command = match.group(1)
+        self.assertNotIn("--force", command)
+        args = shlex.split(command)
+        self.assertEqual(args[:2], ["baton", "install-hooks"])
+        loader = importlib.machinery.SourceFileLoader("baton_cli_remediation", str(ROOT / "bin" / "baton"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        parsed = module.build_parser().parse_args(args[1:])
+        self.assertEqual(parsed.command, "install-hooks")
 
     def test_checkpoint_and_rollback_lifecycle(self):
         self.store.register_project(self.project)

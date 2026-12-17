@@ -8,8 +8,10 @@
 - 开发与验收：`tools/`、`tests/`（夹具在 `tests/fixtures/`）、`eval/`（冻结评测集 + `eval/acceptance/` 验收证据 + `eval/reports/` 基准/评测/回归报告）
 - 锁与密钥无关的版本指纹：`locks/`（当前有效锁）与 `locks/history/`（历史依赖锁）
 - 文档：`docs/architecture/`（现行基线）、`docs/milestones/`（各阶段历史设计、验收复核与审计记录）
-- 运维：`runbooks/`（在役手册；其中 `M6-G9-DEPLOYMENT-RUNBOOK.md` 等 M6 冻结版本保留旧路径引用）、`runbooks/changelog/`（首次自动升级成功后创建）
-- 代码仓外运行态：`../memory-service-hindsight-formal/{venv,models,home}` —— Hindsight 1.3.2 venv、锁定 ONNX 模型与 `hindsight-m6` 嵌入式 PostgreSQL 数据（`m0/` 已移除）。
+- 运维：`runbooks/`（M6 在役手册；属于 M6 私有档案，不在公开仓库内，归档见下文「移出代码仓的本机资料」；历史冻结版本保留旧路径引用）、`runbooks/changelog/`（首次自动升级成功后创建）
+- 代码仓外运行态：`<infra>/memory-service-hindsight-formal/{venv,models,home}`（合并布局下从 `memory-service/` 看是 `../../memory-service-hindsight-formal/`，由 `tools/paths.py::engine_home()` 统一解析）—— Hindsight 1.3.2 venv、锁定 ONNX 模型与 `hindsight-m6` 嵌入式 PostgreSQL 数据（`m0/` 已移除）。
+
+> M6 私有档案：`docs/milestones/06-formal-migration/`、`runbooks/` 与 `eval/acceptance/M6-*.json` 含个人身份信息，不随公开仓库分发，归档在 `/Volumes/External/memory-service-m6-backup/merge-prep-20261217-010654/memory-service-private-records.tar.gz`（包内路径 `docs/private/m6-formal-migration/`、`docs/private/runbooks/`、`docs/private/M6-*.json`）。下文与 README 中这些路径均指该归档。
 
 > 测试夹具：`tests/fixtures/{baton-dev-copy,baton-service-copy,upstream-hindsight}` 为本地/第三方大副本，已由 `.gitignore` 排除，不随仓库分发；缺失时相关测试会跳过。`upstream-hindsight` 可由 `tools/fetch_upstream_assets.py` 重新获取。
 
@@ -24,7 +26,7 @@
 | `m4` | 升级与恢复：版本清单、升级/回退、备份恢复 | `docs/milestones/04-upgrade-recovery/` | `eval/acceptance/upgrade-recovery.json`、`locks/history/m4-hindsight-dependency-lock.json` |
 | `m5a` | 与 BATON 隔离副本接入 | `docs/milestones/05a-baton-integration/` | `eval/acceptance/baton-integration.json`、`tests/fixtures/baton-service-copy/`、`tests/fixtures/baton-dev-copy/` |
 | `m5b` | 一次性只读迁移、对账与维护窗口 | `docs/milestones/05b-baton-migration/` | `eval/acceptance/migration-rehearsal.json` |
-| `m6` | 正式迁移、切换、旧版停用及后续启用/修复 | `runbooks/`（在役手册）、`docs/milestones/06-formal-migration/`（其他审计与复核） | `eval/acceptance/`（preflight/freeze JSON）、`eval/reports/m6-regression/`、`locks/source-lock.json` |
+| `m6` | 正式迁移、切换、旧版停用及后续启用/修复 | 私有档案：`runbooks/`（在役手册）、`docs/milestones/06-formal-migration/`（其他审计与复核） | `eval/reports/m6-regression/`、`locks/source-lock.json`；preflight/freeze JSON 属私有档案 |
 
 ## 旧路径 → 新路径
 
@@ -34,8 +36,8 @@
 - `m0/hindsight-auto-update.json` → `~/.local/state/memory-service/hindsight-auto-update/hindsight-auto-update.json`
 - `m0/baton-dev-copy/`、`m0/baton-source-manifest.json`、`m0/p0-assets.json`、`m0/upstream-hindsight/` → `tests/fixtures/` 同名
 - `m0/isolation-report.json` → `eval/acceptance/isolation-report.json`
-- `m1/*.md`、`m2/*.md`、`m3/*.md`、`m4/*.md`、`m5a/*.md`、`m5b/*.md`、`m6/*.md` → `docs/milestones/<阶段目录>/`（其中 6 个在役 M6 手册见 `runbooks/`）
-- `m1/governance-core.json`、`m2/independent-service.json`、`m3/intelligent-memory.json`、`m4/upgrade-recovery.json`、`m5a/baton-integration.json`、`m5b/migration-rehearsal.json`、`m6/preflight-rehearsal.json`、`m6/M6-PREFLIGHT-*.json`、`m6/M6-TEMPLATE-FREEZE-*.json` → `eval/acceptance/`
+- `m1/*.md`、`m2/*.md`、`m3/*.md`、`m4/*.md`、`m5a/*.md`、`m5b/*.md`、`m6/*.md` → `docs/milestones/<阶段目录>/`（其中 6 个 M6 手册与 `06-formal-migration/` 属私有档案，归档于外部私有记录包）
+- `m1/governance-core.json`、`m2/independent-service.json`、`m3/intelligent-memory.json`、`m4/upgrade-recovery.json`、`m5a/baton-integration.json`、`m5b/migration-rehearsal.json`、`m6/preflight-rehearsal.json` → `eval/acceptance/`（`M6-PREFLIGHT-*.json`、`M6-TEMPLATE-FREEZE-*.json` 属私有档案）
 - `m2/dependency-lock.json`、`m3/hindsight-dependency-lock.json`、`m4/hindsight-dependency-lock.json` → `locks/history/m2-dependency-lock.json`、`locks/history/m3-hindsight-dependency-lock.json`、`locks/history/m4-hindsight-dependency-lock.json`
 - `m3/v4-eval.json`、`m3/shared-eval.json` → `eval/reports/m3-intelligent/`
 - `m5a/baton-dev-copy/` → `tests/fixtures/baton-service-copy/`
@@ -50,7 +52,8 @@
 - 已废弃的 M0.5 实验运行态移到了 `/Volumes/External/memory-service-m6-backup/m0-lab-archive/`：
   `pgdata/`、`home/`、`hindsight-api*.log`、`hindsight-install.log`、`hindsight-api.pid`、`run-hindsight-api.sh`。
 - 迁移前快照：`/Volumes/External/memory-service-m6-backup/pre-reorg/memory-service-pre-reorg-20261216.tar.gz`。
-- 阶段 2 退役的旧 venv：`/Volumes/External/memory-service-m6-backup/phase2-retired/hindsight-venv/`（归档副本内的 shebang/activate/pyvenv.cfg 已改指归档路径，挂载该卷时可作应急回退环境；新环境位于 `../memory-service-hindsight-formal/venv`）。
+- M6 私有记录（`docs/private/m6-formal-migration/`、`docs/private/runbooks/`、`docs/private/M6-*.json`）：`/Volumes/External/memory-service-m6-backup/merge-prep-20261217-010654/memory-service-private-records.tar.gz`；公开仓库只保留 `docs/private/README.md`。
+- 阶段 2 退役的旧 venv：`/Volumes/External/memory-service-m6-backup/phase2-retired/hindsight-venv/`（归档副本内的 shebang/activate/pyvenv.cfg 已改指归档路径，挂载该卷时可作应急回退环境；新环境位于 `<infra>/memory-service-hindsight-formal/venv`，合并布局下为 `../../memory-service-hindsight-formal/venv`）。
 
 > 历史文档与 M6 冻结记录保留原文（包括其中的旧 `m0/`–`m6/` 路径引用），以便审计哈希与原文一致；`runbooks/` 下的现行手册链接已按新目录更新。查找对应新位置请以上表为准。
 
@@ -75,4 +78,4 @@
 
 未改名（保留 `-m6`）：`/Volumes/External/memory-service-m6-backup/` 归档目录、`pg0://hindsight-m6` 嵌入式数据库名，以及历史文档中的原文引用。
 
-`agent-baton-m6` 已于 2026-12-16 退役为只读归档；生产客户端统一使用 `<agent-baton-prod>`（`agent-baton-releases/` 下的版本树 + 稳定软链），由 git tag `prod-20261216` 固定，见 `docs/milestones/06-formal-migration/M6-REBASELINE-20261216.md`。
+`agent-baton-m6` 与只读发布树 `agent-baton-prod` 已于 2026-12-16 退役（提交 `ed19606`）：生产客户端、`BATON_BIN` 与部署脚本统一运行当前工作检出（`<checkout>/bin/baton`），`deployment/client_exec.py` 与 `deployment/install.py` 从内容标记解析工作检出，不再固定发布目录。退役决策原文见私有归档 `docs/private/m6-formal-migration/M6-REBASELINE-20261216.md`。

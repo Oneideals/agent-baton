@@ -30,11 +30,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from tools.paths import engine_home
 
 ENGINE_HOME = engine_home()
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from tools.bench_hindsight import Client, percentile, to_memory_item  # noqa: E402
 

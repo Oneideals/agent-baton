@@ -27,12 +27,14 @@ BLOCK_MSG = (
     "this restricted wrapper; use the main coordinator for those."
 )
 
+# Mirrors the options accepted by `baton fleet ask` and
+# `baton fleet job start` (excluding denied flags handled below).
 VALUE_OPTIONS = {
-    "--to", "--scene", "--resume", "--diff", "--model", "--effort",
+    "--to", "--me", "--scene", "--resume", "--diff", "--model", "--effort",
     "--transport", "--output-schema", "--verify-timeout", "--fixups",
-    "--depends-on", "--reason", "--project",
+    "--depends-on", "--tests", "--project",
 }
-BOOLEAN_OPTIONS = {"--json", "--background", "--followup", "--wait"}
+BOOLEAN_OPTIONS = {"--json", "--background"}
 DANGEROUS_FLAGS = {
     "--verify", "--allow-nested", "--allow-dirty", "--force",
 }

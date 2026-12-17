@@ -6,9 +6,9 @@
 
 `baton` 的项目作用域命令在 `argparse` 中已默认以当前工作目录作为项目路径，但在以下位置仍把 `.` 显式写进示例与输出文本中：
 
-- [README.md](../../README.md) 中的 `baton sessions .`、`baton handoff --project .`、`baton resume .`、`baton transcript <handoff-id> --project .`
-- [bin/baton](../../bin/baton) 中 `pickup` 与 `checkpoints` 的运行提示输出，以及各子命令 `--help` 中未用文字写明 `project` / `path` / `--project` 默认使用当前目录
-- [lib/baton_core.py](../../lib/baton_core.py) 自动生成的 `PROGRESS.md` 与 `HANDOFF.md` 提示命令
+- [README.md](../../../README.md) 中的 `baton sessions .`、`baton handoff --project .`、`baton resume .`、`baton transcript <handoff-id> --project .`
+- [bin/baton](../../../bin/baton) 中 `pickup` 与 `checkpoints` 的运行提示输出，以及各子命令 `--help` 中未用文字写明 `project` / `path` / `--project` 默认使用当前目录
+- [lib/baton_core.py](../../../lib/baton_core.py) 自动生成的 `PROGRESS.md` 与 `HANDOFF.md` 提示命令
 
 单个 `.` 在命令中视觉上极易被忽略，也容易让使用者误以为 `.` 是必填语法或固定符号。
 

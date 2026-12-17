@@ -141,12 +141,39 @@ def _launch_verb(verb: str, args: list[str]) -> tuple[str, dict[str, str | bool]
     return None
 
 
+SIMPLE_SHELL_COMMANDS = {
+    "pwd", "ls", "cd", "git", "make", "npm", "pnpm", "yarn", "cargo", "go",
+    "pytest", "true", "false", "echo", "printf", "mkdir", "rm", "cp", "mv",
+    "touch", "cat", "test", "export", "source",
+}
+
+
+def _raw_command_prefix(segment: str) -> bool:
+    """Return True when the leading segment looks like a shell command, not prose."""
+    try:
+        args = shlex.split(segment, comments=True)
+    except ValueError:
+        return False
+    while args and (ASSIGNMENT.match(args[0]) or args[0] in {"exec", "command"}):
+        args.pop(0)
+    if args and Path(args[0]).name == "env":
+        args.pop(0)
+        while args and (ASSIGNMENT.match(args[0]) or args[0] == "--"):
+            args.pop(0)
+    if not args:
+        return False
+    head = args[0]
+    if not re.fullmatch(r"[A-Za-z0-9_./~:+@-]+", head):
+        return False
+    return len(args) > 1 or head in SIMPLE_SHELL_COMMANDS or "/" in head
+
+
 def requested_mode(text: str) -> str:
     # An actual raw command request is authoritative; quoted task material is not.
     raw = re.sub(r"^(?:请)?(?:执行|运行|run|execute)\s*[:：]?\s*", "", text.strip(), flags=re.I)
     raw = raw.strip("`")
     first = shell_segments(raw)[0]
-    calls = invocations(raw) if invocations(first) else []
+    calls = invocations(raw) if (invocations(first) or _raw_command_prefix(first)) else []
     modes = set()
     for verb, args in calls:
         launch = _launch_verb(verb, args)

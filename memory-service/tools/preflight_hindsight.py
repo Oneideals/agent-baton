@@ -18,6 +18,8 @@ import urllib.request
 from typing import Any, Callable
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from tools.paths import engine_home
 
 ENGINE_HOME = engine_home()

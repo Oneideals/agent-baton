@@ -1,7 +1,7 @@
 """A migration alias the identity was never granted is skipped, not fatal.
 
 Production grants are built from the *current* project scope ids
-(``deployment/m6_client_exec.py`` + ``tools/m6_preflight_rehearsal.py``), so a
+(``deployment/client_exec.py`` + ``tools/m6_preflight_rehearsal.py``), so a
 project that was moved keeps an alias in ``memory-scopes.json`` that no grant
 carries.  The port used to put every alias in the read scope list and let
 ``_require_authorized`` reject the whole read, which made 13 of 33 registered
@@ -112,3 +112,13 @@ def test_no_warning_when_the_alias_is_granted(moved_project, client_scope_grant)
     store, project, memory, alias_scope = moved_project
     client_scope_grant([_global(store), project_scope_id(project), alias_scope])
     assert not [n for n in store.doctor_warnings() if "memory scope alias" in n]
+
+
+def test_empty_scope_grant_denies_all_scopes(moved_project, client_scope_grant):
+    """A token with scopes=[] exports an empty grant and must deny everything."""
+    store, project, memory, alias_scope = moved_project
+    client_scope_grant([])
+    port = make_port(store)
+    assert port.allowed_scope_ids == frozenset()
+    with pytest.raises(MemoryPortForbidden):
+        store.recall(project=project)

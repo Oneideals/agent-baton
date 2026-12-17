@@ -521,7 +521,9 @@ class HostGateTests(unittest.TestCase):
 
     def test_delegate_bash_guard_allowlist_and_injection_rejections(self):
         self.assertEqual(self._guard('baton fleet ask "check this" --to codex --json').returncode, 0)
-        self.assertEqual(self._guard('baton fleet job start "implement" --to codex --json').returncode, 0)
+        self.assertEqual(self._guard('baton fleet ask "check" --me caller --tests tests/test_keep.py --json').returncode, 0)
+        self.assertEqual(self._guard('baton fleet ask "check" --background --json').returncode, 0)
+        self.assertEqual(self._guard('baton fleet job start "implement" --to codex --tests tests/test_keep.py --json').returncode, 0)
         rejected = [
             'baton fleet dispatch --goal x --worker "w:codex:ro:task"',
             'baton fleet ask "x" --verify "rm -rf /"',
@@ -532,6 +534,9 @@ class HostGateTests(unittest.TestCase):
             'baton fleet ask "x" --project /tmp/outside',
             'baton fleet ask "x" --output-schema /etc/passwd',
             'baton fleet job start "x" --depends-on other-job',
+            'baton fleet ask "x" --reason ignored',
+            'baton fleet ask "x" --followup',
+            'baton fleet ask "x" --wait',
             'baton fleet ask "$(cat /etc/passwd)"',
             'baton fleet ask `id`',
             'cd /tmp && baton fleet ask "x"',
@@ -677,6 +682,36 @@ class HookAndMcpSurfaceTests(unittest.TestCase):
                     "params": {"name": "fleet_job_trace", "arguments": {"job_id": jid}},
                 }, store)
                 self.assertTrue(json.loads(trace["result"]["content"][0]["text"])["events"])
+
+                # MCP-started dependent job must keep depends_on in its result metadata
+                started_b = bm.handle_request({
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "fleet_job_start", "arguments": {
+                        "project": str(repo), "task": "need_upstream", "member": "cli-bot",
+                        "transport": "cli", "depends_on": [jid]}},
+                }, store)
+                self.assertFalse(started_b["result"].get("isError"), started_b)
+                jid_b = json.loads(started_b["result"]["content"][0]["text"])["id"]
+                deadline = time.time() + 10
+                status_b = {}
+                while time.time() < deadline:
+                    res_b = bm.handle_request({
+                        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                        "params": {"name": "fleet_job_status", "arguments": {"job_id": jid_b}},
+                    }, store)
+                    status_b = json.loads(res_b["result"]["content"][0]["text"])
+                    if status_b.get("status") in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.15)
+                self.assertEqual(status_b.get("status"), "completed", status_b)
+                result_b = bm.handle_request({
+                    "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                    "params": {"name": "fleet_job_result", "arguments": {"job_id": jid_b}},
+                }, store)
+                payload_b = json.loads(result_b["result"]["content"][0]["text"])
+                self.assertEqual(payload_b["result"]["answer"], "DOWNSTREAM_SAW_UPSTREAM")
+                self.assertEqual(payload_b["result"]["depends_on"], [jid])
+                self.assertEqual(payload_b["result"]["upstream_results"][0]["job_id"], jid)
 
 
 class TrustPromptTests(unittest.TestCase):

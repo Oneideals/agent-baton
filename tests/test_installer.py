@@ -17,7 +17,12 @@ class InstallerTests(unittest.TestCase):
         self.repo = self.home / "repo"
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
-        self.env = dict(os.environ, HOME=str(self.home), BATON_TEST="1")
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            AGENT_BATON_HOME=str(self.home / ".agent-baton"),
+            BATON_TEST="1",
+        )
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -57,6 +62,60 @@ class InstallerTests(unittest.TestCase):
         ]
         self.assertEqual(len(session_end_hooks), 1)
         self.assertLessEqual(session_end_hooks[0]["timeout"], 3)
+
+    def test_install_user_preserves_client_exec_wrapper(self):
+        codex_hooks = self.home / ".codex" / "hooks.json"
+        codex_hooks.parent.mkdir(parents=True, exist_ok=True)
+        wrapper = str(self.home / ".config" / "memory-service" / "bin" / "client-exec")
+        wrapper_prefix = json.dumps(wrapper) + " "
+        old_command = wrapper_prefix + json.dumps(str(ROOT / "hooks" / "codex" / "pre_tool_use.sh"))
+        codex_hooks.write_text(json.dumps({
+            "hooks": {
+                "PreToolUse": [{"hooks": [{"type": "command", "command": old_command, "timeout": 60}]}]
+            }
+        }), encoding="utf-8")
+
+        r = self.run_cli("install", "--user")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        merged = json.loads(codex_hooks.read_text(encoding="utf-8"))["hooks"]
+        baton_hooks = [
+            h
+            for entries in merged.values()
+            for entry in entries
+            for h in entry.get("hooks", [])
+            if str(self.home / ".agent-baton") in str(h.get("command", ""))
+        ]
+        self.assertTrue(baton_hooks)
+        for hook in baton_hooks:
+            self.assertTrue(hook["command"].startswith(wrapper_prefix), hook["command"])
+        pre_tool = [
+            h for entry in merged["PreToolUse"] for h in entry.get("hooks", [])
+            if "pre_tool_use.sh" in str(h.get("command", ""))
+        ]
+        self.assertEqual(len(pre_tool), 1)
+
+    def test_install_hooks_antigravity_preserves_client_exec_wrapper(self):
+        config = self.home / ".gemini" / "config" / "hooks.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        wrapper = str(self.home / ".config" / "memory-service" / "bin" / "client-exec")
+        hook_script = ROOT / "hooks" / "antigravity-baton-hook.py"
+        config.write_text(json.dumps({
+            "baton": {
+                "PreInvocation": [{
+                    "type": "command",
+                    "command": f"{wrapper} /opt/homebrew/bin/python3 {hook_script}",
+                    "timeout": 25,
+                }]
+            }
+        }), encoding="utf-8")
+
+        r = self.run_cli("install-hooks", "--antigravity")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        baton = json.loads(config.read_text(encoding="utf-8"))["baton"]
+        for entries in baton.values():
+            for item in entries:
+                self.assertTrue(item["command"].startswith(wrapper + " "), item["command"])
+        self.assertTrue(baton["Stop"][0]["command"].endswith("--stop"))
 
     def test_install_project_sets_hooks_path_and_gitignore(self):
         r = self.run_cli("install", "--project")

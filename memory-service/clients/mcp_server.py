@@ -307,12 +307,20 @@ class MCPMemoryServer:
         return 0
 
 
+def resolve_config(env=None) -> tuple[str, str | None]:
+    """Resolve URL/token from the client_exec contract, then legacy names."""
+    source = os.environ if env is None else env
+    base_url = (source.get("BATON_MEMORY_URL") or source.get("MEMORY_URL")
+                or "http://127.0.0.1:8787")
+    token = source.get("BATON_MEMORY_TOKEN") or source.get("MEMORY_TOKEN")
+    return base_url, token
+
+
 def main() -> int:
-    token = os.environ.get("MEMORY_TOKEN")
+    base_url, token = resolve_config()
     if not token:
-        print("error: MEMORY_TOKEN is required", file=sys.stderr)
+        print("error: BATON_MEMORY_TOKEN or MEMORY_TOKEN is required", file=sys.stderr)
         return 2
-    base_url = os.environ.get("MEMORY_URL") or "http://127.0.0.1:8787"
     server = MCPMemoryServer(MemoryClient(base_url, token))
     return server.serve_forever()
 

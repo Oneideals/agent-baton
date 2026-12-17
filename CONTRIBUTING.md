@@ -34,8 +34,11 @@ Run all checks locally before submitting:
 # 1. Static check of CLI flags, relative Markdown links, scenes, agent registry & secrets
 python3 scripts/lint_docs_cli.py
 
-# 2. Shell hook syntax validation
-sh -n hooks/pre-push hooks/session-context.sh hooks/pre-commit hooks/commit-msg hooks/codex/*.sh
+# 2. Shell hook syntax validation (POSIX sh -n takes one file, so loop)
+for hook in hooks/pre-push hooks/prepare-commit-msg hooks/post-commit \
+  hooks/session-context.sh hooks/pre-commit hooks/commit-msg hooks/codex/*.sh; do
+  sh -n "$hook" || exit 1
+done
 
 # 3. Full unit and integration test suite
 python3 -m pytest -q tests/

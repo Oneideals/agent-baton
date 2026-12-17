@@ -5,7 +5,8 @@ Checks:
 1. Every `baton <subcmd> ... --flag` invocation in README.md, PROTOCOL.md, and
    template/skills/*/SKILL.md references a real subcommand and real flag in bin/baton.
 2. `template/agents.json` and every `template/scenes/*.md` parse cleanly with valid schema.
-3. Relative Markdown file links in checked docs resolve to existing files.
+3. Relative Markdown file links in checked docs (root docs, template skills,
+   docs/**, memory-service/**) resolve to existing files.
 4. No obvious hardcoded API secret tokens exist in template/ or scripts/.
 """
 from __future__ import annotations
@@ -28,6 +29,12 @@ DOC_TARGETS = [
     ROOT / "README.md",
     ROOT / "PROTOCOL.md",
     *sorted((ROOT / "template" / "skills").glob("*/SKILL.md")),
+    *sorted((ROOT / "docs").rglob("*.md")),
+    *sorted(
+        path
+        for path in (ROOT / "memory-service").rglob("*.md")
+        if ".pytest_cache" not in path.parts
+    ),
 ]
 
 SECRET_PATTERNS = [

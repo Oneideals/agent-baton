@@ -11,6 +11,8 @@ Covers:
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
 import os
 import pathlib
 import shutil
@@ -257,6 +259,126 @@ class PrepareCommitMsgTests(unittest.TestCase):
         many_msg = prep_mod.prepare_message("批量添加测试文件\n", self.repo, commit_source="message")
         self.assertIn("改动明细（27 个文件", many_msg)
         self.assertIn("- ... 等其余 2 个文件", many_msg)
+
+    def test_editor_vs_message_comment_modes(self) -> None:
+        self.assertIsNotNone(prep_mod)
+        self._git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "seed.py").write_text("seed = 1\n", encoding="utf-8")
+        self._git(self.repo, "add", "seed.py")
+        self._git(self.repo, "commit", "-qm", "chore: seed")
+        (self.repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+        self._git(self.repo, "add", "a.py")
+
+        # Editor mode (cleanup=strip): `#comment` without a space is a comment; it
+        # must not count as substantive body, so prepare injects the auto body.
+        edited = prep_mod.prepare_message(
+            "fix(core): subject\n#hash-comment-without-space\n",
+            self.repo,
+            commit_source="",
+            comment_mode="all",
+        )
+        self.assertIn("变更动机：", edited)
+        self.assertIn("改动明细（1 个文件", edited)
+        self.assertIn("`a.py`", edited)
+        self.assertIn("#hash-comment-without-space", edited)
+
+        # `-m` mode (cleanup=whitespace): `#not-a-comment` is real body content and
+        # must stay in the body instead of being treated as a stripped comment.
+        compact = prep_mod.prepare_message(
+            "fix(core): subject\n#not-a-comment\n",
+            self.repo,
+            commit_source="message",
+            comment_mode="none",
+        )
+        self.assertIn("#not-a-comment", compact)
+        self.assertLess(compact.index("#not-a-comment"), compact.index("改动文件（"))
+
+    def test_amend_with_minus_m_detects_amend_and_lists_both_files(self) -> None:
+        self.assertIsNotNone(prep_mod)
+        self._git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
+        self._git(self.repo, "add", "base.txt")
+        self._git(self.repo, "commit", "-qm", "chore: seed")
+        self._install_local_hooks(self.repo)
+
+        (self.repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+        self._git(self.repo, "add", "a.py")
+        r1 = self._git(self.repo, "commit", "-m", "新增模块 a", check=False)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+        # `git commit --amend -m` passes prepare-commit-msg source=message/empty sha;
+        # the hook must still detect amend and diff the index against HEAD~1.
+        (self.repo / "b.py").write_text("b = 2\n", encoding="utf-8")
+        self._git(self.repo, "add", "b.py")
+        r_amend = self._git(self.repo, "commit", "--amend", "-m", "更新功能", check=False)
+        self.assertEqual(r_amend.returncode, 0, r_amend.stdout + r_amend.stderr)
+        amended_body = self._git(self.repo, "log", "-1", "--format=%B").stdout
+        self.assertIn("改动明细（2 个文件", amended_body)
+        self.assertIn("`a.py`", amended_body)
+        self.assertIn("`b.py`", amended_body)
+        self.assertIn("更新功能", amended_body)
+
+
+class ActiveLeaseSummaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-lease-summary-")
+        self.repo = pathlib.Path(self.tmp.name).resolve()
+        (self.repo / ".agent-baton").mkdir(parents=True)
+        self.events = self.repo / ".agent-baton" / "events.jsonl"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, rows: list[dict]) -> None:
+        self.events.write_text(
+            "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+            encoding="utf-8",
+        )
+
+    def _iso(self, hours_ago: float) -> str:
+        ts = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago)
+        return ts.isoformat().replace("+00:00", "Z")
+
+    def test_expired_lease_is_ignored(self) -> None:
+        self.assertIsNotNone(prep_mod)
+        self._write([
+            {"kind": "start", "session_id": "s-old", "tool": "codex",
+             "ts": self._iso(5), "summary": "stale work"},
+        ])
+        self.assertEqual(prep_mod._active_lease_summary(self.repo), "")
+
+    def test_heartbeat_renews_expiry_preserves_summary_and_matches_alias(self) -> None:
+        self.assertIsNotNone(prep_mod)
+        self._write([
+            {"kind": "start", "session_id": "s1", "tool": "claude-code",
+             "ts": self._iso(6), "summary": "实现租约续期"},
+            {"kind": "heartbeat", "session_id": "s1", "tool": "cc",
+             "ts": self._iso(1), "summary": ""},
+        ])
+        self.assertEqual(prep_mod._active_lease_summary(self.repo), "实现租约续期")
+
+    def test_private_malformed_and_wrong_tool_finish_are_ignored(self) -> None:
+        self.assertIsNotNone(prep_mod)
+        self._write([
+            {"kind": "start", "session_id": "s-private", "tool": "codex",
+             "ts": self._iso(0.1), "summary": "private work", "private": True},
+            {"_malformed": 1, "raw": "broken"},
+            {"kind": "start", "session_id": "s1", "tool": "claude-code",
+             "ts": self._iso(0.5), "summary": "真实工作"},
+            {"kind": "finish", "session_id": "s1", "tool": "codex",
+             "ts": self._iso(0.4), "summary": "wrong tool"},
+            {"kind": "heartbeat", "session_id": "s1", "tool": "gemini",
+             "ts": self._iso(0.2), "summary": "other tool"},
+        ])
+        self.assertEqual(prep_mod._active_lease_summary(self.repo), "真实工作")
+
+        self._write([
+            {"kind": "start", "session_id": "s1", "tool": "agy",
+             "ts": self._iso(0.5), "summary": "real work"},
+            {"kind": "finish", "session_id": "s1", "tool": "antigravity",
+             "ts": self._iso(0.4)},
+        ])
+        self.assertEqual(prep_mod._active_lease_summary(self.repo), "")
 
 
 if __name__ == "__main__":

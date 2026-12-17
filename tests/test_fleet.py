@@ -3191,6 +3191,105 @@ class FleetSafetyAndSceneTests(unittest.TestCase):
         self.assertIn("link", changed["further_modified"])
 
 
+    def test_workspace_snapshot_tracks_ignored_files_for_ro_tamper(self) -> None:
+        fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+        (self.repo / ".gitignore").write_text(".agent-baton/\nPROGRESS.md\n.env\n", encoding="utf-8")
+        self._git("add", ".gitignore")
+        self._git("commit", "-qm", "ignore env")
+        env_file = self.repo / ".env"
+        env_file.write_text("API_KEY=one\n", encoding="utf-8")
+
+        before = fm._workspace_snapshot(self.repo, is_git=True)
+        self.assertIn(".env", before["entries"])
+        self.assertTrue(before["entries"][".env"][0].startswith("!!"))
+        self.assertTrue(bf._is_snapshot_noise(".agent-baton/fleets/r/sandboxes/w/"))
+        self.assertTrue(bf._is_snapshot_noise("./.agent-baton/fleets/r/"))
+        self.assertTrue(bf._is_snapshot_noise(".DS_Store"))
+        self.assertFalse(bf._is_snapshot_noise(".env"))
+        self.assertFalse(any(k.startswith((".agent-baton", "./.agent-baton")) for k in before["entries"]))
+        self.assertTrue(bf._diff_workspace_snapshots(
+            before, fm._workspace_snapshot(self.repo, is_git=True))["clean"])
+
+        env_file.write_text("API_KEY=two-longer\n", encoding="utf-8")
+        changed = bf._diff_workspace_snapshots(before, fm._workspace_snapshot(self.repo, is_git=True))
+        self.assertFalse(changed["clean"])
+        self.assertIn(".env", changed["further_modified"])
+
+        env_file.unlink()
+        deleted = bf._diff_workspace_snapshots(before, fm._workspace_snapshot(self.repo, is_git=True))
+        self.assertIn(".env", deleted["reverted_or_deleted"])
+
+    def test_overlay_working_tree_removes_staged_rename_source(self) -> None:
+        (self.repo / "old.py").write_text("value = 1\n", encoding="utf-8")
+        self._git("add", "old.py")
+        self._git("commit", "-qm", "add old")
+        self._git("mv", "old.py", "new.py")
+
+        sbox = self.home / "sbox-rename"
+        wt = subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "--detach", str(sbox), "HEAD"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(wt.returncode, 0, wt.stderr)
+
+        def cleanup() -> None:
+            subprocess.run(
+                ["git", "-C", str(self.repo), "worktree", "remove", "--force", str(sbox)],
+                env=self.env, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(self.repo), "worktree", "prune"],
+                env=self.env, capture_output=True, text=True,
+            )
+
+        self.addCleanup(cleanup)
+        self.assertTrue((sbox / "old.py").is_file())
+        fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+        fm._overlay_working_tree(self.repo, sbox)
+        self.assertFalse((sbox / "old.py").exists())
+        self.assertEqual((sbox / "new.py").read_text(encoding="utf-8"), "value = 1\n")
+
+    def test_sandbox_diff_excludes_sensitive_paths_and_secret_content(self) -> None:
+        sbox = self.home / "sec-sandbox"
+        sbox.mkdir()
+        iso = dict(
+            self.env,
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_SYSTEM=os.devnull,
+            GIT_AUTHOR_NAME="tester",
+            GIT_AUTHOR_EMAIL="tester@example.invalid",
+            GIT_COMMITTER_NAME="tester",
+            GIT_COMMITTER_EMAIL="tester@example.invalid",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=sbox, env=iso, check=True)
+        (sbox / "normal.py").write_text("value = 1\n", encoding="utf-8")
+        (sbox / "secret_source.py").write_text("baseline = True\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sbox), "add", "."], env=iso, check=True)
+        subprocess.run(
+            ["git", "-C", str(sbox), "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+            env=iso, check=True,
+        )
+        base = subprocess.check_output(
+            ["git", "-C", str(sbox), "rev-parse", "HEAD"], env=iso, text=True,
+        ).strip()
+        secret = "sk-" + "E" * 24
+        (sbox / "normal.py").write_text("value = 2\n", encoding="utf-8")
+        (sbox / "secret_source.py").write_text("API_KEY = '" + secret + "'\n", encoding="utf-8")
+        (sbox / ".env").write_text("hello=plain\n", encoding="utf-8")
+        (sbox / "leak.txt").write_text(secret + "\n", encoding="utf-8")
+        (sbox / "bin.dat").write_bytes(b"\x00" + secret.encode() + b"\n")
+
+        fm = bf.FleetManager(bf.Store(self.home / ".agent-baton"))
+        patch = fm._sandbox_diff(sbox, base, stat_only=False)
+        stat = fm._sandbox_diff(sbox, base, stat_only=True)
+        self.assertIn("diff --git a/normal.py b/normal.py", patch)
+        self.assertNotIn(secret, patch)
+        for hidden in ("secret_source.py", "leak.txt", "bin.dat", ".env"):
+            self.assertNotIn(hidden, patch)
+            self.assertNotIn(hidden, stat)
+        self.assertIn("normal.py", stat)
+
+
 class FleetOrchestrationContractTests(unittest.TestCase):
     """Fail-closed patch application and current-round report provenance."""
 

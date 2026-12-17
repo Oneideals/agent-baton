@@ -128,6 +128,74 @@ class VerifierTest(unittest.TestCase):
         self.assertEqual(code, 2, output)  # .gitignore is not in the manifest
         self.assertIn("extra file: .gitignore", output)
 
+    def test_manifest_null_sha256_fails_closed(self) -> None:
+        manifest = pathlib.Path(self.temp.name) / "manifest.json"
+        manifest.write_text(json.dumps({
+            "schema_version": 1,
+            "files": [{"path": "lib/core.py", "sha256": None, "mode": "100644"}],
+        }), encoding="utf-8")
+        code, output = self._run("--manifest", str(manifest))
+        self.assertEqual(code, 3, output)
+        self.assertIn("no valid sha256", output)
+
+    def test_manifest_accepts_snapshot_octal_modes(self) -> None:
+        manifest = pathlib.Path(self.temp.name) / "manifest.json"
+        files = []
+        for rel, mode in (("lib/core.py", "0644"), ("bin/tool", "0755"),
+                          (".gitignore", "0644")):
+            files.append({"path": rel, "sha256": verify.hashlib.sha256(
+                (self.tree / rel).read_bytes()).hexdigest(), "mode": mode})
+        manifest.write_text(json.dumps({"schema_version": 1, "files": files}),
+                            encoding="utf-8")
+        code, output = self._run("--manifest", str(manifest))
+        self.assertEqual(code, 0, output)
+
+    def test_manifest_snapshot_mode_still_checks_exec_bit(self) -> None:
+        (self.tree / "bin" / "tool").chmod(0o644)
+        manifest = pathlib.Path(self.temp.name) / "manifest.json"
+        files = []
+        for rel, mode in (("lib/core.py", "0644"), ("bin/tool", "0755"),
+                          (".gitignore", "0644")):
+            files.append({"path": rel, "sha256": verify.hashlib.sha256(
+                (self.tree / rel).read_bytes()).hexdigest(), "mode": mode})
+        manifest.write_text(json.dumps({"schema_version": 1, "files": files}),
+                            encoding="utf-8")
+        code, output = self._run("--manifest", str(manifest))
+        self.assertEqual(code, 2, output)
+        self.assertIn("mode differs: bin/tool", output)
+
+    def test_manifest_invalid_mode_fails_closed(self) -> None:
+        manifest = pathlib.Path(self.temp.name) / "manifest.json"
+        manifest.write_text(json.dumps({
+            "schema_version": 1,
+            "files": [{"path": "lib/core.py", "sha256": "0" * 64, "mode": "120000"}],
+        }), encoding="utf-8")
+        code, output = self._run("--manifest", str(manifest))
+        self.assertEqual(code, 3, output)
+        self.assertIn("invalid mode", output)
+
+    def test_manifest_missing_keys_fail_closed(self) -> None:
+        manifest = pathlib.Path(self.temp.name) / "manifest.json"
+        for entry in ({"path": "lib/core.py"}, {"sha256": "0" * 64}, "not-an-object"):
+            manifest.write_text(json.dumps({"schema_version": 1, "files": [entry]}),
+                                encoding="utf-8")
+            code, output = self._run("--manifest", str(manifest))
+            self.assertEqual(code, 3, f"{entry}: {output}")
+
+    def test_manifest_duplicate_path_fails_closed(self) -> None:
+        digest = verify.hashlib.sha256((self.tree / "lib" / "core.py").read_bytes()).hexdigest()
+        manifest = pathlib.Path(self.temp.name) / "manifest.json"
+        manifest.write_text(json.dumps({
+            "schema_version": 1,
+            "files": [
+                {"path": "lib/core.py", "sha256": digest},
+                {"path": "lib/core.py", "sha256": digest},
+            ],
+        }), encoding="utf-8")
+        code, output = self._run("--manifest", str(manifest))
+        self.assertEqual(code, 3, output)
+        self.assertIn("duplicate manifest path", output)
+
     def test_verifier_does_not_write(self) -> None:
         before = {p: p.read_bytes() for p in self.tree.rglob("*") if p.is_file()}
         self._run("--repo", str(self.repo), "--commit", "HEAD")

@@ -668,6 +668,44 @@ class ApiDispatcherTest(M2Case):
         )
         self.assertEqual(self.api.handle("GET", f"/v1/memories/{revoked_id}", headers=limited).status_code, 404)
 
+    def test_limited_token_cannot_mutate_or_publish_private_memory(self) -> None:
+        created = self.api.handle(
+            "POST",
+            "/v1/memories",
+            headers=self.auth_headers(**{"Idempotency-Key": "idem-private-write-create"}),
+            body=create_payload(key="project.private.write", text="private write secret", visibility="private"),
+        )
+        self.assertEqual(created.status_code, 201, created.body)
+        memory_id = created.body["memory_id"]
+        limited = self.auth_headers(LIMITED_TOKEN)
+        self.assertEqual(self.api.handle("GET", f"/v1/memories/{memory_id}", headers=limited).status_code, 404)
+        self.assertEqual(
+            self.api.handle("GET", f"/v1/memories/{memory_id}/history", headers=limited).status_code, 404
+        )
+        attempts = [
+            ("POST", f"/v1/memories/{memory_id}/revisions",
+             self.auth_headers(LIMITED_TOKEN, **{"Idempotency-Key": "idem-limited-rev"}),
+             {"expected_revision": 1, "text": "overwrite", "reason": "attempt"}),
+            ("POST", f"/v1/memories/{memory_id}/revoke",
+             self.auth_headers(LIMITED_TOKEN, **{"Idempotency-Key": "idem-limited-revoke"}),
+             {"expected_revision": 1, "reason": "attempt"}),
+            ("POST", f"/v1/memories/{memory_id}/visibility",
+             self.auth_headers(LIMITED_TOKEN, **{"Idempotency-Key": "idem-limited-vis"}),
+             {"visibility": "public", "expected_revision": 1, "reason": "attempt"}),
+            ("DELETE", f"/v1/memories/{memory_id}?expected_revision=1&reason=attempt",
+             self.auth_headers(LIMITED_TOKEN, **{"Idempotency-Key": "idem-limited-del"}),
+             None),
+        ]
+        for method, path, headers, body in attempts:
+            with self.subTest(method=method, path=path):
+                response = self.api.handle(method, path, headers=headers, body=body)
+                self.assertEqual(response.status_code, 404, response.body)
+                self.assertEqual(response.body.get("code"), "not_found")
+        owner = self.api.handle("GET", f"/v1/memories/{memory_id}", headers=self.auth_headers())
+        self.assertEqual(owner.status_code, 200, owner.body)
+        self.assertEqual(owner.body.get("text"), "private write secret")
+        self.assertEqual(owner.body.get("visibility"), "private")
+
     def test_write_endpoints_require_idempotency_and_replay(self) -> None:
         payload = create_payload()
         missing = self.api.handle("POST", "/v1/memories", headers=self.auth_headers(), body=payload)

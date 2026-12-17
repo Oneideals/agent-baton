@@ -1,9 +1,9 @@
 {
   "declared_dependencies": [],
-  "generated_at": "2026-12-16T17:11:57+00:00",
+  "generated_at": "2026-12-17T03:56:23+00:00",
   "git": {
     "available": true,
-    "commit": "7aeff392e7a206eb7cc6b42fd93a547434fc0060",
+    "commit": "ed19606315d60618b0f4b2dcfe5603d326fbe7f2",
     "note": "HEAD commit at lock refresh; hashes reflect the working tree"
   },
   "migration_source_files": [
@@ -72,7 +72,8 @@
     "2026-12-16T12:11:46+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
     "2026-12-16T14:26:30+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
     "2026-12-16T14:58:40+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
-    "2026-12-16T17:11:57+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。"
+    "2026-12-16T17:11:57+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。",
+    "2026-12-17T03:56:23+00:00: 按用户指示用 tools/hindsight_auto_update.py --refresh-lock 重新冻结当前工作树；此前授权记录中引用的锁哈希因此指向已取代的工作树。"
   ],
   "platform": {
     "machine": "arm64",
@@ -98,9 +99,9 @@
       "sha256": "92446a19fcc0757a4fc77cf9eeb7934dc131ef8fd82a8f72000681da727f63c2"
     },
     {
-      "bytes": 33799,
+      "bytes": 33912,
       "path": "service/api/app.py",
-      "sha256": "9918e16ecc0045566a2c8b08a9504ae52e251156a8789a94152be750b8221e83"
+      "sha256": "8e4cdc244408874df711874bbcb9fed40e72167d2c47fdbe364d46765bfb98fa"
     },
     {
       "bytes": 8281,
@@ -163,9 +164,9 @@
       "sha256": "f7484e6c5ab46d8c90f028a2e214221d1b6ea35df44fb7a163b17922bc419a31"
     },
     {
-      "bytes": 56341,
+      "bytes": 59843,
       "path": "service/retrieval/intelligent.py",
-      "sha256": "27463270ab323f4462c4cd24eab161df9df22cb656b7bbd8be95ce19e3d2a912"
+      "sha256": "b9866de7e2d0064e90d0079d6e94b7be5fc2c67a25d5a87fc1a0fe0bee168a36"
     },
     {
       "bytes": 30358,
@@ -198,14 +199,14 @@
       "sha256": "a1499b0493c2438c6cf38f68a38e146e13b5a4001f964033905b18a3995b8a36"
     },
     {
-      "bytes": 9011,
+      "bytes": 9183,
       "path": "clients/cli.py",
-      "sha256": "e99b06020f55e439eeccae46a39b719aec5eeb7e2dd8e1a099b48091725ee0db"
+      "sha256": "926996bf782d342e878ec1a52798e59739962779040500ae6ffa59246480f324"
     },
     {
-      "bytes": 12793,
+      "bytes": 13145,
       "path": "clients/mcp_server.py",
-      "sha256": "de805a75e2d9e87dc5438e5341557b08a7abf6fed38bdf9462191884bea1552a"
+      "sha256": "14c6bfe92f03bd759c85d6da82d2a682d6d30cfff3b5ec75f3216d33385f15a7"
     },
     {
       "bytes": 6498,
@@ -288,6 +289,6 @@
       "sha256": "ea35441085a6162e145598c9c3edd187e8b5fb0b3bf056ad40b72efc8dfaee75"
     }
   ],
-  "runtime_source_lock_sha256": "7327563d220cc3b441e844d3c07da68346e7f73585b89f5f80ad9d095aad3fa6",
+  "runtime_source_lock_sha256": "4dd0828b70cd5359e1e4787914e544718185e4df9107a92867c396a844d4adf8",
   "schema_version": 1
 }

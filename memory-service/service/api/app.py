@@ -553,11 +553,9 @@ class MemoryAPI:
         return self._write_response(result)
 
     def _get_memory(self, memory_id: str, viewer: Viewer, request_id: str) -> dict:
-        row = self._authorize_memory(memory_id, viewer, request_id)
+        self._authorize_memory(memory_id, viewer, request_id)
         projection = self.service.get_memory(memory_id)
         if projection.get("status") == "empty" and projection.get("reason") == "not_found":
-            raise NotFound(f"memory {memory_id} not found", request_id=request_id)
-        if row is not None and row["visibility"] == "private" and not viewer.can_read_private:
             raise NotFound(f"memory {memory_id} not found", request_id=request_id)
         return projection
 
@@ -567,17 +565,21 @@ class MemoryAPI:
 
     def _authorize_memory(self, memory_id: str, viewer: Viewer, request_id: str):
         row = self.service.db.conn.execute(
-            "SELECT tenant_id, scope_id FROM memories WHERE memory_id = ?", (memory_id,)
+            "SELECT m.tenant_id, m.scope_id, r.visibility"
+            " FROM memories m LEFT JOIN revisions r"
+            " ON r.memory_id = m.memory_id AND r.revision = m.current_revision"
+            " WHERE m.memory_id = ?", (memory_id,)
         ).fetchone()
         if row is None or row["tenant_id"] != viewer.tenant_id:
             raise NotFound(f"memory {memory_id} not found", request_id=request_id)
         if not viewer.allows_scope(row["scope_id"]):
             raise Forbidden("viewer is not allowed to access this scope", request_id=request_id)
-        return self.service.db.conn.execute(
-            "SELECT r.visibility FROM memories m JOIN revisions r"
-            " ON r.memory_id = m.memory_id AND r.revision = m.current_revision"
-            " WHERE m.memory_id = ?", (memory_id,)
-        ).fetchone()
+        # A private current revision is invisible to limited tokens for reads
+        # and mutations alike (revise/revoke/visibility/delete), so a limited
+        # caller can neither destroy it nor republish its text as public.
+        if row["visibility"] == "private" and not viewer.can_read_private:
+            raise NotFound(f"memory {memory_id} not found", request_id=request_id)
+        return row
 
     def _route_state(self) -> tuple[str, int]:
         try:

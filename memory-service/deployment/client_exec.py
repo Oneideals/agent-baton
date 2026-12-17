@@ -14,48 +14,109 @@ import shlex
 import stat
 import sys
 
+
+def _install_config(here: pathlib.Path) -> dict:
+    """Deployment values written next to the installed wrapper, if any.
+
+    ``deployment/install.py`` writes ``~/.config/memory-service/install.json``
+    with the checkout and baton paths it resolved at install time.  A copy
+    running straight from a checkout has no such file and discovers the paths
+    from its own location instead.
+    """
+    candidates = [here.parent / "install.json"]
+    if len(here.parents) > 1:
+        candidates.append(here.parents[1] / "install.json")
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def _looks_like_baton(path: pathlib.Path) -> bool:
+    return (path / "lib" / "baton_core.py").is_file() and (path / "bin" / "baton").is_file()
+
+
+def _baton_root_for(checkout: pathlib.Path) -> pathlib.Path | None:
+    """Find the agent-baton checkout that owns ``checkout``, by content.
+
+    Content markers rather than directory names, so renamed clones and git
+    worktrees resolve the same way as the conventional layouts:
+
+    * merged:     ``<infra>/agent-baton/memory-service`` (parent is baton)
+    * standalone: ``<infra>/memory-service`` beside ``<infra>/agent-baton``
+    """
+    for candidate in (checkout.parent, checkout, checkout.parent / "agent-baton"):
+        if _looks_like_baton(candidate):
+            return candidate
+    try:
+        siblings = sorted(checkout.parent.iterdir())
+    except OSError:
+        siblings = []
+    for sibling in siblings:
+        if sibling != checkout and _looks_like_baton(sibling):
+            return sibling
+    for parent in checkout.parents:
+        if _looks_like_baton(parent):
+            return parent
+        sibling = parent / "agent-baton"
+        if _looks_like_baton(sibling):
+            return sibling
+    return None
+
+
 def _defaults() -> tuple[str, str, str]:
     """Resolve the defaults without hard-coding a machine path.
 
     Order matters: an explicit environment variable wins, then a checkout found
-    next to this file (running from the repo), then the conventional sibling
-    layout.  ``deployment/install.py`` copies this file to
-    ``~/.config/memory-service/bin/``, where neither the repo nor its sibling is
-    reachable, so the sibling search is what makes the installed copy work.
+    from this file's own location (running from the repo), then the deployment
+    config written by install.py, then the baton CLI derived from the checkout.
+    ``deployment/install.py`` copies this file to ``~/.config/memory-service/bin/``
+    and writes ``~/.config/memory-service/install.json`` beside it, so the
+    installed copy does not depend on a home-directory convention.
     """
     here = pathlib.Path(__file__).resolve()
     home = pathlib.Path.home()
+    install = _install_config(here)
     token = pathlib.Path(
         os.environ.get("MEMORY_CLIENT_TOKEN_FILE")
+        or install.get("token_file")
         or home / ".config" / "memory-service" / "tokens" / "client.json"
     )
 
-    repo = os.environ.get("MEMORY_SERVICE_ROOT")
+    repo = os.environ.get("BATON_MEMORY_SERVICE_ROOT") or os.environ.get("MEMORY_SERVICE_ROOT")
     if not repo:
-        # Running from a checkout: <repo>/deployment/client_exec.py
+        # The installed wrapper carries the checkout chosen at install time.
+        # Resolve it before walking ancestors, otherwise a stray
+        # ~/memory-service checkout shadows the deployment configuration.
+        configured = install.get("service_root")
+        if isinstance(configured, str) and (pathlib.Path(configured) / "clients" / "memory_client.py").is_file():
+            repo = configured
+    if not repo:
+        # Running from a checkout: <repo>/deployment/client_exec.py or
+        # <baton>/memory-service/deployment/client_exec.py.
         for parent in here.parents:
-            if (parent / "clients" / "memory_client.py").is_file():
-                repo = str(parent)
+            for candidate in (parent, parent / "memory-service"):
+                if (candidate / "clients" / "memory_client.py").is_file():
+                    repo = str(candidate)
+                    break
+            if repo:
                 break
-    if not repo:
-        # Installed copy under ~/.config: search the usual infra layouts.
-        # Merged: <infra>/agent-baton/memory-service
-        # Standalone: <infra>/memory-service
-        infra = home / "Documents" / "Infra"
-        for candidate in (infra / "agent-baton" / "memory-service", infra / "memory-service"):
-            if (candidate / "clients" / "memory_client.py").is_file():
-                repo = str(candidate)
-                break
-    if not repo:
-        repo = str(home / "Documents" / "Infra" / "agent-baton" / "memory-service")
+    repo = str(repo or "")
 
-    # The baton CLI comes from the same working checkout as this service.  A
-    # separate read-only release tree used to be pinned here; that model was
-    # retired because it left the client on an older commit than the service.
-    checkout = pathlib.Path(repo)
-    baton_root = checkout.parent if checkout.parent.name == "agent-baton" else checkout
-    baton = os.environ.get("MEMORY_BATON_BIN") or str(baton_root / "bin" / "baton")
-    return str(token), repo, baton
+    baton = os.environ.get("BATON_BIN") or os.environ.get("MEMORY_BATON_BIN")
+    if not baton:
+        configured_baton = install.get("baton_bin")
+        if isinstance(configured_baton, str) and pathlib.Path(configured_baton).is_file():
+            baton = configured_baton
+    if not baton and repo:
+        baton_root = _baton_root_for(pathlib.Path(repo))
+        if baton_root is not None:
+            baton = str(baton_root / "bin" / "baton")
+    return str(token), repo, str(baton or "")
 
 
 _TOKEN_FILE, _SERVICE_ROOT, _BATON_BIN = _defaults()
@@ -108,15 +169,29 @@ def load_client_token(token_file: str | pathlib.Path | None = None) -> tuple[str
 def build_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     token, tenant, scopes = load_client_token()
+    service_root = (
+        os.environ.get("BATON_MEMORY_SERVICE_ROOT")
+        or os.environ.get("MEMORY_SERVICE_ROOT")
+        or DEFAULT_SERVICE_ROOT
+    )
+    if not service_root or not (pathlib.Path(service_root) / "clients" / "memory_client.py").is_file():
+        raise RuntimeError(
+            "memory service checkout not found; set BATON_MEMORY_SERVICE_ROOT or run deployment/install.py"
+        )
+    baton_bin = (
+        os.environ.get("BATON_BIN")
+        or os.environ.get("MEMORY_BATON_BIN")
+        or DEFAULT_BATON_BIN
+    )
     env.update(
         {
             "BATON_MEMORY_BACKEND": "service",
             "BATON_MEMORY_URL": os.environ.get("MEMORY_SERVICE_URL", DEFAULT_SERVICE_URL),
             "BATON_MEMORY_TENANT": tenant,
             "BATON_MEMORY_GLOBAL_SCOPE": os.environ.get("MEMORY_GLOBAL_SCOPE", DEFAULT_GLOBAL_SCOPE),
-            "BATON_MEMORY_SERVICE_ROOT": os.environ.get("MEMORY_SERVICE_ROOT", DEFAULT_SERVICE_ROOT),
+            "BATON_MEMORY_SERVICE_ROOT": service_root,
             "BATON_MEMORY_TOKEN": token,
-            "BATON_BIN": os.environ.get("MEMORY_BATON_BIN", DEFAULT_BATON_BIN),
+            "BATON_BIN": baton_bin,
         }
     )
     if scopes is None:
@@ -131,6 +206,10 @@ def shell_exports(env: dict[str, str]) -> str:
     for key in EXPORT_KEYS:
         if key in env:
             lines.append(f"export {key}={shlex.quote(str(env[key]))}")
+        elif key == "BATON_MEMORY_SCOPES":
+            # A token with scopes=null is unrestricted; clear any stale
+            # caller restriction left in the shell environment.
+            lines.append("unset BATON_MEMORY_SCOPES")
     return "\n".join(lines)
 
 

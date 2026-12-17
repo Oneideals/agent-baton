@@ -30,3 +30,6 @@ non-git-fleets/
 index.sqlite3
 .index.lock
 .archify/
+
+# Hindsight 运行态目录只应位于代码仓外；仓库内误建的副本不入库
+*-hindsight-formal/

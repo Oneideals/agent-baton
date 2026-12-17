@@ -47,6 +47,42 @@ _ASCII_STOP = frozenset({
     "made", "also", "just", "any", "all", "some", "more", "most", "very",
 })
 
+# Plain lowercase English words that commonly appear as conversational or
+# operational context in mixed Chinese/English questions (e.g. "上周 bug 修复
+# 的原因", "为什么 log 里报 error").  In a mixed-script query with real CJK
+# content terms these should not turn multi-hop evidence checking into a hard
+# missing-ASCII abstention when the matching memory expresses the same idea in
+# Chinese.  Concrete identifiers (hard anchors, mixed-case names, digits,
+# underscores, paths) and ordinary lowercase entity tokens remain anchors.
+_GENERIC_ASCII_QUERY_WORDS = frozenset({
+    "bug", "bugs", "error", "errors", "exception", "exceptions",
+    "log", "logs", "logging", "config", "configs", "configuration",
+    "configurations", "release", "releases", "memory", "memories",
+    "token", "tokens", "service", "services", "server", "servers",
+    "issue", "issues", "problem", "problems", "failure", "failures",
+    "fix", "fixes", "fixed", "change", "changes", "update", "updates",
+    "feature", "features", "deploy", "deployment", "cache", "queue",
+    "worker", "workers", "job", "jobs", "file", "files", "path", "paths",
+    "request", "requests", "response", "responses", "event", "events",
+    "test", "tests", "build", "run", "env", "environment",
+    "value", "values", "status", "state", "reason", "reasons", "cause",
+    "causes", "note", "notes", "doc", "docs", "message", "messages",
+    "result", "results", "option", "options", "setting", "settings",
+    "behavior", "behaviour", "work", "works", "working", "fail", "failed",
+    "failing", "database", "databases", "connection", "connections",
+    "connect", "connected", "auth", "authentication", "authorization",
+    "network", "storage", "disk", "timeout", "timeouts", "version",
+    "versions", "type", "types", "field", "fields", "check", "checks",
+    "call", "calls", "start", "stop", "end", "new", "old", "current",
+    "local", "remote", "read", "write", "load", "save", "create",
+    "delete", "remove", "add", "set", "get", "show", "list", "find",
+    "search", "query", "queries", "race", "races", "lock", "locks",
+    "thread", "threads", "latency", "deadline", "retry", "retries",
+    "limit", "limits", "window", "schedule", "bucket", "gateway",
+    "backend", "client", "clients", "http", "json", "sql",
+})
+
+
 _STOP_PHRASES = sorted(
     (
         "什么时候", "是什么", "是多少", "哪个服务", "为什么", "怎么样", "哪一天",
@@ -190,20 +226,33 @@ def anchor_parts(token: str) -> set[str]:
     return parts
 
 
-def _multihop_query_anchors(query: str, anchors: set[str]) -> set[str]:
+def _multihop_query_anchors(
+    query: str, anchors: set[str], soft_ascii: set[str] | frozenset[str] = frozenset()
+) -> set[str]:
     """Anchors that may seed entity/multi-hop resolution.
 
-    Mixed-script queries keep all anchors.  A pure ASCII natural-language
-    question only seeds multi-hop resolution through hard identifiers or
-    mixed-case proper nouns; ordinary English words (``release``, ``memory``,
-    ``token``, ...) in unrelated memories must not turn a semantic query into
-    a failed multi-hop lookup.
+    A pure ASCII natural-language question only seeds multi-hop resolution
+    through hard identifiers or mixed-case proper nouns; ordinary English words
+    (``release``, ``memory``, ``token``, ...) in unrelated memories must not
+    turn a semantic query into a failed multi-hop lookup.  Mixed-script queries
+    keep concrete identifiers and ordinary lowercase entity tokens (``orion``)
+    but drop soft generic English words when the query also carries CJK
+    content, so Chinese wording of the same concept is not rejected as a
+    missing ASCII term.
     """
     if not anchors:
         return set()
-    if _CJK_RUN.search(query or ""):
-        return set(anchors)
-    strong = set(hard_anchors(anchors))
+    if not _CJK_RUN.search(query or ""):
+        strong = set(hard_anchors(anchors))
+        for raw in _ascii_tokens(query or ""):
+            low = raw.lower()
+            if low not in anchors:
+                continue
+            if any(ch.isupper() for ch in raw) and not raw.isupper():
+                strong.add(low)
+        return strong
+    strong = set(anchors) - set(soft_ascii)
+    strong |= set(hard_anchors(anchors))
     for raw in _ascii_tokens(query or ""):
         low = raw.lower()
         if low not in anchors:
@@ -211,6 +260,20 @@ def _multihop_query_anchors(query: str, anchors: set[str]) -> set[str]:
         if any(ch.isupper() for ch in raw) and not raw.isupper():
             strong.add(low)
     return strong
+
+
+def _soft_ascii_terms(main_terms: dict[str, float]) -> set[str]:
+    """Generic lowercase English terms that should not hard-block a mixed query."""
+    has_cjk = any(
+        any("\u4e00" <= ch <= "\u9fff" for ch in token)
+        for token in main_terms
+    )
+    if not has_cjk:
+        return set()
+    return {
+        token for token in main_terms
+        if token in _GENERIC_ASCII_QUERY_WORDS
+    }
 
 
 def _script_flags(text: str) -> tuple[bool, bool]:
@@ -731,6 +794,7 @@ class IntelligentRetriever(LexicalRetriever):
         matched: list[dict],
         query_terms: dict[str, float],
         anchors: set[str],
+        soft_ascii: set[str] | frozenset[str] = frozenset(),
     ) -> tuple[str | None, list[dict], dict[tuple[str, int], list[dict]]]:
         """Directional bounded multi-hop resolution.
 
@@ -782,6 +846,7 @@ class IntelligentRetriever(LexicalRetriever):
             missing_ascii.update(
                 token for token in missing
                 if any(ch.isascii() and ch.isalpha() for ch in token)
+                and token not in soft_ascii
             )
             missing_total = sum(missing.values()) or 1.0
             for target, path in self._bounded_paths(seed, adjacency, max_hops=2):
@@ -1207,9 +1272,10 @@ class IntelligentRetriever(LexicalRetriever):
         # Two-hop resolution with path-covering bridge evidence.  The full
         # authoritative answer set is used for graph edges so a bridge record
         # that did not lexically match the query can still connect two hops.
-        multihop_anchors = _multihop_query_anchors(query, anchors)
+        soft_ascii = _soft_ascii_terms(main_terms)
+        multihop_anchors = _multihop_query_anchors(query, anchors, soft_ascii)
         multihop_outcome, multihop_records, multihop_paths = self._resolve_multihop(
-            answer_records, matched, main_terms, multihop_anchors
+            answer_records, matched, main_terms, multihop_anchors, soft_ascii
         )
         if multihop_outcome == "insufficient":
             return negative_response(

@@ -59,6 +59,9 @@ from baton_core import (
     atomic_write,
     locked,
     now_utc,
+    parse_diff_added_lines,
+    scan_text_for_secret,
+    text_contains_secret,
 )
 
 SUPPORTED_AGENTS: Dict[str, Dict[str, str]] = {
@@ -390,8 +393,10 @@ def check_recursion_guard(*, allow_nested: bool = False) -> None:
 
 
 def _is_snapshot_noise(rel: str) -> bool:
-    norm = rel.replace("\\", "/").lstrip("./")
-    if not norm:
+    norm = rel.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm == ".":
         return True
     if norm == "PROGRESS.md" or norm == ".DS_Store" or norm.endswith("/.DS_Store"):
         return True
@@ -4201,9 +4206,14 @@ class FleetManager:
             head = head_res.stdout.strip() if head_res.returncode == 0 else ""
             br_res = self._git(project, "--no-optional-locks", "symbolic-ref", "--short", "HEAD")
             branch = br_res.stdout.strip() if br_res.returncode == 0 else ""
+            noise_specs = [
+                f":(exclude,glob)**/{name}/**"
+                for name in sorted(SNAPSHOT_IGNORE_DIRS) if name != ".git"
+            ]
             st_res = self._git(
                 project, "--no-optional-locks", "-c", "core.quotepath=false",
-                "status", "--porcelain=v1", "-uall", "-z",
+                "status", "--porcelain=v1", "-uall", "--ignored", "-z",
+                "--", ".", *noise_specs,
             )
             entries: Dict[str, List[Any]] = {}
             if st_res.returncode == 0 and st_res.stdout:
@@ -4277,7 +4287,12 @@ class FleetManager:
                         shutil.copytree(src_item, dst_item, symlinks=True, dirs_exist_ok=True)
                     else:
                         shutil.copy2(src_item, dst_item, follow_symlinks=False)
-        del_res = self._git(src_project, "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=D", "-z", "HEAD")
+        # --no-renames: a staged rename must still report its old path as deleted
+        # so the stale copy in the fresh sandbox is removed.
+        del_res = self._git(
+            src_project, "-c", "core.quotepath=false", "diff", "--no-renames",
+            "--name-only", "--diff-filter=D", "-z", "HEAD",
+        )
         if del_res.returncode == 0 and del_res.stdout:
             sbox_res = dst_sandbox.resolve()
             for raw_rel in del_res.stdout.split("\0"):
@@ -5378,20 +5393,80 @@ class FleetManager:
             self._git(sandbox, "add", "-N", "--", ".", *exclude_specs, env=env)
             # `git add -N` stages nothing, so a `git diff --cached` based sensitive
             # filter is a no-op here. Discover the actual changed-path set and add a
-            # literal pathspec exclude for every sensitive path instead.
-            names = self._git(
+            # literal pathspec exclude for every sensitive path instead. A sensitive
+            # file copied to an ordinary path is not caught by path name alone, so
+            # scan the added content/blobs too and exclude those paths as well.
+            stat = self._git(
                 sandbox,
                 "-c", "core.quotepath=false",
-                "diff", "--no-renames", "--name-only", "-z", baseline_sha, "--", ".", *exclude_specs,
+                "diff", "--no-renames", "--numstat", "-z", baseline_sha, "--", ".", *exclude_specs,
                 env=env,
                 timeout=timeout,
             )
-            sensitive_excludes: List[str] = []
-            if names.returncode == 0:
-                for item in names.stdout.split("\0"):
-                    rel = item.strip()
-                    if rel and _is_sensitive_path(rel):
-                        sensitive_excludes.append(f":(exclude,literal){rel}")
+            changed_paths: List[str] = []
+            binary_paths: set[str] = set()
+            sensitive: set[str] = set()
+            if stat.returncode == 0:
+                for record in stat.stdout.split("\0"):
+                    if not record:
+                        continue
+                    parts = record.split("\t", 2)
+                    if len(parts) < 3:
+                        continue
+                    added_count, deleted_count, rel = parts
+                    if not rel:
+                        continue
+                    changed_paths.append(rel)
+                    if added_count == "-" and deleted_count == "-":
+                        binary_paths.add(rel)
+                    if _is_sensitive_path(rel):
+                        sensitive.add(rel)
+            content_candidates = [rel for rel in changed_paths if rel not in sensitive]
+            candidate_set = set(content_candidates)
+            if content_candidates:
+                scan = self._git(
+                    sandbox,
+                    "-c", "core.quotepath=false",
+                    "-c", "color.ui=false",
+                    "diff", "--no-renames", "--no-color", "--no-textconv", "--unified=0",
+                    baseline_sha, "--", ".", *exclude_specs,
+                    env=env, timeout=timeout,
+                )
+                covered: set[str] = set()
+                if scan.returncode == 0:
+                    added_by_path = parse_diff_added_lines(scan.stdout)
+                    covered = set(added_by_path)
+                    for rel, lines in added_by_path.items():
+                        has_secret = any(scan_text_for_secret(line) for line in lines)
+                        if not has_secret:
+                            continue
+                        if rel in candidate_set:
+                            sensitive.add(rel)
+                        elif rel not in sensitive:
+                            # Quoted/odd path could not be matched reliably: fail closed by
+                            # hiding every changed path rather than risk leaking the secret.
+                            sensitive.update(content_candidates)
+                # Binary, `-diff`, or other paths with no textual added lines: scan the
+                # working-tree content; if it cannot be inspected, exclude it too.
+                for rel in content_candidates:
+                    if rel in covered and rel not in binary_paths:
+                        continue
+                    p_rel = pathlib.PurePosixPath(rel)
+                    if p_rel.is_absolute() or ".." in p_rel.parts:
+                        sensitive.add(rel)
+                        continue
+                    target = sandbox / rel
+                    try:
+                        if not target.is_file() or target.is_symlink():
+                            continue
+                        if target.stat().st_size > 64 * 1024 * 1024:
+                            sensitive.add(rel)
+                            continue
+                        if text_contains_secret(target.read_bytes().decode("utf-8", errors="replace")):
+                            sensitive.add(rel)
+                    except OSError:
+                        sensitive.add(rel)
+            sensitive_excludes = [f":(exclude,literal){rel}" for rel in sorted(sensitive)]
             return self._git(
                 sandbox,
                 "-c", "core.quotepath=false",
@@ -5545,6 +5620,59 @@ class FleetManager:
             "verification_guidance": guidance,
             "workers": collected_workers,
         }
+
+    def show_worker(
+        self,
+        project: pathlib.Path,
+        worker_name: str,
+        *,
+        run_id: Optional[str] = None,
+        diff: bool = False,
+        log_tail: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Return one worker's full report, optional patch, verification, and log tail."""
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
+        if target is None:
+            known = ", ".join(w["name"] for w in manifest.get("workers", []))
+            raise ValueError(f"unknown worker {worker_name!r} in {manifest['run_id']}; available: {known}")
+        collected = self.collect(
+            project, manifest["run_id"],
+            full_worker=worker_name,
+            diff_worker=worker_name if diff else None,
+        )
+        entry = next(w for w in collected["workers"] if w["name"] == worker_name)
+        tail_text: Optional[str] = None
+        log_path = target.get("log_path")
+        if log_tail is not None and log_path:
+            try:
+                path = pathlib.Path(log_path)
+                if path.is_file():
+                    raw = path.read_bytes().decode("utf-8", errors="replace")
+                    tail_text = "\n".join(raw.splitlines()[-max(1, int(log_tail)):])
+                else:
+                    tail_text = ""
+            except OSError:
+                tail_text = ""
+        view: Dict[str, Any] = dict(entry)
+        view.update({
+            "run_id": collected["run_id"],
+            "backend": collected["backend"],
+            "goal": collected["goal"],
+            "scene": collected.get("scene"),
+            "report": entry.get("summary", ""),
+            "log_path": log_path,
+            "sandbox": target.get("sandbox"),
+            "baseline_sha": target.get("baseline_sha"),
+            "verification": (manifest.get("verifications") or {}).get(worker_name),
+            "diff_stat": entry.get("diff_stat", ""),
+            "patch": entry.get("patch") if diff else None,
+            "ro_workspace_clean": collected.get("ro_workspace_clean"),
+        })
+        if log_tail is not None:
+            view["log_tail"] = tail_text
+        return view
 
     def send_to_worker(
         self,

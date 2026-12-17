@@ -14,13 +14,21 @@ COPY = ROOT / "tests" / "fixtures" / "baton-dev-copy"
 MANIFEST = ROOT / "tests" / "fixtures" / "baton-source-manifest.json"
 
 
-@unittest.skipUnless(
-    SOURCE.is_dir() and COPY.is_dir() and MANIFEST.is_file(),
-    "M0 snapshot and source checkout are required",
-)
+@unittest.skipUnless(SOURCE.is_dir(), "agent-baton checkout is required")
 class IsolationTest(unittest.TestCase):
+    _reports: list[dict] = []
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if COPY.is_dir() and MANIFEST.is_file():
+            cls._reports = [verify(SOURCE, copy_dir=COPY, manifest_path=MANIFEST)]
+        else:
+            # No stale M0 fixture in the merged monorepo: snapshot the live
+            # source tree into a temp copy so the isolation proof still runs.
+            cls._reports = [verify(SOURCE)]
+
     def test_snapshot_never_touches_live_state(self) -> None:
-        report = verify(SOURCE, copy_dir=COPY, manifest_path=MANIFEST)
+        report = self._reports[0]
         failed = [check for check in report["checks"] if not check["ok"]]
         self.assertEqual(failed, [], failed)
         self.assertEqual(len(report["checks"]), 13)
@@ -28,10 +36,11 @@ class IsolationTest(unittest.TestCase):
         self.assertTrue(report["tree_sha256"])
 
     def test_all_checks_have_names_and_details(self) -> None:
-        report = verify(SOURCE, copy_dir=COPY, manifest_path=MANIFEST)
+        report = self._reports[0]
         names = [check["name"] for check in report["checks"]]
         self.assertEqual(len(names), len(set(names)))
         self.assertIn("snapshot excludes live state", names)
+        self.assertIn("memory stored in temp service home", names)
         self.assertIn("default home follows HOME", names)
         self.assertIn("copy has no live repo path", names)
 

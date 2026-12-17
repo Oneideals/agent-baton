@@ -234,3 +234,40 @@ def test_daily_feat_compact_and_release_tag_requires_five_sections():
 def test_leading_comment_and_blank_lines_stripped_before_classification():
     msg = "# git edit comment\n\nfix(a): ok\n\n变更动机：剥离前导注释与空行后再判定级别。\n"
     assert lint_message(msg) == (True, [])
+
+
+def test_editor_mode_strips_every_hash_line_like_git_cleanup():
+    # Git editor cleanup=strip removes any line beginning with `#` (no space needed),
+    # so a message whose only body line is `#comment...` becomes body-less.
+    msg = "fix(core): editor subject\n#this-is-a-comment-like-body-line\n"
+    ok, violations = lint_message(msg, comment_mode="all")
+    assert ok is False
+    assert any("单行无说明" in v for v in violations)
+    # Real body + non-space comment still passes; comment is dropped by Git anyway.
+    with_body = "fix(core): editor subject\n\nreal body text here\n#comment-no-space\n"
+    assert lint_message(with_body, comment_mode="all") == (True, [])
+
+
+def test_non_editor_mode_keeps_hash_prefixed_body_lines():
+    # `git commit -m ... -m "#not-a-comment"` uses cleanup=whitespace: Git keeps
+    # the `#` line verbatim, so lint must count it as substantive body.
+    msg = "fix(core): compact\n\n#not-a-comment\n"
+    assert lint_message(msg, comment_mode="none") == (True, [])
+    # `##` Tier 2 headings also survive `-m`/`baton commit` (cleanup=whitespace).
+    assert lint_message(VALID, comment_mode="none") == (True, [])
+
+
+def test_wrapper_hook_uses_git_editor_env_for_comment_semantics(tmp_path):
+    msg = tmp_path / "MSG"
+    _write_msg(msg, "fix(core): editor subject\n#this-is-a-comment-like-body-line\n")
+    base_env = {k: v for k, v in os.environ.items() if k != "BATON_TEST"}
+
+    editor_env = dict(base_env, GIT_EDITOR="vim")
+    rejected = subprocess.run(["sh", str(WRAPPER), str(msg)], env=editor_env, capture_output=True, text=True)
+    assert rejected.returncode == 1
+
+    msg_none = tmp_path / "MSG2"
+    _write_msg(msg_none, "fix(core): compact\n\n#not-a-comment\n")
+    no_editor_env = dict(base_env, GIT_EDITOR=":")
+    accepted = subprocess.run(["sh", str(WRAPPER), str(msg_none)], env=no_editor_env, capture_output=True, text=True)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr

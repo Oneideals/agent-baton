@@ -6,7 +6,7 @@
 	<string>com.__USER__.memory-projection-worker</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/opt/homebrew/bin/python3.13</string>
+		<string>__PYTHON__</string>
 		<string>-B</string>
 		<string>-m</string>
 		<string>workers.projection_worker</string>
@@ -34,7 +34,7 @@
 		<key>PYTHONPATH</key>
 		<string>__REPO_ROOT__</string>
 		<key>PATH</key>
-		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>__PATH__</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>

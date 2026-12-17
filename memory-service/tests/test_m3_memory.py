@@ -1162,6 +1162,35 @@ class IntelligentRetrievalTest(ServiceCase):
         self.assertEqual(bridged["status"], "ok")
         self.assertEqual(bridged["items"][0]["key"], "project.beta.link")
 
+    def test_mixed_script_generic_english_words_do_not_force_missing_ascii(self) -> None:
+        # Mixed CJK/English questions often use ordinary lowercase English
+        # context words ("token", "error", "log", "config").  When a matching
+        # memory expresses the same idea in Chinese, those soft words must not
+        # trigger the multi-hop missing-ASCII abstention path.
+        self.create(
+            key="project.release.notes", category="decision",
+            text="Release notes discuss token storage, memory service logs and response conventions.",
+        )
+        target_text = "刷新令牌时使用会话级互斥锁保护读取、刷新和写回，避免并发竞态。"
+        target = self.create(
+            key="project.auth.rule", category="decision",
+            text=target_text,
+        )
+        engine = FakeEngine(hits=[
+            EngineRecallHit(
+                target["memory_id"], 1, target_text,
+                1.2, {"_engine_reranker": 0.95, "_engine_final": 1.2},
+            ),
+        ])
+        api = MemoryAPI(self.service, None, engine=engine)
+        body = self.search(api, "如何避免 token 刷新竞态 error", mode="hybrid")
+        self.assertEqual(body["status"], "ok", body)
+        self.assertEqual(body["items"][0]["memory_id"], target["memory_id"])
+        # Concrete hard identifiers still need evidence in mixed queries.
+        missing = self.search(api, "如何避免 token 刷新竞态 error U999", mode="hybrid")
+        self.assertEqual(missing["status"], "empty", missing)
+        self.assertEqual(missing["items"], [])
+
     def test_lexical_and_degraded_evidence_gates(self) -> None:
         self.create(
             key="project.atlas.api", category="decision", text="Atlas api port 8001.",

@@ -454,5 +454,56 @@ class CastEngineTests(unittest.TestCase):
         self.assertNotEqual(r_missing_at.returncode, 0)
 
 
+    def test_diff_and_snapshot_hide_secret_content_and_allow_ignored_noise(self) -> None:
+        self._register_members()
+        (self.repo / ".gitignore").write_text(".env\nignored-local.txt\n", encoding="utf-8")
+        self._git("add", ".gitignore")
+        self._git("commit", "-qm", "ignore env")
+        secret = "sk-" + "B" * 24
+
+        # Ignored files are present in the snapshot (so RO tamper detection can see them)
+        # yet must not count as dirty entries that block a write scene.
+        (self.repo / ".env").write_text("API_KEY=" + secret + "\n", encoding="utf-8")
+        snap = bc.snapshot_folder(self.repo)
+        self.assertIn(".env", snap["entries"])
+        self.assertTrue(str(snap["entries"][".env"][0]).startswith("!!"))
+
+        r_impl = self._cli(
+            "fleet", "ask", "实现功能", "--scene", "implement", "--to", "codex",
+            "--model", "gpt-5.4", "--effort", "high", "--json",
+            extra_env={"MOCK_CODEX_SANDBOX": "workspace-write"},
+        )
+        self.assertEqual(r_impl.returncode, 0, r_impl.stdout + r_impl.stderr)
+
+        # Added secret content is excluded even when the path name looks benign.
+        (self.repo / "config_notes.py").write_text("API_KEY = '" + secret + "'\n", encoding="utf-8")
+        self._git("add", "config_notes.py")
+        (self.repo / "notes.txt").write_text(secret + "\n", encoding="utf-8")
+        outside = self.home / "outside-secret.txt"
+        outside.write_text("OUTSIDE_SYMLINK_MARKER\n", encoding="utf-8")
+        (self.repo / "link_out.txt").symlink_to(outside)
+        (self.repo / "normal.txt").write_text("ordinary line\n", encoding="utf-8")
+
+        block, _, raw = bc.collect_uncommitted_diff(self.repo)
+        self.assertNotIn(secret, block)
+        self.assertNotIn(secret, raw)
+        self.assertNotIn("diff --git a/config_notes.py", raw)
+        self.assertNotIn("diff --git a/notes.txt", raw)
+        self.assertNotIn("OUTSIDE_SYMLINK_MARKER", raw)
+        self.assertIn("normal.txt", raw)
+        self.assertIn("ordinary line", raw)
+
+    def test_diff_base_blob_scan_hides_secret_in_head_revision(self) -> None:
+        base = self._git("rev-parse", "HEAD").stdout.strip()
+        secret = "sk-" + "D" * 24
+        (self.repo / "notes.py").write_text("API_KEY = '" + secret + "'\n", encoding="utf-8")
+        self._git("add", "notes.py")
+        self._git("commit", "-qm", "secret note")
+        with self.assertRaises(bc.CastError) as ctx:
+            bc.collect_uncommitted_diff(self.repo, diff_base=base)
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("没有改动可审", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

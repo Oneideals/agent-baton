@@ -35,7 +35,7 @@
 ## 2. 两层固化
 
 1. **技能层**：`template/skills/baton-fleet/SKILL.md` 的描述与首要路由表默认分屏；已安装技能若链接到模板，修改立即反映在后续技能加载中。
-2. **可选 Claude Code Hook 层**：随技能提供 `fleet_display_route.py`。`SessionStart` 注入简短规则；`PreToolUse` 检查直接 Bash Baton 调用和 MCP `fleet_ask`。不匹配时返回 `permissionDecision=deny`，由协调者修正命令；不自动改写、启动、重发、停止或授权任何工具调用。
+2. **可选 Claude Code Hook 层**：随技能提供 `fleet_display_route.py`。`SessionStart` 注入简短规则；`PreToolUse` 检查直接 Bash Baton 调用和 MCP `fleet_ask`、`fleet_job_start`。不匹配时返回 `permissionDecision=deny`，由协调者修正命令；不自动改写、启动、重发、停止或授权任何工具调用。
 
 Hook 保留所有其他安全门禁与权限要求。它不返回 `allow`，也不修改 Baton CLI 的通用合同：用户直接在本人终端执行 `fleet ask` 仍是有效的显式无头调用。
 
@@ -56,7 +56,7 @@ python3 ~/.claude/skills/baton-fleet/install_display_hooks.py
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|mcp__.*__fleet_ask",
+        "matcher": "Bash|mcp__.*__fleet_ask|mcp__.*__fleet_job_start",
         "hooks": [
           {
             "type": "command",

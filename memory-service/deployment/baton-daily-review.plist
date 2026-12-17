@@ -7,13 +7,13 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>__HOME__/.config/memory-service/bin/client-exec</string>
-		<string>/opt/homebrew/bin/python3.13</string>
+		<string>__PYTHON__</string>
 		<string>-I</string>
 		<string>__BATON_ROOT__/scripts/baton_daily_review.py</string>
 		<string>--root</string>
 		<string>__HOME__/.agent-baton</string>
 		<string>--vault</string>
-		<string>/Volumes/External/同步空间/Obsidian/AI-Agents-Memory</string>
+		<string>__VAULT__</string>
 		<string>--state</string>
 		<string>__LOG_ROOT__/agent-baton/daily-review.json</string>
 		<string>--timezone</string>
@@ -21,16 +21,16 @@
 		<string>--hour</string>
 		<string>22</string>
 		<string>--require-mount</string>
-		<string>/Volumes/External</string>
+		<string>__VAULT_MOUNT__</string>
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>AGENT_BATON_HOME</key>
 		<string>__HOME__/.agent-baton</string>
 		<key>BATON_MEMORY_VAULT</key>
-		<string>/Volumes/External/同步空间/Obsidian/AI-Agents-Memory</string>
+		<string>__VAULT__</string>
 		<key>PATH</key>
-		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>__PATH__</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>

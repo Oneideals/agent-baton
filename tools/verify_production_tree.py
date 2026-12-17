@@ -8,11 +8,15 @@ deploy, a scheduled job or a manual check stops on any difference.
     2  mismatch (extra, missing, changed content, wrong mode, symlink)
     3  usage or I/O problem (bad commit, missing tree, unreadable manifest)
 
-    python3 -B tools/verify_production_tree.py --tree ../agent-baton-prod \
-        --repo . --commit prod-20261216
+    python3 -B tools/verify_production_tree.py --tree /path/to/export \
+        --repo . --commit HEAD
 
-    python3 -B tools/verify_production_tree.py --tree ../agent-baton-prod \
-        --manifest ../agent-baton-prod.manifest.json
+    python3 -B tools/verify_production_tree.py --tree /path/to/export \
+        --manifest /path/to/export.manifest.json
+
+The retired read-only release tree (agent-baton-prod) is no longer pinned;
+clients run from the working checkout, so pass whichever tree or commit is
+being verified.
 """
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ import argparse
 import hashlib
 import json
 import pathlib
+import re
 import stat
 import subprocess
 import sys
@@ -106,23 +111,59 @@ def compare(actual: dict[str, dict], expected: dict[str, dict]) -> list[str]:
         problems.append(f"missing file: {path}")
     for path in sorted(set(actual) & set(expected)):
         want, got = expected[path], actual[path]
-        if want.get("sha256") and got["sha256"] != want["sha256"]:
-            problems.append(f"content differs: {path}")
-        elif want.get("blob") and got["blob"] != want["blob"]:
-            problems.append(f"content differs: {path}")
+        if want.get("sha256"):
+            if got["sha256"] != want["sha256"]:
+                problems.append(f"content differs: {path}")
+        elif want.get("blob"):
+            if got["blob"] != want["blob"]:
+                problems.append(f"content differs: {path}")
+        else:
+            problems.append(f"unverifiable expected entry (no sha256 or blob): {path}")
         if want.get("mode") and got["mode"] != want["mode"]:
             problems.append(f"mode differs: {path} ({got['mode']} != {want['mode']})")
     return problems
 
 
+def normalize_manifest_mode(mode: object) -> str | None:
+    """Map a manifest mode onto git's regular-file modes.
+
+    Snapshots from ``snapshot_baton.py`` record octal permissions such as
+    ``0644``/``0755`` while git manifests use ``100644``/``100755``. Both
+    mean the same executable-bit contract; anything else stays invalid.
+    """
+    if mode in ("100644", "100755"):
+        return str(mode)
+    if isinstance(mode, str) and re.fullmatch(r"0?[0-7]{3}", mode):
+        return "100755" if int(mode, 8) & 0o111 else "100644"
+    return None
+
+
 def expected_from_manifest(document: dict) -> dict[str, dict]:
+    if not isinstance(document, dict):
+        raise VerifyError("manifest is not a JSON object")
     if document.get("schema_version") != SCHEMA_VERSION:
         raise VerifyError("unsupported manifest schema_version")
     files = document.get("files")
     if not isinstance(files, list):
         raise VerifyError("manifest has no files list")
-    return {item["path"]: {"sha256": item["sha256"], "mode": item.get("mode")}
-            for item in files}
+    expected: dict[str, dict] = {}
+    for index, item in enumerate(files):
+        if not isinstance(item, dict):
+            raise VerifyError(f"manifest entry {index} is not an object")
+        path = item.get("path")
+        sha256 = item.get("sha256")
+        mode = item.get("mode")
+        if not isinstance(path, str) or not path:
+            raise VerifyError(f"manifest entry {index} has no path")
+        if path in expected:
+            raise VerifyError(f"duplicate manifest path: {path}")
+        if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise VerifyError(f"manifest entry {path} has no valid sha256")
+        normalized_mode = normalize_manifest_mode(mode) if mode is not None else None
+        if mode is not None and normalized_mode is None:
+            raise VerifyError(f"manifest entry {path} has invalid mode {mode!r}")
+        expected[path] = {"sha256": sha256, "mode": normalized_mode}
+    return expected
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -144,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
                 document = json.loads(args.manifest.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise VerifyError(f"manifest unreadable: {exc}") from exc
+            if not isinstance(document, dict):
+                raise VerifyError("manifest is not a JSON object")
             expected = expected_from_manifest(document)
             source = {"manifest": str(args.manifest),
                       "commit": document.get("git_commit")}

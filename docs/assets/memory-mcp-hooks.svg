@@ -30,10 +30,10 @@
       <text x="12" y="22" fill="#BAE6FD" font-size="13" font-weight="700" font-family="'SF Mono', Menlo, monospace">baton remember (Key-Value)</text>
       <text x="12" y="44" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 6 分类: decision / lesson / plan</text>
       <text x="12" y="60" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">         preference / project / progress</text>
-      <text x="12" y="80" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 扩展字段: --scope / --confidence</text>
-      <text x="12" y="96" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">  --source-session / --expires-at</text>
-      <text x="12" y="116" fill="#FDE68A" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 同 key 覆盖；--status superseded</text>
-      <text x="12" y="132" fill="#FDE68A" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">  + --superseded-by 保留演进历史</text>
+      <text x="12" y="80" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 扩展字段: --private / --expires-at</text>
+      <text x="12" y="96" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">  旧字段 --scope/--verified 显式报错</text>
+      <text x="12" y="116" fill="#FDE68A" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 同 key 写入自动追加新修订</text>
+      <text x="12" y="132" fill="#FDE68A" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">  recall / why 保留完整演进历史</text>
       <text x="12" y="150" fill="#FDA4AF" font-size="10.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• --private 默认隔离，仅 owner 可读</text>
     </g>
 

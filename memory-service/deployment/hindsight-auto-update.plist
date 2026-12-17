@@ -10,7 +10,7 @@
 	     与 update-dev-tools 一样，机器当时在睡觉时 launchd 在唤醒后补跑一次。 -->
 	<key>ProgramArguments</key>
 	<array>
-		<string>/opt/homebrew/bin/python3.13</string>
+		<string>__PYTHON__</string>
 		<string>-I</string>
 		<string>-B</string>
 		<string>__REPO_ROOT__/tools/hindsight_auto_update.py</string>
@@ -23,7 +23,7 @@
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>__HOME__/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>__PATH_EXTENDED__</string>
 		<key>HOME</key>
 		<string>__HOME__</string>
 	</dict>

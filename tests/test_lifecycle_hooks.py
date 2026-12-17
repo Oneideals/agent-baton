@@ -70,6 +70,11 @@ class LifecycleHookTests(unittest.TestCase):
         self.assertIn("lease drift", r.stdout)
         events = (self.repo / ".agent-baton" / "events.jsonl").read_text()
         self.assertIn('"kind":"lease_drift"', events)
+        event_rows = [json.loads(line) for line in events.splitlines() if line.strip()]
+        self.assertTrue(any(
+            row.get("kind") == "workbench" and "PostToolUse touched file" in row.get("summary", "")
+            for row in event_rows
+        ), event_rows)
 
     def test_compact_and_stop_hooks_emit_context(self):
         for name in ("pre_compact.sh", "post_compact.sh", "stop.sh", "session_end.sh"):
@@ -154,6 +159,86 @@ class LifecycleHookTests(unittest.TestCase):
         ctx_sh2 = json.loads(r_sh2.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("[离线救援提示 (Offline Rescue)]", ctx_sh2)
         self.assertIn("--rescue", ctx_sh2)
+
+    def test_session_context_preserves_active_pre_turn_baseline_mid_turn(self):
+        baton_bin = str(ROOT / "bin" / "baton")
+        env = dict(self.env, BATON_BIN=baton_bin)
+
+        def run_context(payload):
+            return subprocess.run(
+                ["sh", str(ROOT / "hooks" / "session-context.sh"), "claude"],
+                input=json.dumps(payload),
+                capture_output=True, text=True, env=env, cwd=self.repo,
+            )
+
+        (self.repo / "work.txt").write_text("baseline-before-turn\n", encoding="utf-8")
+        r1 = run_context({
+            "hook_event_name": "SessionStart", "source": "startup",
+            "cwd": str(self.repo), "session_id": "s-baseline",
+        })
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        git_dir = pathlib.Path(subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "--git-dir"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = self.repo / git_dir
+        lock_p = git_dir / "baton-pre-turn.lock"
+        self.assertTrue(lock_p.is_file())
+        lock_before = lock_p.read_text(encoding="utf-8")
+
+        (self.repo / "work.txt").write_text("dirty-mid-turn\n", encoding="utf-8")
+        for source in ("compact", "resume"):
+            r2 = run_context({
+                "hook_event_name": "SessionStart", "source": source,
+                "cwd": str(self.repo), "session_id": "s-baseline",
+            })
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertTrue(lock_p.is_file(), f"lock removed on {source}")
+            self.assertEqual(lock_p.read_text(encoding="utf-8"), lock_before)
+
+        rb = subprocess.run(
+            [baton_bin, "rollback", "--project", str(self.repo), "--pre-turn", "--force", "--json"],
+            capture_output=True, text=True, env=self.env,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertEqual((self.repo / "work.txt").read_text(encoding="utf-8"), "baseline-before-turn\n")
+
+    def test_codex_pre_compact_preserves_pre_turn_lock_and_baseline(self):
+        baton_bin = str(ROOT / "bin" / "baton")
+        (self.repo / "work.txt").write_text("baseline-before-turn\n", encoding="utf-8")
+        cp = subprocess.run(
+            [baton_bin, "checkpoint", "--project", str(self.repo), "--tool", "codex",
+             "--mode", "ref", "--auto", "--phase", "pre-turn", "--summary", "baseline", "--json"],
+            capture_output=True, text=True, env=self.env,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        git_dir = pathlib.Path(subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "--git-dir"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = self.repo / git_dir
+        lock_p = git_dir / "baton-pre-turn.lock"
+        self.assertTrue(lock_p.is_file())
+        lock_before = lock_p.read_text(encoding="utf-8")
+
+        (self.repo / "work.txt").write_text("dirty-mid-turn\n", encoding="utf-8")
+        r = self.run_hook(
+            "pre_compact.sh",
+            {"session_id": "s-compact", "cwd": str(self.repo)},
+            {"BATON_BIN": baton_bin, "BATON_TOOL": "codex"},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(lock_p.is_file())
+        self.assertEqual(lock_p.read_text(encoding="utf-8"), lock_before)
+
+        rb = subprocess.run(
+            [baton_bin, "rollback", "--project", str(self.repo), "--pre-turn", "--force", "--json"],
+            capture_output=True, text=True, env=self.env,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        self.assertEqual((self.repo / "work.txt").read_text(encoding="utf-8"), "baseline-before-turn\n")
 
     def test_pre_tool_use_respects_active_lease_and_installed_post_tool_use(self):
         subprocess.run([

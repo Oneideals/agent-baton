@@ -24,7 +24,12 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 
-from baton_core import atomic_write
+from baton_core import (
+    atomic_write,
+    parse_diff_added_lines,
+    scan_text_for_secret,
+    text_contains_secret,
+)
 import baton_runtime as br
 from baton_fleet import (
     DEFAULT_COLLECT_GUIDANCE,
@@ -410,6 +415,9 @@ def _collect_untracked_diffs(
             continue
         full = folder / rel
         try:
+            if full.is_symlink():
+                skipped.append(rel)
+                continue
             if full.is_dir():
                 skipped.append(rel.rstrip("/") + "/")
                 continue
@@ -417,6 +425,16 @@ def _collect_untracked_diffs(
         except OSError:
             continue
         if len(chunks) >= max_files or total_bytes + size > max_bytes:
+            skipped.append(rel)
+            continue
+        # A secret copied from an ignored file to an ordinary untracked name
+        # must not be embedded in the prompt just because its path is benign.
+        try:
+            content = full.read_bytes()
+        except OSError:
+            skipped.append(rel)
+            continue
+        if text_contains_secret(content.decode("utf-8", errors="replace")):
             skipped.append(rel)
             continue
         diff_proc = subprocess.run(
@@ -465,22 +483,110 @@ def _format_diff_attachment(
     return f"待审改动较大（{label}，{len(encoded)} bytes），已完整写入 `{p}`，请直接读取该文件审查。", p
 
 
-def _sensitive_diff_excludes(git_base: List[str], diff_spec: List[str]) -> List[str]:
+def _sensitive_diff_excludes(
+    git_base: List[str], diff_spec: List[str], *, blob_rev: Optional[str] = None
+) -> List[str]:
+    """Pathspec excludes for sensitive paths and paths whose added content is secret.
+
+    Rename detection is disabled while classifying so both the old and new names
+    of a rename are inspected; a secret moved to a non-sensitive destination is
+    then excluded by its content rather than only by its original path.
+    """
     try:
-        names = subprocess.run(
-            git_base + ["diff", "--name-only", "-z", *diff_spec],
+        stat = subprocess.run(
+            git_base + ["diff", "--no-renames", "--numstat", "-z", *diff_spec],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
     except FileNotFoundError:
         return []
-    if names.returncode != 0 or not names.stdout:
+    if stat.returncode != 0 or not stat.stdout:
         return []
-    excludes: List[str] = []
-    for raw in names.stdout.split("\0"):
-        rel = raw.strip()
-        if rel and _is_sensitive_path(rel):
-            excludes.append(f":(exclude,literal){rel}")
-    return excludes
+    changed_paths: List[str] = []
+    added_counts: Dict[str, str] = {}
+    binary_paths: set[str] = set()
+    sensitive: set[str] = set()
+    for record in stat.stdout.split("\0"):
+        if not record:
+            continue
+        parts = record.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        added_count, deleted_count, rel = parts
+        if not rel:
+            continue
+        changed_paths.append(rel)
+        added_counts[rel] = added_count
+        if added_count == "-" and deleted_count == "-":
+            binary_paths.add(rel)
+        if _is_sensitive_path(rel):
+            sensitive.add(rel)
+    content_candidates = [rel for rel in changed_paths if rel not in sensitive]
+    candidate_set = set(content_candidates)
+    if content_candidates:
+        try:
+            scan = subprocess.run(
+                git_base + ["-c", "color.ui=false", "diff", "--no-renames", "--no-color",
+                            "--no-textconv", "--unified=0", *diff_spec, "--", "."],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+        except FileNotFoundError:
+            scan = None
+        covered: set[str] = set()
+        if scan is not None and scan.returncode == 0:
+            added_by_path = parse_diff_added_lines(scan.stdout)
+            covered = set(added_by_path)
+            for rel, lines in added_by_path.items():
+                has_secret = any(scan_text_for_secret(line) for line in lines)
+                if not has_secret:
+                    continue
+                if rel in candidate_set:
+                    sensitive.add(rel)
+                elif rel not in sensitive:
+                    # Quoted/odd path could not be matched reliably: fail closed by
+                    # excluding every changed path rather than leaking the secret.
+                    sensitive.update(content_candidates)
+        for rel in content_candidates:
+            if added_counts.get(rel) == "0" and rel not in binary_paths:
+                continue
+            if rel in covered and rel not in binary_paths:
+                continue
+            pure = pathlib.PurePosixPath(rel)
+            if pure.is_absolute() or ".." in pure.parts:
+                sensitive.add(rel)
+                continue
+            try:
+                if blob_rev:
+                    blob = subprocess.run(
+                        git_base + ["cat-file", "blob", f"{blob_rev}:{rel}"],
+                        capture_output=True, timeout=30,
+                    )
+                    if blob.returncode != 0:
+                        continue
+                    data = blob.stdout
+                else:
+                    target = pathlib.Path(folder_from_git_base(git_base)) / rel
+                    if target.is_symlink():
+                        continue
+                    if not target.exists():
+                        continue
+                    if target.is_dir() or target.stat().st_size > 64 * 1024 * 1024:
+                        sensitive.add(rel)
+                        continue
+                    data = target.read_bytes()
+            except (OSError, subprocess.SubprocessError):
+                sensitive.add(rel)
+                continue
+            if text_contains_secret(data.decode("utf-8", errors="replace")):
+                sensitive.add(rel)
+    return [f":(exclude,literal){rel}" for rel in sorted(sensitive)]
+
+
+def folder_from_git_base(git_base: List[str]) -> str:
+    """Extract the ``-C <folder>`` argument used by this module's git commands."""
+    try:
+        return git_base[git_base.index("-C") + 1]
+    except (ValueError, IndexError):
+        return "."
 
 
 def collect_uncommitted_diff(
@@ -501,10 +607,12 @@ def collect_uncommitted_diff(
             raise CastError(f"非法的 --diff 基线 {diff_base!r}：不能以 '-' 开头或为空", 1)
         clean_base = diff_base.strip()
         spec = ["HEAD"] if clean_base == "HEAD" else [f"{clean_base}...HEAD"]
-        excludes = _sensitive_diff_excludes(git_base, spec)
+        excludes = _sensitive_diff_excludes(
+            git_base, spec, blob_rev=None if clean_base == "HEAD" else "HEAD"
+        )
         try:
             proc = subprocess.run(
-                git_base + ["diff", *spec, "--", ".", *excludes],
+                git_base + ["diff", "--no-renames", *spec, "--", ".", *excludes],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             )
         except FileNotFoundError as exc:
@@ -535,7 +643,7 @@ def collect_uncommitted_diff(
 
     excludes = _sensitive_diff_excludes(git_base, ["HEAD"])
     proc = subprocess.run(
-        git_base + ["diff", "HEAD", "--", ".", *excludes],
+        git_base + ["diff", "--no-renames", "HEAD", "--", ".", *excludes],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
     )
     tracked = proc.stdout.rstrip() if proc.returncode == 0 else ""
@@ -560,9 +668,14 @@ def snapshot_folder(folder: pathlib.Path, *, max_non_git_files: int = 20000) -> 
             return [None, None]
 
     git_base = ["git", "--no-optional-locks", "-C", str(folder), "-c", "core.quotePath=false"]
+    noise_specs = [
+        f":(exclude,glob)**/{name}/**"
+        for name in sorted(SNAPSHOT_IGNORE_DIRS) if name != ".git"
+    ]
     try:
         listed = subprocess.run(
-            git_base + ["status", "--porcelain=v1", "-uall", "-z"],
+            git_base + ["status", "--porcelain=v1", "-uall", "--ignored", "-z",
+                        "--", ".", *noise_specs],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
     except FileNotFoundError:
@@ -2239,9 +2352,13 @@ def _run_ask_impl(
                 )
 
     before_snap = snapshot_folder(folder)
-    if scene["write"] and before_snap["is_git"] and before_snap["entries"] and not allow_dirty:
+    dirty_entries = [
+        rel for rel, entry in (before_snap.get("entries") or {}).items()
+        if not str(entry[0] if entry else "").startswith("!!")
+    ]
+    if scene["write"] and before_snap["is_git"] and dirty_entries and not allow_dirty:
         raise CastError(
-            f"派活目录 {folder} 存在未提交改动（{len(before_snap['entries'])} 个文件），"
+            f"派活目录 {folder} 存在未提交改动（{len(dirty_entries)} 个文件），"
             "请使用干净目录（如 git worktree）或加 --allow-dirty。",
             1,
         )

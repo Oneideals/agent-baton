@@ -10,6 +10,8 @@ import argparse
 import json
 import os
 import pathlib
+import secrets
+import select
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,71 @@ def _init_project(project: pathlib.Path) -> None:
 
 def _run(cmd: list[str], cwd: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+
+
+def _start_temp_service(copy_dir: pathlib.Path, memory_home: pathlib.Path, tmp: pathlib.Path, env: dict[str, str]):
+    """Start the snapshot copy's Memory API on loopback with a temp 0600 token file.
+
+    Returns ``(process, base_url, token, log_handle, error)``; the service runs
+    entirely from the snapshot and writes only under ``memory_home``/``tmp``.
+    """
+    service_root = copy_dir / "memory-service"
+    if not (service_root / "service" / "api" / "server.py").is_file():
+        return None, "", "", None, "snapshot has no memory-service (legacy M0 fixture)"
+    token = secrets.token_urlsafe(32)
+    token_path = tmp / "memory-service-tokens.json"
+    token_path.write_text(
+        json.dumps({"tokens": [{
+            "token": token, "tenant_id": "local", "can_read_private": True,
+            "actor": "m0-isolation-probe",
+        }]}),
+        encoding="utf-8",
+    )
+    os.chmod(token_path, 0o600)
+    log_path = tmp / "memory-service.log"
+    log_handle = log_path.open("w", encoding="utf-8")
+    bootstrap = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(service_root)!r})\n"
+        "from service.api.server import main\n"
+        "raise SystemExit(main(sys.argv[1:]))\n"
+    )
+    cmd = [
+        sys.executable, "-I", "-B", "-c", bootstrap,
+        "--home", str(memory_home), "--token-file", str(token_path),
+        "--host", "127.0.0.1", "--port", "0",
+    ]
+    server_env = {
+        "PATH": env.get("PATH", "/usr/bin:/bin"),
+        "HOME": env.get("HOME", str(tmp)),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TZ": "UTC",
+    }
+    proc = subprocess.Popen(
+        cmd, cwd=str(tmp), env=server_env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=log_handle, text=True,
+    )
+    ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+    line = proc.stdout.readline().strip() if ready else ""
+    if ready and line:
+        try:
+            base_url = str(json.loads(line)["listening"])
+        except (ValueError, KeyError, TypeError):
+            base_url = ""
+        if base_url:
+            return proc, base_url, token, log_handle, ""
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    log_handle.close()
+    try:
+        log_text = log_path.read_text(encoding="utf-8", errors="replace").strip()[-300:]
+    except OSError:
+        log_text = ""
+    return None, "", "", None, f"memory service failed to start: {log_text or line or 'no listening line'}"
 
 
 def verify(source: pathlib.Path, *, copy_dir: pathlib.Path | None = None, manifest_path: pathlib.Path | None = None) -> dict:
@@ -77,14 +144,44 @@ def verify(source: pathlib.Path, *, copy_dir: pathlib.Path | None = None, manife
         first = status.stdout.splitlines()[0] if status.stdout else ""
         check("status inspects temp project", first == f"project: {project.resolve()}", first)
 
-        remembered = _run([baton, "remember", "--tool", "test", "--project", str(project), "--key", "m0-smoke", "--category", "lesson", "--text", "synthetic isolation probe", "--verified"], tmp, env)
-        check("remember runs", remembered.returncode == 0, remembered.stderr.strip()[:200])
-        check("remember returns id", bool(remembered.stdout.strip()), remembered.stdout.strip()[:80])
+        memory_home = tmp / "memory-home"
+        proc, base_url, token, log_handle, service_error = _start_temp_service(copy_dir, memory_home, tmp, env)
+        baton_env = dict(env)
+        if base_url:
+            baton_env.update({
+                "BATON_MEMORY_BACKEND": "service",
+                "BATON_MEMORY_URL": base_url,
+                "BATON_MEMORY_TOKEN": token,
+                "BATON_MEMORY_TENANT": "local",
+                "BATON_MEMORY_RETRIES": "0",
+                "BATON_MEMORY_TIMEOUT_MS": "5000",
+            })
+        try:
+            remembered = _run([baton, "remember", "--tool", "test", "--project", str(project), "--key", "m0-smoke", "--category", "lesson", "--text", "synthetic isolation probe"], tmp, baton_env)
+            check("remember runs", remembered.returncode == 0, (remembered.stderr.strip() or service_error)[:200])
+            check("remember returns id", bool(remembered.stdout.strip()), remembered.stdout.strip()[:80])
 
-        recalled = _run([baton, "recall", "--project", str(project)], tmp, env)
-        check("recall finds memory", recalled.returncode == 0 and "m0-smoke" in recalled.stdout, recalled.stdout.strip()[:200])
-        events = project / ".agent-baton" / "events.jsonl"
-        check("memory landed in synthetic project", events.is_file() and "synthetic isolation probe" in events.read_text(encoding="utf-8"))
+            recalled = _run([baton, "recall", "--project", str(project)], tmp, baton_env)
+            check("recall finds memory", recalled.returncode == 0 and "m0-smoke" in recalled.stdout, recalled.stdout.strip()[:200])
+            events = project / ".agent-baton" / "events.jsonl"
+            legacy_leak = events.is_file() and "synthetic isolation probe" in events.read_text(encoding="utf-8")
+            why = _run([baton, "why", "m0-smoke", "--project", str(project), "--json"], tmp, baton_env)
+            check(
+                "memory stored in temp service home",
+                (memory_home / "governance.sqlite3").is_file() and not legacy_leak
+                and why.returncode == 0 and "synthetic isolation probe" in why.stdout,
+                (why.stderr.strip() or ("legacy project event log received memory" if legacy_leak else ""))[:200],
+            )
+        finally:
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if log_handle is not None:
+                log_handle.close()
         check("temp baton home created", (home / "projects.json").is_file(), str(home))
 
         # The default home must follow HOME rather than the developer's real home.

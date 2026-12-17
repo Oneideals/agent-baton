@@ -24,7 +24,7 @@ Run `baton fleet show` first whenever you need the live list of installed CLIs/A
 - For default splits, select a working visible `hc` or `tmux` backend explicitly; do not let `auto` fall back to stdlib `pty`. If visible mode is unavailable, report the prerequisite and wait for the user to choose a different mode; never silently use `ask`, `--bg`, or another display.
 - An explicit request to run the raw `baton fleet ask` command counts as headless intent; mentioning it in a quoted example, log, complaint, or task material does not. A prior headless task does not authorize new headless tasks.
 - `run_in_background` is only how the coordinator's shell waits; it creates neither splits nor floats and is not permission to select headless execution.
-- The optional `fleet_display_route.py` Claude Code Hook reinforces this policy for direct Bash Baton calls and MCP `fleet_ask`. It denies mismatched calls without rewriting commands, granting permission, launching workers, or cancelling them. See `docs/runbooks/fleet-display-routing.md` in the Baton repository for installation and coverage limits.
+- The optional `fleet_display_route.py` Claude Code Hook reinforces this policy for direct Bash Baton calls and MCP `fleet_ask` / `fleet_job_start`. It denies mismatched calls without rewriting commands, granting permission, launching workers, or cancelling them. See `docs/runbooks/fleet-display-routing.md` in the Baton repository for installation and coverage limits.
 
 ## Native Sessions — Permissions Separate from Task Mode
 

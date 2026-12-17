@@ -1,8 +1,4 @@
-# Known false positives: SHA-256 lock/evidence digests and the literal reason="secret"
-# used in the M1 privacy acceptance scenario. The m6/... entries are kept because
-# baseline commit 168a2c1 still contains that pre-reorganisation path.
-m6/M6-PREFLIGHT-PREP-20261215.json:generic-api-key:6
-m6/M6-PREFLIGHT-PREP-20261215.json:generic-api-key:25
-eval/acceptance/M6-PREFLIGHT-PREP-20261215.json:generic-api-key:6
-eval/acceptance/M6-PREFLIGHT-PREP-20261215.json:generic-api-key:25
+# Known false positives: the literal reason="secret" used in the M1 privacy
+# acceptance scenario. M6 preflight evidence lives in the private records
+# archive (see docs/private/README.md), not in this repository.
 tools/m1_acceptance.py:generic-api-key:96

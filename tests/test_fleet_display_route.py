@@ -106,6 +106,22 @@ class DisplayRoutingTests(unittest.TestCase):
         # The CLI/domain validator rejects this value, not the display guard.
         self.assertFalse(self.denied("baton fleet dispatch --split --backend hc --web-domain '--bg' --goal x"))
 
+    def test_compound_raw_prompt_beginning_with_non_baton_command(self):
+        self.assertEqual(
+            route.requested_mode("cd /repo && baton fleet ask --scene review x"), "headless"
+        )
+        self.assertEqual(
+            route.requested_mode("git status && baton fleet dispatch --float --backend hc --goal x"), "float"
+        )
+        self.assertEqual(
+            route.requested_mode("请执行 git status; baton fleet dispatch --bg --goal x"), "headless"
+        )
+        self.assertEqual(route.requested_mode("日志如下：\nbaton fleet ask x"), "split")
+        self.prompt("cd /repo && baton fleet ask --scene review x")
+        self.assertFalse(self.denied("cd /repo && baton fleet ask --scene review x"))
+        self.prompt("git status && baton fleet dispatch --float --backend hc --goal x")
+        self.assertFalse(self.denied("git status && baton fleet dispatch --float --backend hc --goal x"))
+
     def test_simple_wrappers_and_multiple_calls(self):
         self.prompt("调查")
         for command in ["X=1 /some/path/baton fleet ask x", "env X=1 baton fleet ask x",

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -552,6 +553,209 @@ class McpSurfaceTests(unittest.TestCase):
         ho_data = json.loads(ho_ext["result"]["content"][0]["text"])
         self.assertEqual(ho_data["transcript_turns"], 0)
         self.assertNotIn("OUTSIDE_EXFIL_MARKER", pathlib.Path(ho_data["handoff_md_path"]).read_text(encoding="utf-8"))
+
+    def test_amend_from_context_and_finish_schema_and_forwarding(self):
+        by_name = {t["name"]: t for t in bm.handle_request(
+            {"jsonrpc": "2.0", "id": 900, "method": "tools/list"}, self.store
+        )["result"]["tools"]}
+        amend_props = by_name["amend"]["inputSchema"]["properties"]
+        self.assertIn("from_context", amend_props)
+        finish_props = by_name["finish"]["inputSchema"]["properties"]
+        for key in ("push", "squash", "no_squash", "why", "problem", "cause", "solution",
+                    "tradeoff", "compat", "root_causes", "release_notes", "file_notes",
+                    "verifications", "risks", "rollback"):
+            self.assertIn(key, finish_props)
+
+        # MCP amend with from_context consumes the active lease summary.
+        start = bm.handle_request({
+            "jsonrpc": "2.0", "id": 901, "method": "tools/call",
+            "params": {"name": "start", "arguments": {
+                "project": str(self.project), "tool": "codex",
+                "summary": "MCP-AMEND-CONTEXT-MARKER", "files": ["a.py"], "session": "s-mcp-ctx",
+            }},
+        }, self.store)
+        self.assertFalse(start["result"].get("isError"), start)
+        (self.project / "a.py").write_text("content\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "add", "a.py"], check=True, env=TEST_ENV)
+        amended = bm.handle_request({
+            "jsonrpc": "2.0", "id": 902, "method": "tools/call",
+            "params": {"name": "amend", "arguments": {
+                "project": str(self.project), "tool": "codex",
+                "from_context": True, "commit_type": "fix", "tier": "compact",
+            }},
+        }, self.store)
+        self.assertFalse(amended["result"].get("isError"), amended)
+        log = subprocess.run(
+            ["git", "-C", str(self.project), "log", "-1", "--format=%B"],
+            capture_output=True, text=True, check=True, env=TEST_ENV,
+        ).stdout
+        self.assertIn("MCP-AMEND-CONTEXT-MARKER", log)
+
+        # MCP finish forwards body flags, squash and explicit push to Store.finish.
+        with mock.patch.object(self.store, "finish", return_value={"id": "ev"}) as finish_mock:
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 903, "method": "tools/call",
+                "params": {"name": "finish", "arguments": {
+                    "project": str(self.project), "tool": "codex", "session": "s-mcp-ctx",
+                    "summary": "done", "issues": [{"id": "I-1", "status": "open", "text": "todo"}],
+                    "push": True, "squash": True, "why": "W", "problem": "P", "cause": "C",
+                    "solution": "S", "tradeoff": "T", "compat": "K", "rollback": "R",
+                    "root_causes": [{"title": "rc"}], "release_notes": ["rn"],
+                    "file_notes": {"a.py": "note"}, "verifications": ["pytest"],
+                    "risks": ["risk"],
+                }},
+            }, self.store)
+        self.assertFalse(res["result"].get("isError"), res)
+        kwargs = finish_mock.call_args.kwargs
+        self.assertTrue(kwargs["push"])
+        self.assertTrue(kwargs["squash"])
+        self.assertEqual(kwargs["why"], "W")
+        self.assertEqual(kwargs["problem"], "P")
+        self.assertEqual(kwargs["cause"], "C")
+        self.assertEqual(kwargs["solution"], "S")
+        self.assertEqual(kwargs["tradeoff"], "T")
+        self.assertEqual(kwargs["compat"], "K")
+        self.assertEqual(kwargs["rollback"], "R")
+        self.assertEqual(kwargs["root_causes"], [{"title": "rc"}])
+        self.assertEqual(kwargs["release_notes"], ["rn"])
+        self.assertEqual(kwargs["file_notes"], {"a.py": "note"})
+        self.assertEqual(kwargs["verifications"], ["pytest"])
+        self.assertEqual(kwargs["risks"], ["risk"])
+
+
+    def test_commit_amend_release_schema_and_forwarding(self):
+        by_name = {t["name"]: t for t in bm.handle_request(
+            {"jsonrpc": "2.0", "id": 910, "method": "tools/list"}, self.store
+        )["result"]["tools"]}
+        for tool_name in ("commit", "amend"):
+            self.assertIn("release", by_name[tool_name]["inputSchema"]["properties"])
+
+        with mock.patch.object(self.store, "commit", return_value={}) as commit_mock:
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 911, "method": "tools/call",
+                "params": {"name": "commit", "arguments": {
+                    "project": str(self.project), "tool": "codex", "summary": "release commit",
+                    "tier": "compact", "release": True,
+                }},
+            }, self.store)
+        self.assertFalse(res["result"].get("isError"), res)
+        self.assertEqual(commit_mock.call_args.kwargs["tier"], "full")
+
+        with mock.patch.object(self.store, "commit", return_value={}) as commit_mock:
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 912, "method": "tools/call",
+                "params": {"name": "commit", "arguments": {
+                    "project": str(self.project), "tool": "codex", "summary": "compact commit",
+                    "tier": "compact", "release": False,
+                }},
+            }, self.store)
+        self.assertFalse(res["result"].get("isError"), res)
+        self.assertEqual(commit_mock.call_args.kwargs["tier"], "compact")
+
+        with mock.patch.object(self.store, "amend", return_value={}) as amend_mock:
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 913, "method": "tools/call",
+                "params": {"name": "amend", "arguments": {
+                    "project": str(self.project), "tool": "codex", "summary": "release amend",
+                    "tier": "compact", "release": True,
+                }},
+            }, self.store)
+        self.assertFalse(res["result"].get("isError"), res)
+        self.assertEqual(amend_mock.call_args.kwargs["tier"], "full")
+
+        with mock.patch.object(self.store, "amend", return_value={}) as amend_mock:
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 914, "method": "tools/call",
+                "params": {"name": "amend", "arguments": {
+                    "project": str(self.project), "tool": "codex", "summary": "compact amend",
+                    "release": False,
+                }},
+            }, self.store)
+        self.assertFalse(res["result"].get("isError"), res)
+        self.assertIsNone(amend_mock.call_args.kwargs["tier"])
+
+
+    def test_fleet_show_returns_worker_report_patch_and_log_tail(self):
+        self.assertIsNotNone(bm.baton_fleet)
+        rdir = self.project / ".agent-baton" / "fleets" / "run-show"
+        rdir.mkdir(parents=True)
+        log_path = rdir / "fix.log"
+        log_path.write_text("line1\nline2\nline3\n", encoding="utf-8")
+        report_path = rdir / "fix.md"
+        report_path.write_text("FULL REPORT\n", encoding="utf-8")
+        manifest = {
+            "run_id": "run-show",
+            "backend": "hc",
+            "goal": "inspect worker",
+            "brief_path": str(rdir / "brief.md"),
+            "workers": [{
+                "name": "fix",
+                "agent": "codex",
+                "mode": "rw",
+                "task": "fix task",
+                "terminal": "t-fix",
+                "report_path": str(report_path),
+                "log_path": str(log_path),
+                "sandbox": str(rdir / "sbox"),
+                "baseline_sha": "abc123",
+            }],
+        }
+        (rdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        collected = {
+            "run_id": "run-show",
+            "backend": "hc",
+            "goal": "inspect worker",
+            "scene": None,
+            "ro_workspace_clean": True,
+            "workers": [{
+                "name": "fix",
+                "agent": "codex",
+                "mode": "rw",
+                "task": "fix task",
+                "summary": "FULL REPORT",
+                "diff_stat": "1 file changed",
+                "patch": "diff --git a/a.py b/a.py\n+hello",
+            }],
+        }
+        with mock.patch.object(bm.baton_fleet.FleetManager, "collect", return_value=collected) as collect_mock:
+            res = bm.handle_request({
+                "jsonrpc": "2.0", "id": 920, "method": "tools/call",
+                "params": {"name": "fleet_show", "arguments": {
+                    "project": str(self.project), "worker": "fix",
+                    "run_id": "run-show", "diff": True, "log_tail": 2,
+                }},
+            }, self.store)
+            self.assertFalse(res["result"].get("isError"), res)
+            data = json.loads(res["result"]["content"][0]["text"])
+            self.assertEqual(data["report"], "FULL REPORT")
+            self.assertIn("diff --git a/a.py", data["patch"])
+            self.assertEqual(data["log_tail"], "line2\nline3")
+            self.assertEqual(data["sandbox"], str(rdir / "sbox"))
+            self.assertEqual(data["baseline_sha"], "abc123")
+            self.assertTrue(data["ro_workspace_clean"])
+            kwargs = collect_mock.call_args.kwargs
+            self.assertEqual(kwargs.get("full_worker"), "fix")
+            self.assertEqual(kwargs.get("diff_worker"), "fix")
+
+            no_diff = bm.handle_request({
+                "jsonrpc": "2.0", "id": 921, "method": "tools/call",
+                "params": {"name": "fleet_show", "arguments": {
+                    "project": str(self.project), "worker": "fix", "run_id": "run-show",
+                }},
+            }, self.store)
+            self.assertFalse(no_diff["result"].get("isError"), no_diff)
+            self.assertIsNone(json.loads(no_diff["result"]["content"][0]["text"])["patch"])
+            self.assertIsNone(collect_mock.call_args.kwargs.get("diff_worker"))
+
+            unknown = bm.handle_request({
+                "jsonrpc": "2.0", "id": 922, "method": "tools/call",
+                "params": {"name": "fleet_show", "arguments": {
+                    "project": str(self.project), "worker": "missing", "run_id": "run-show",
+                }},
+            }, self.store)
+            self.assertTrue(unknown["result"].get("isError"), unknown)
+            self.assertIn("unknown worker", unknown["result"]["content"][0]["text"])
+            self.assertEqual(collect_mock.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -165,6 +165,7 @@ class CommitRedesignTests(unittest.TestCase):
                 self.repo, tool="codex", squash=True, push=True,
                 summary="feat(core): complete feature [DONE]",
                 problem="trailing wip", cause="multi-step iteration", solution="consolidate",
+                compat="EXPLICIT-COMPAT-SYNC",
                 release_notes=["完成新模块发布"],
                 verifications=["pytest -> all passed"],
             )
@@ -177,6 +178,10 @@ class CommitRedesignTests(unittest.TestCase):
         note = self.store._read_baton_note(self.repo, "HEAD")
         self.assertIsNotNone(note)
         self.assertTrue(any(i.get("id") == "BUG-9" for i in (note or {}).get("issues", [])))
+        self.assertEqual((note or {}).get("problem"), "trailing wip")
+        self.assertEqual((note or {}).get("cause"), "multi-step iteration")
+        self.assertEqual((note or {}).get("solution"), "consolidate")
+        self.assertEqual((note or {}).get("compat"), "EXPLICIT-COMPAT-SYNC")
 
     def test_pre_push_blocks_unconsolidated_wip_on_main_but_allows_wip_branch(self):
         remote = self.home / "remote-hook.git"
@@ -257,6 +262,9 @@ class CommitRedesignTests(unittest.TestCase):
         )
 
         # Real commit targeting --lease s-ctx commits ONLY target.py and preserves other_staged.py!
+        latest_ref_before = _git(
+            self.repo, "rev-parse", "--verify", self.store._latest_ref_for_branch("main"), env=self.env,
+        ).stdout.strip()
         r_cm = self._run_cli(
             "commit", "--project", str(self.repo), "--tool", "codex",
             "--lease", "s-ctx", "--from-context", "--type", "fix",
@@ -268,6 +276,13 @@ class CommitRedesignTests(unittest.TestCase):
         self.assertEqual(cm_data["tier"], "compact")
         self.assertEqual(cm_data["files"], ["target.py"])
         self.assertTrue(cm_data["note_written"])
+        self.assertIn("other_staged.py", cm_data.get("remaining_dirty_files", []))
+        self.assertNotIn("remaining_checkpoint_ref", cm_data)
+        # --only leaves the pre-existing safety checkpoint ref untouched.
+        latest_ref_after = _git(
+            self.repo, "rev-parse", "--verify", self.store._latest_ref_for_branch("main"), env=self.env,
+        ).stdout.strip()
+        self.assertEqual(latest_ref_after, latest_ref_before)
         self.assertEqual(
             _git(self.repo, "diff", "--cached", "--name-only", env=self.env).stdout.splitlines(),
             ["other_staged.py"],
@@ -373,6 +388,106 @@ class CommitRedesignTests(unittest.TestCase):
                 why="test strict", stage_all=True, strict_hooks=True,
             )
         self.assertIn("drift", str(drift_err.exception))
+
+    def test_amend_preserves_structured_tier2_provenance_and_explicit_compat(self) -> None:
+        (self.repo / "parser.py").write_text("def parse():\n    return 1\n", encoding="utf-8")
+        c1 = self.store.commit(
+            self.repo, tool="codex", commit_type="feat", tier="full",
+            summary="feat(parser): release structured provenance",
+            problem="PROBLEM-AMEND-MARKER",
+            cause="CAUSE-AMEND-MARKER",
+            solution="SOLUTION-AMEND-MARKER",
+            tradeoff="TRADEOFF-AMEND-MARKER",
+            compat="COMPAT-AMEND-MARKER",
+            release_notes=["发布说明标记"],
+            verifications=["pytest amend -> passed"],
+            stage_all=True,
+        )
+        self.assertTrue(c1["committed"], c1)
+        note1 = self.store._read_baton_note(self.repo, "HEAD") or {}
+        self.assertEqual(note1.get("problem"), "PROBLEM-AMEND-MARKER")
+        self.assertEqual(note1.get("cause"), "CAUSE-AMEND-MARKER")
+        self.assertEqual(note1.get("solution"), "SOLUTION-AMEND-MARKER")
+        self.assertEqual(note1.get("tradeoff"), "TRADEOFF-AMEND-MARKER")
+        self.assertEqual(note1.get("compat"), "COMPAT-AMEND-MARKER")
+
+        # Amending only the summary must keep the original Tier 2 rationale
+        # fields and explicit compatibility statement, not reject or collapse.
+        amended = self.store.amend(
+            self.repo, tool="codex",
+            summary="feat(parser): release structured provenance amended",
+        )
+        self.assertTrue(amended["amended"], amended)
+        body = _git(self.repo, "log", "-1", "--pretty=%B", env=self.env).stdout
+        for marker in (
+            "PROBLEM-AMEND-MARKER", "CAUSE-AMEND-MARKER",
+            "SOLUTION-AMEND-MARKER", "TRADEOFF-AMEND-MARKER",
+            "COMPAT-AMEND-MARKER",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn("兼容既有命令行、配置与数据格式。", body)
+        self.assertNotIn("未提供", body)
+        note2 = self.store._read_baton_note(self.repo, "HEAD") or {}
+        self.assertEqual(note2.get("problem"), "PROBLEM-AMEND-MARKER")
+        self.assertEqual(note2.get("compat"), "COMPAT-AMEND-MARKER")
+
+    def test_amend_preserves_structured_root_causes_list(self) -> None:
+        (self.repo / "roots.py").write_text("roots = 1\n", encoding="utf-8")
+        c1 = self.store.commit(
+            self.repo, tool="codex", commit_type="fix", tier="full",
+            summary="fix(roots): structured root cause provenance",
+            root_causes=[{
+                "title": "RC-TITLE-MARKER",
+                "symptom": "RC-SYMPTOM-MARKER",
+                "cause": "RC-CAUSE-MARKER",
+                "fixes": ["RC-FIX-MARKER"],
+                "tradeoff": "RC-TRADEOFF-MARKER",
+            }],
+            compat="RC-COMPAT-MARKER",
+            release_notes=["根因说明发布"],
+            verifications=["pytest roots -> passed"],
+            stage_all=True,
+        )
+        self.assertTrue(c1["committed"], c1)
+        amended = self.store.amend(
+            self.repo, tool="codex",
+            summary="fix(roots): structured root cause provenance amended",
+        )
+        self.assertTrue(amended["amended"], amended)
+        body = _git(self.repo, "log", "-1", "--pretty=%B", env=self.env).stdout
+        for marker in (
+            "RC-TITLE-MARKER", "RC-SYMPTOM-MARKER", "RC-CAUSE-MARKER",
+            "RC-FIX-MARKER", "RC-TRADEOFF-MARKER", "RC-COMPAT-MARKER",
+        ):
+            self.assertIn(marker, body)
+        self.assertNotIn("兼容既有命令行、配置与数据格式。", body)
+
+    def test_amend_from_context_records_lease_ids_and_checkpoint_refs(self) -> None:
+        self.store.start(
+            self.repo, "codex", "CTX-AMEND-LEASE-MARKER", ["app.py"], session_id="s-ctx-amend",
+        )
+        (self.repo / "work.py").write_text("work = 1\n", encoding="utf-8")
+        cp = self.store.checkpoint(self.repo, "codex", "CTX-AMEND-CHECKPOINT-MARKER")
+        self.assertTrue(cp.get("committed"), cp)
+        (self.repo / "work.py").unlink()
+
+        amended = self.store.amend(self.repo, tool="codex", from_context=True)
+        self.assertTrue(amended["amended"], amended)
+        body = _git(self.repo, "log", "-1", "--pretty=%B", env=self.env).stdout
+        self.assertIn("CTX-AMEND-LEASE-MARKER", body)
+        note = self.store._read_baton_note(self.repo, "HEAD") or {}
+        self.assertIn("s-ctx-amend", note.get("lease_ids", []))
+        checkpoints = note.get("checkpoints", [])
+        self.assertTrue(checkpoints, note)
+        for ref in checkpoints:
+            self.assertTrue(
+                str(ref).startswith("refs/baton/checkpoints/"),
+                f"expected a checkpoint ref, got {ref!r}",
+            )
+        # The referenced unique checkpoint ref must exist in the repo.
+        for ref in checkpoints:
+            resolved = _git(self.repo, "rev-parse", "--verify", str(ref), env=self.env)
+            self.assertEqual(resolved.returncode, 0, resolved.stderr)
 
     def test_auto_ref_checkpoint_on_codex_and_antigravity_stop_and_compact_hooks(self):
         # 1) Codex pre_compact hook auto-creates a ref snapshot on dirty worktree
@@ -492,6 +607,69 @@ class CommitRedesignTests(unittest.TestCase):
         self.assertIn("[Baton 防漏提交检查]", res.stderr)
         self.assertIn("untracked.py", res.stderr)
 
+    def test_from_context_hints_include_open_issues_without_lease_or_checkpoint(self):
+        self.store.start(self.repo, "codex", "record issue lease", [], session_id="s-issue")
+        self.store.finish(
+            self.repo, "codex", "record open issue", "s-issue",
+            issues=[{"id": "BUG-42", "status": "open", "text": "修复登录超时"}],
+        )
+        ctx = self.store._collect_commit_context(self.repo)
+        self.assertEqual(ctx["summary_hint"], "BUG-42: 修复登录超时")
+        self.assertIn("未解决问题：BUG-42: 修复登录超时", ctx["why_hint"])
+
+        (self.repo / "app.py").write_text("v = 2\n", encoding="utf-8")
+        dry = self.store.commit(
+            self.repo, tool="codex", commit_type="fix", from_context=True,
+            stage_all=True, dry_run=True,
+        )
+        self.assertTrue(dry["dry_run"])
+        self.assertIn("BUG-42", dry["subject"])
+        self.assertIn("BUG-42", dry["message"])
+
+        amend_dry = self.store.amend(
+            self.repo, tool="codex", commit_type="fix", from_context=True,
+            dry_run=True,
+        )
+        self.assertTrue(amend_dry["dry_run"])
+        self.assertIn("BUG-42", amend_dry["subject"])
+        self.assertIn("BUG-42", amend_dry["message"])
+
+    def test_finish_push_why_only_is_compact_and_partial_full_fields_restore_staging(self):
+        # F4 regression: --why alone must stay compact (no placeholder body),
+        # and partial Tier 2 fields must fail closed before committing.
+        with mock.patch.dict(os.environ):
+            os.environ["BATON_TEST"] = ""
+            os.environ.pop("GIT_EDITOR", None)
+            os.environ.pop("BATON_SKIP_PREPARE_MSG", None)
+            self.store.start(self.repo, "codex", "finish why lease", [], session_id="s-why")
+            (self.repo / "why.py").write_text("why = 1\n", encoding="utf-8")
+            event = self.store.finish(
+                self.repo, "codex", "why only finish", "s-why",
+                push=True, why="只提供变更动机。",
+            )
+            sync = event.get("git_sync") or {}
+            self.assertTrue(sync.get("committed"), sync)
+            self.assertEqual(sync.get("tier"), "compact", sync)
+            body = _git(self.repo, "log", "-1", "--format=%B").stdout
+            self.assertIn("变更动机：只提供变更动机。", body)
+            self.assertNotIn("未提供", body)
+
+            head_before = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+            self.store.start(self.repo, "codex", "finish partial lease", [], session_id="s-partial")
+            (self.repo / "partial.py").write_text("p = 1\n", encoding="utf-8")
+            _git(self.repo, "add", "partial.py", env=self.env)
+            partial = self.store.finish(
+                self.repo, "codex", "partial finish fields", "s-partial",
+                push=True, why="动机", problem="只提供现象字段",
+            )
+            psync = partial.get("git_sync") or {}
+            self.assertFalse(psync.get("committed"), psync)
+            self.assertTrue(psync.get("push_error"), psync)
+            self.assertEqual(_git(self.repo, "rev-parse", "HEAD").stdout.strip(), head_before)
+            staged = _git(self.repo, "diff", "--cached", "--name-only").stdout.splitlines()
+            self.assertIn("partial.py", staged, psync)
+            self.assertNotIn("partial.py", _git(self.repo, "log", "-1", "--name-only").stdout.splitlines())
+
     def test_pre_push_requires_allow_force_push_on_main_rewind_or_delete(self):
         remote = self.home / "main-guard.git"
         subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
@@ -541,6 +719,26 @@ class CommitRedesignTests(unittest.TestCase):
             text=True, capture_output=True,
         )
         self.assertEqual(r_feat.returncode, 0, r_feat.stdout + r_feat.stderr)
+
+
+    def test_amend_excludes_sensitive_path_present_in_head(self):
+        # HEAD introduced a sensitive-named path (content does not match secret regexes).
+        (self.repo / ".env").write_text("BATON_MODE=local\n", encoding="utf-8")
+        (self.repo / "feature.py").write_text("flag = True\n", encoding="utf-8")
+        _git(self.repo, "add", ".env", "feature.py", env=self.env)
+        _git(self.repo, "commit", "--no-verify", "-qm", "feat: add feature and env", env=self.env)
+
+        amended = self.store.amend(
+            self.repo, tool="codex", summary="feat: add feature without env",
+        )
+        self.assertTrue(amended["amended"])
+        self.assertEqual(amended["unstaged_sensitive"], [".env"])
+        committed = _git(self.repo, "ls-tree", "-r", "--name-only", "HEAD", env=self.env).stdout.splitlines()
+        self.assertIn("feature.py", committed)
+        self.assertNotIn(".env", committed)
+        # Worktree copy is preserved; only the index/commit is cleaned.
+        self.assertTrue((self.repo / ".env").is_file())
+        self.assertEqual((self.repo / ".env").read_text(encoding="utf-8"), "BATON_MODE=local\n")
 
 
 if __name__ == "__main__":

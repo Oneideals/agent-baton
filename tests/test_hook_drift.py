@@ -4,6 +4,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -28,18 +29,15 @@ class HookDriftTests(unittest.TestCase):
         # A global hooksPath in an isolated HOME; never touch the real ~/.githooks.
         self.global_hooks = self.home / ".githooks"
         self.global_hooks.mkdir(parents=True)
-        for name in (
-            "pre-push",
-            "prepare-commit-msg",
-            "commit_msg_prepare.py",
-            "commit-msg",
-            "commit_msg_lint.py",
-            "post-commit",
-            "pre-commit",
-        ):
+        sys.path.insert(0, str(ROOT / "lib"))
+        from baton_core import Store
+
+        for name, req_exec in Store.GIT_HOOK_SPECS:
             src = CANONICAL_DIR / name
             if src.exists():
-                shutil.copyfile(src, self.global_hooks / name)
+                dst = self.global_hooks / name
+                shutil.copyfile(src, dst)
+                dst.chmod(0o755 if req_exec else 0o644)
         self._git(["config", "--global", "core.hooksPath", str(self.global_hooks)])
         self.repo = self.home / "repo"
         self.repo.mkdir()
@@ -90,6 +88,20 @@ class HookDriftTests(unittest.TestCase):
         report = json.loads(j.stdout)
         self.assertTrue(report["drift"])
         self.assertEqual(report["projects"][0]["files"]["pre-push"], "drift")
+
+    def test_non_executable_hook_is_drift(self):
+        self.register()
+        (self.global_hooks / "pre-push").chmod(0o644)
+        r = self.run_doctors()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pre-push=drift", r.stdout)
+        self.assertIn("overall: drift", r.stdout)
+
+    def test_non_executable_python_helper_is_not_drift(self):
+        self.register()
+        (self.global_hooks / "commit_msg_lint.py").chmod(0o644)
+        r = self.run_doctors()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_no_local_hookspath_inherits_global(self):
         self.register()

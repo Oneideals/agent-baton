@@ -10,11 +10,11 @@ This fixture starts the real loopback service (stdlib HTTP, temp home, temp
 their public ``Store`` signatures; only the storage underneath changes.
 
 The service root comes from ``BATON_MEMORY_SERVICE_ROOT`` or, when that is
-unset, from a ``memory-service`` checkout next to this repository.  There is
-no hard-coded home path: CI checks out only this repository, so a machine
-specific path would make the whole suite fail there.  When no checkout is
-found, the tests that need the service are skipped with an explicit reason
-rather than failing with an opaque port error.
+unset, from the ``memory-service/`` checkout inside this monorepo (or, for a
+standalone layout, a ``memory-service`` checkout next to this repository).
+There is no hard-coded home path.  When no checkout is found, the tests that
+need the service are skipped with an explicit reason rather than failing with
+an opaque port error.
 """
 import contextlib
 import json
@@ -43,10 +43,10 @@ def _candidate_roots():
     if explicit:
         yield pathlib.Path(explicit).expanduser()
         return
-    # Sibling checkout: <infra>/agent-baton + <infra>/memory-service
-    yield REPO_ROOT.parent / "memory-service"
-    # Nested checkout, for repositories that vendor it as a subdirectory.
+    # Merged monorepo: <baton>/memory-service
     yield REPO_ROOT / "memory-service"
+    # Standalone layout: <infra>/agent-baton + <infra>/memory-service
+    yield REPO_ROOT.parent / "memory-service"
 
 
 def _service_root():
@@ -182,6 +182,20 @@ def memory_service(monkeypatch):
         yield server
 
 
+@pytest.fixture(autouse=True)
+def clean_ambient_git_editor(monkeypatch):
+    """Keep direct hook invocations independent of the runner's GIT_EDITOR.
+
+    Git exports GIT_EDITOR to real hooks (``:`` without an editor, the editor
+    value with one), and the commit-message hooks key their ``#``-comment
+    cleanup semantics off it.  Tests that call ``hooks/commit-msg`` directly do
+    not run under Git, so an inherited GIT_EDITOR (for example ``true`` in a
+    harness shell) would flip them into editor cleanup mode.  Clear it here;
+    tests that exercise a hook mode pass it explicitly to the subprocess.
+    """
+    monkeypatch.delenv("GIT_EDITOR", raising=False)
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     """Report a missing memory-service checkout as a skip, not a failure.
@@ -200,7 +214,7 @@ def pytest_runtest_makereport(item, call):
         report.longrepr = (
             f"{item.nodeid}\n"
             "Skipped: memory-service checkout not found. Set BATON_MEMORY_SERVICE_ROOT "
-            "or place a memory-service checkout next to this repository."
+            "or place a memory-service checkout under this repository."
         )
 
 
@@ -234,7 +248,7 @@ def pytest_collection_modifyitems(config, items):
         return
     skip = pytest.mark.skip(
         reason="memory-service checkout not found; set BATON_MEMORY_SERVICE_ROOT "
-               "or place a memory-service checkout next to this repository"
+               "or place a memory-service checkout under this repository"
     )
     for item in items:
         if item.module.__name__.split(".")[-1] in _SERVICE_ONLY_MODULES:
@@ -247,7 +261,7 @@ def client_scope_grant(monkeypatch):
 
     The default fixture leaves ``BATON_MEMORY_SCOPES`` unset, which the port
     reads as an unrestricted identity.  Production builds that variable from
-    the *current* project scope ids (``deployment/m6_client_exec.py``), so a
+    the *current* project scope ids (``deployment/client_exec.py``), so a
     test that never narrows the client cannot see an authorization bug.
     Call with a scope-id iterable to narrow, or ``None`` to restore.
     """

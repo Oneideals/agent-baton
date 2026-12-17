@@ -3,7 +3,8 @@
 documented Hindsight deployment.
 
 The Memory Service runtime still imports Python standard-library modules only.
-The optional semantic engine runs as a separate process under ``../memory-service-hindsight-formal/venv``
+The optional semantic engine runs as a separate process under the engine venv
+resolved by ``tools/paths.py`` (``<infra>/memory-service-hindsight-formal/venv``)
 with the already-approved M0.5 assets; this tool records ``pip freeze`` and the
 SHA-256 of the existing model/package lock without installing or upgrading
 anything.
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import platform
 import subprocess
@@ -24,12 +26,14 @@ import tomllib
 from datetime import datetime, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 RUNTIME_DIRS = ("service", "clients", "contracts", "adapters", "workers")
 from tools.paths import engine_home
 
 ENGINE_HOME = engine_home()
 ENGINE_VENV = ENGINE_HOME / "venv"
-ENGINE_VENV_REL = f"../{ENGINE_HOME.name}/venv"
+ENGINE_VENV_REL = os.path.relpath(ENGINE_VENV, ROOT)
 ENGINE_LOCK = ROOT / "locks" / "hindsight-lock.json"
 SMOKE = (
     "import pathlib, sys, tempfile;"

@@ -75,6 +75,26 @@ class CliTests(unittest.TestCase):
         self.assertIn("visible", text)
         self.assertNotIn("hidden", text)
 
+    def test_cli_workbench_project_scopes_event_and_files(self) -> None:
+        self.run_cli("init", str(self.repo))
+        r = self.run_cli(
+            "workbench", "--project", str(self.repo), "--tool", "codex",
+            "--summary", "project visible", "--file", "a",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [
+            json.loads(line)
+            for line in (self.repo / ".agent-baton" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        hits = [row for row in rows if row.get("summary") == "project visible"]
+        self.assertEqual(len(hits), 1, rows)
+        self.assertEqual(hits[0]["kind"], "workbench")
+        self.assertEqual(hits[0]["project"], str(self.repo.resolve()))
+        self.assertEqual(hits[0]["files"], ["a"])
+        global_path = pathlib.Path(self.env["AGENT_BATON_HOME"]) / "workbench.jsonl"
+        self.assertNotIn("project visible", global_path.read_text(encoding="utf-8") if global_path.exists() else "")
+
     def test_doctor_fails_on_malformed_jsonl(self):
         home = pathlib.Path(self.env["AGENT_BATON_HOME"])
         home.mkdir(parents=True)
@@ -93,6 +113,86 @@ class CliTests(unittest.TestCase):
         rows = [json.loads(x) for x in (d / "events.jsonl").read_text().splitlines()]
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0]["ts"].endswith("Z"))
+
+    def test_cli_finish_forwards_commit_body_flags(self):
+        remote = self.home / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(remote)], check=True)
+        self.run_cli("init", str(self.repo))
+
+        # Tier 1 (--why only): why lands in the compact body as 变更动机
+        r_start = self.run_cli(
+            "start", "--project", str(self.repo), "--tool", "claude",
+            "--summary", "fix a", "--file", "a", "--session", "s-finish-why",
+        )
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        (self.repo / "a").write_text("patched for finish why")
+        r_why = self.run_cli(
+            "finish", "--project", str(self.repo), "--tool", "claude",
+            "--summary", "调整配置", "--session", "s-finish-why", "--push",
+            "--why", "WHY-MARKER-123",
+        )
+        self.assertEqual(r_why.returncode, 0, r_why.stdout + r_why.stderr)
+        body_why = subprocess.run(
+            ["git", "-C", str(self.repo), "log", "-1", "--format=%B"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn("WHY-MARKER-123", body_why)
+
+        # Tier 2 (structured flags): every flag value must reach its section
+        r_start2 = self.run_cli(
+            "start", "--project", str(self.repo), "--tool", "claude",
+            "--summary", "fix a more", "--file", "a", "--session", "s-finish-full",
+        )
+        self.assertEqual(r_start2.returncode, 0, r_start2.stderr)
+        (self.repo / "a").write_text("patched for finish full flags")
+        r = self.run_cli(
+            "finish", "--project", str(self.repo), "--tool", "claude",
+            "--summary", "修复配置加载", "--session", "s-finish-full", "--push",
+            "--problem", "PROBLEM-MARKER-123",
+            "--cause", "CAUSE-MARKER-123",
+            "--solution", "SOLUTION-MARKER-123",
+            "--tradeoff", "TRADEOFF-MARKER-123",
+            "--compat", "COMPAT-MARKER-123",
+            "--release-note", "RELNOTE-MARKER-123",
+            "--verification", "VERIFY-MARKER-123",
+            "--risk", "RISK-MARKER-123",
+            "--rollback", "ROLLBACK-MARKER-123",
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        body = subprocess.run(
+            ["git", "-C", str(self.repo), "log", "-1", "--format=%B"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        for marker in (
+            "PROBLEM-MARKER-123", "CAUSE-MARKER-123",
+            "SOLUTION-MARKER-123", "TRADEOFF-MARKER-123", "COMPAT-MARKER-123",
+            "RELNOTE-MARKER-123", "VERIFY-MARKER-123", "RISK-MARKER-123",
+            "ROLLBACK-MARKER-123",
+        ):
+            self.assertIn(marker, body)
+        # A single structured root cause must not be emitted twice
+        self.assertEqual(body.count("PROBLEM-MARKER-123"), 1)
+
+    def test_cli_amend_from_context_collects_lease_summary_and_why(self):
+        self.run_cli("init", str(self.repo))
+        r_start = self.run_cli(
+            "start", "--project", str(self.repo), "--tool", "codex",
+            "--summary", "CTX-AMEND-SUMMARY-MARKER", "--file", "a", "--session", "s-ctx",
+        )
+        self.assertEqual(r_start.returncode, 0, r_start.stderr)
+        (self.repo / "a").write_text("context amend content\n")
+        r = self.run_cli(
+            "amend", "--project", str(self.repo), "--tool", "codex",
+            "--from-context", "--json",
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        body = subprocess.run(
+            ["git", "-C", str(self.repo), "log", "-1", "--format=%B"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn("CTX-AMEND-SUMMARY-MARKER", body)
+        self.assertIn("变更动机：", body)
 
     def test_cli_remember_recall_and_review(self):
         r = self.run_cli(

@@ -48,11 +48,26 @@ TOOLS = [
         "properties": {"project": {"type": "string"}, "tool": {"type": "string"},
                        "session": {"type": "string"}, "summary": {"type": "string"}},
         "required": ["tool", "session"]}},
-    {"name": "finish", "description": "Close a lease", "inputSchema": {
+    {"name": "finish", "description": "Close a lease (never pushes unless push=true is explicitly requested)", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "tool": {"type": "string"},
                        "session": {"type": "string"}, "summary": {"type": "string"},
-                       "issues": {"type": "array", "items": {"type": "object"}}},
+                       "issues": {"type": "array", "items": {"type": "object"}},
+                       "push": {"type": "boolean"},
+                       "squash": {"type": "boolean"},
+                       "no_squash": {"type": "boolean"},
+                       "why": {"type": "string"},
+                       "problem": {"type": "string"},
+                       "cause": {"type": "string"},
+                       "solution": {"type": "string"},
+                       "tradeoff": {"type": "string"},
+                       "compat": {"type": "string"},
+                       "root_causes": {"type": "array", "items": {"type": "object"}},
+                       "release_notes": {"type": "array", "items": {"type": "string"}},
+                       "file_notes": {"type": "object"},
+                       "verifications": {"type": "array", "items": {"type": "string"}},
+                       "risks": {"type": "array", "items": {"type": "string"}},
+                       "rollback": {"type": "string"}},
         "required": ["tool", "session", "summary"]}},
     {"name": "checkpoint", "description": "Create a local snapshot (defaults to zero-pollution chained ref mode; never pushes)", "inputSchema": {
         "type": "object",
@@ -68,15 +83,8 @@ TOOLS = [
         "properties": {"tool": {"type": "string"}, "key": {"type": "string"},
                        "category": {"type": "string"}, "text": {"type": "string"},
                        "project": {"type": "string"},
-                       "files": {"type": "array", "items": {"type": "string"}},
-                       "status": {"type": "string", "enum": ["active", "superseded"]},
-                       "verified": {"type": "boolean"},
                        "private": {"type": "boolean"},
-                       "scope": {"type": "string"},
-                       "source_session": {"type": "string"},
-                       "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-                       "expires_at": {"type": "string"},
-                       "superseded_by": {"type": "string"}},
+                       "expires_at": {"type": "string"}},
         "required": ["tool", "key", "category", "text"]}},
     {"name": "recall", "description": "Retrieve durable memories", "inputSchema": {
         "type": "object",
@@ -110,6 +118,7 @@ TOOLS = [
             "summary": {"type": "string"},
             "commit_type": {"type": "string"},
             "tier": {"type": "string", "enum": ["auto", "compact", "full", "1", "2"]},
+            "release": {"type": "boolean"},
             "why": {"type": "string"},
             "problem": {"type": "string"},
             "cause": {"type": "string"},
@@ -138,6 +147,7 @@ TOOLS = [
             "summary": {"type": "string"},
             "commit_type": {"type": "string"},
             "tier": {"type": "string", "enum": ["auto", "compact", "full", "1", "2"]},
+            "release": {"type": "boolean"},
             "why": {"type": "string"},
             "problem": {"type": "string"},
             "cause": {"type": "string"},
@@ -154,6 +164,7 @@ TOOLS = [
             "files": {"type": "array", "items": {"type": "string"}},
             "lease": {"type": "string"},
             "all": {"type": "boolean"},
+            "from_context": {"type": "boolean"},
             "dry_run": {"type": "boolean"},
             "strict_hooks": {"type": "boolean"},
         }}},
@@ -534,6 +545,21 @@ def _handle_finish(store: baton_core.Store, arguments: Dict[str, Any], project: 
         _req_str(arguments, "summary"),
         _req_str(arguments, "session"),
         issues=_opt_dict_list(arguments, "issues"),
+        push=_parse_bool(arguments.get("push"), False),
+        root_causes=_opt_dict_list(arguments, "root_causes"),
+        release_notes=_opt_str_list(arguments, "release_notes"),
+        file_notes=_opt_str_dict(arguments, "file_notes"),
+        no_squash=_parse_bool(arguments.get("no_squash"), False),
+        squash=_parse_bool(arguments.get("squash"), False),
+        verifications=_opt_str_list(arguments, "verifications"),
+        risks=_opt_str_list(arguments, "risks"),
+        rollback=_opt_str(arguments, "rollback"),
+        why=_opt_str(arguments, "why"),
+        problem=_opt_str(arguments, "problem"),
+        cause=_opt_str(arguments, "cause"),
+        solution=_opt_str(arguments, "solution"),
+        tradeoff=_opt_str(arguments, "tradeoff"),
+        compat=_opt_str(arguments, "compat"),
     )
 
 
@@ -645,12 +671,13 @@ def _reject_mojibake_tree(value: Any, path: str = "arguments") -> None:
 
 def _handle_commit(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
     _reject_mojibake_tree(arguments, "commit")
+    release = _parse_bool(arguments.get("release"), False)
     return store.commit(
         project,
         tool=_opt_str(arguments, "tool") or "agent",
         summary=_opt_str(arguments, "summary"),
         commit_type=_opt_str(arguments, "commit_type"),
-        tier=_opt_str(arguments, "tier") or "auto",
+        tier="full" if release else (_opt_str(arguments, "tier") or "auto"),
         why=_opt_str(arguments, "why"),
         problem=_opt_str(arguments, "problem"),
         cause=_opt_str(arguments, "cause"),
@@ -675,12 +702,13 @@ def _handle_commit(store: baton_core.Store, arguments: Dict[str, Any], project: 
 
 def _handle_amend(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
     _reject_mojibake_tree(arguments, "amend")
+    release = _parse_bool(arguments.get("release"), False)
     return store.amend(
         project,
         tool=_opt_str(arguments, "tool") or "agent",
         summary=_opt_str(arguments, "summary"),
         commit_type=_opt_str(arguments, "commit_type"),
-        tier=_opt_str(arguments, "tier"),
+        tier="full" if release else _opt_str(arguments, "tier"),
         why=_opt_str(arguments, "why"),
         problem=_opt_str(arguments, "problem"),
         cause=_opt_str(arguments, "cause"),
@@ -698,6 +726,7 @@ def _handle_amend(store: baton_core.Store, arguments: Dict[str, Any], project: p
         lease_id=_opt_str(arguments, "lease"),
         stage_all=_parse_bool(arguments.get("all"), False),
         dry_run=_parse_bool(arguments.get("dry_run"), False),
+        from_context=_parse_bool(arguments.get("from_context"), False),
         strict_hooks=_parse_bool(arguments.get("strict_hooks"), False),
     )
 
@@ -969,6 +998,7 @@ def _handle_fleet_clean(store: baton_core.Store, arguments: Dict[str, Any], proj
 def _handle_fleet_job_start(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
     if baton_jobs is None:
         raise RuntimeError("baton_jobs module unavailable")
+    deps = _opt_str_list(arguments, "depends_on") or []
     request = {
         "project": str(project.resolve()),
         "task": _req_str(arguments, "task"),
@@ -987,8 +1017,8 @@ def _handle_fleet_job_start(store: baton_core.Store, arguments: Dict[str, Any], 
         "protected_tests": _opt_str_list(arguments, "protected_tests") or [],
         "verify_timeout": float(_parse_int(arguments.get("verify_timeout"), 600, "verify_timeout", min_value=1) or 600),
         "fixups": _parse_int(arguments.get("fixups"), 0, "fixups", min_value=0) or 0,
+        "depends_on": deps,
     }
-    deps = _opt_str_list(arguments, "depends_on") or []
     return baton_jobs.start_background(project, request, depends_on=deps)
 
 

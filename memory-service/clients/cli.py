@@ -20,10 +20,12 @@ def _parse_scope(value: str) -> dict:
 
 
 def _client(args: argparse.Namespace) -> MemoryClient:
-    base_url = args.url or os.environ.get("MEMORY_URL") or "http://127.0.0.1:8787"
-    token = args.token or os.environ.get("MEMORY_TOKEN")
+    base_url = (args.url or os.environ.get("BATON_MEMORY_URL")
+                or os.environ.get("MEMORY_URL") or "http://127.0.0.1:8787")
+    token = (args.token or os.environ.get("BATON_MEMORY_TOKEN")
+             or os.environ.get("MEMORY_TOKEN"))
     if not token:
-        raise SystemExit("error: --token or MEMORY_TOKEN is required")
+        raise SystemExit("error: --token or BATON_MEMORY_TOKEN/MEMORY_TOKEN is required")
     return MemoryClient(base_url, token)
 
 
@@ -34,8 +36,8 @@ def _emit(response) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="memory-cli", description="Independent memory service CLI")
-    parser.add_argument("--url", default=None, help="service URL (default $MEMORY_URL or http://127.0.0.1:8787)")
-    parser.add_argument("--token", default=None, help="bearer token (default $MEMORY_TOKEN)")
+    parser.add_argument("--url", default=None, help="service URL (default $BATON_MEMORY_URL, $MEMORY_URL or http://127.0.0.1:8787)")
+    parser.add_argument("--token", default=None, help="bearer token (default $BATON_MEMORY_TOKEN or $MEMORY_TOKEN)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("create", help="create a memory")

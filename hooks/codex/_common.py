@@ -255,6 +255,32 @@ def _clear_turn_lock(root: str) -> None:
         pass
 
 
+def _capture_turn_lock(root: str):
+    if not root:
+        return None
+    git_dir, _, _ = _git_turn_state(root)
+    if not git_dir:
+        return None
+    lp = pathlib.Path(git_dir) / "baton-pre-turn.lock"
+    try:
+        if lp.is_file():
+            return lp, lp.read_bytes()
+    except OSError:
+        pass
+    return None
+
+
+def _restore_turn_lock(saved) -> None:
+    if not saved:
+        return
+    lp, data = saved
+    try:
+        lp.write_bytes(data)
+        os.chmod(lp, 0o600)
+    except OSError:
+        pass
+
+
 def git_repo_state(cwd: str, *, timeout: float = 2.0) -> Tuple[str, str, str, int]:
     try:
         start_dir = _dir_for_git_hint(cwd)
@@ -583,7 +609,13 @@ def run_anchor_hook(hook_dir: pathlib.Path, default_event: str) -> int:
             write_last_anchor(root, payload, ev_name, branch, head, dirty_count)
         except Exception:
             pass
+    # PreCompact happens mid-turn: the post-turn checkpoint must not clear the
+    # active pre-turn lock, or the next write would replace the turn baseline.
+    keep_lock = default_event == "pre_compact"
+    saved_lock = _capture_turn_lock(root) if (keep_lock and root) else None
     auto_cp = _maybe_auto_checkpoint(cli, root, ev_name, payload, dirty_count, timeout=cp_timeout)
+    if saved_lock is not None:
+        _restore_turn_lock(saved_lock)
     if root and default_event in ("stop", "session_end"):
         _clear_turn_lock(root)
     if root and (not is_session_end or auto_cp):

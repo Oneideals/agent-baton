@@ -8,7 +8,8 @@ the isolated venv in place or reports through Alma that a human is needed.
 The tool never starts, stops or restarts Hindsight, the worker or the running
 service.  When the Hindsight API is listening on loopback it refuses the
 in-place venv swap and notifies a human to stop the engine and service first.
-Otherwise it only replaces ``../memory-service-hindsight-formal/venv`` and the pinned version
+Otherwise it only replaces the engine venv resolved by ``tools/paths.py``
+(``<infra>/memory-service-hindsight-formal/venv``) and the pinned version
 constants; it never touches the governance database, tokens or memory text,
 and never enables a feature flag.
 
@@ -41,6 +42,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from tools.paths import engine_home
 
 ENGINE_HOME = engine_home()
@@ -335,7 +338,11 @@ def local_drift() -> list[str]:
     drifted |= set(_drift(source.get("migration_source_files") or [], migration))
     expected_pyproject = source.get("pyproject_sha256")
     pyproject = ROOT / "pyproject.toml"
-    if expected_pyproject and (not pyproject.is_file() or sha256_file(pyproject) != expected_pyproject):
+    # A lock without a pyproject hash is incomplete: treating the absent field
+    # as "nothing to compare" would let a drifted pyproject pass silently.
+    if (not isinstance(expected_pyproject, str) or not expected_pyproject
+            or not pyproject.is_file()
+            or sha256_file(pyproject) != expected_pyproject):
         drifted.add("pyproject.toml")
     return sorted(drifted)
 
@@ -586,23 +593,64 @@ def _git_metadata() -> dict:
 
 
 def _previous_venvs() -> list[pathlib.Path]:
-    return sorted(p for p in ENGINE_HOME.glob("hindsight-venv-prev-*") if p.is_dir())
+    """Previous venvs ordered oldest to newest by recorded version.
+
+    Directory names carry release versions, so lexicographic order puts
+    ``1.10.0`` before ``1.9.0`` and would prune the newest backup. Unknown
+    names sort first so a well-formed backup is always preferred for keeping.
+    """
+    def key(path: pathlib.Path) -> tuple[bool, tuple[int, int, int], str]:
+        version = semver(path.name.removeprefix("hindsight-venv-prev-"))
+        return (version is not None, version or (0, 0, 0), path.name)
+
+    return sorted((p for p in ENGINE_HOME.glob("hindsight-venv-prev-*") if p.is_dir()),
+                  key=key)
+
+
+def _write_swap_marker(version: str, previous: pathlib.Path) -> None:
+    payload = {"version": version, "previous": previous.name, "started_at": now()}
+    SWAP_MARKER.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _read_swap_marker() -> dict:
+    try:
+        payload = json.loads(SWAP_MARKER.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def recover_interrupted_swap() -> str | None:
     """Undo a swap that died between the rename and the reinstall.
 
-    The marker is what makes this decidable: a venv that exists mid-clone
-    looks identical to a healthy one, so its presence alone cannot tell a
-    crash from a finished install.
+    The marker names the exact previous directory written before the rename,
+    so recovery can tell the two crash points apart even when older backups
+    are still on disk: if that directory exists the rename happened and
+    whatever sits at the venv path is a partial clone; if it does not, the
+    rename never ran and the healthy venv must not be touched.
     """
     if not SWAP_MARKER.exists():
         return None
+    marker = _read_swap_marker()
+    previous_name = marker.get("previous")
+    if isinstance(previous_name, str) and previous_name:
+        candidate = ENGINE_HOME / previous_name
+        if candidate.parent != ENGINE_HOME or not candidate.is_dir():
+            # Crash before ``VENV.rename(previous)``: the live venv is still
+            # the working install, so only the stale marker is cleared.
+            SWAP_MARKER.unlink(missing_ok=True)
+            return "cleared swap marker; kept existing venv"
+        if VENV.exists():
+            shutil.rmtree(VENV, ignore_errors=True)
+        candidate.rename(VENV)
+        SWAP_MARKER.unlink(missing_ok=True)
+        return f"restored {VENV.name} from {candidate.name}"
+
+    # Legacy text markers did not name the previous directory. Only a single
+    # backup makes recovery unambiguous; with several, leave both for a human.
     previous = _previous_venvs()
     if len(previous) != 1:
         return None
-    # Whatever sits at the venv path now is a partial clone, never a working
-    # install: the real one is the previous copy the marker names.
     if VENV.exists():
         shutil.rmtree(VENV, ignore_errors=True)
     previous[-1].rename(VENV)
@@ -639,7 +687,7 @@ def install_into_venv(version: str) -> dict:
     previous = ENGINE_HOME / f"hindsight-venv-prev-{pinned}"
     if previous.exists():
         shutil.rmtree(previous)
-    SWAP_MARKER.write_text(f"{now()} swapping to {version}\n", encoding="utf-8")
+    _write_swap_marker(version, previous)
     VENV.rename(previous)
     try:
         _clone(previous, VENV)
