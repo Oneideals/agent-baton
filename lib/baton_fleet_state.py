@@ -134,22 +134,154 @@ def event_capabilities(events_supported: bool, local_hc: bool = True) -> Dict[st
     }
 
 
+POLL_BACKENDS = ("tmux", "pty")
+
+
+def is_poll_backend(name: Any) -> bool:
+    return str(name or "") in POLL_BACKENDS
+
+
+def poll_capabilities(backend: Optional[str] = None) -> Dict[str, Any]:
+    """Capability matrix for local tmux/pty poll-observed runs.
+
+    Event streaming, turn events, and automatic ACK are deliberately absent.
+    Reported status, screen prompt readiness, and live close capture come from
+    bounded local polling instead of ``hc events``.
+    """
+    caps = event_capabilities(False, False)
+    caps.update({
+        "reported_status": True,
+        "live_close_capture": True,
+        "auto_ack": False,
+        "auto_ack_capable": False,
+        "screen": True,
+        "prompt_ready": True,
+        "observation_mode": "poll",
+        "poll_backend": str(backend or ""),
+    })
+    return caps
+
+
+def remote_hc_capabilities(events_supported: bool = False) -> Dict[str, Any]:
+    """Restricted capabilities for local-hc-observed runs on a remote machine.
+
+    ``hc get/read/events`` still report terminal state, turn progress, and
+    reported status for remote addresses, but the worker's report file is on
+    the remote machine, local transcripts cannot bind to it, and automatic ACK
+    is never allowed.  Screen evidence is explicit-only (``--final-evidence
+    screen``).
+    """
+    caps = event_capabilities(events_supported, True)
+    caps.update({
+        "remote_machine": True,
+        "report_writable": False,
+        "report_remote_unreachable": True,
+        "transcript_final": False,
+        "screen_final": "explicit",
+        "auto_ack": False,
+        "auto_ack_capable": False,
+    })
+    return caps
+
+
+def completion_evidence_policy_for(report_writable: bool, *, report_remote_unreachable: bool = False) -> str:
+    if report_remote_unreachable or not report_writable:
+        return "report_or_final"
+    return "report"
+
+
+def round_binding(report_writable: bool, final_evidence: str, *,
+                  report_remote_unreachable: bool = False) -> str:
+    """Delivery-binding strength for a round.
+
+    Remote reports are unreachable from the local steward, so remote rounds
+    bind to the final message.  Local structural-unwritable rounds only bind
+    to the local transcript under ``auto``; ``screen``/``strict`` do not use
+    the transcript.
+    """
+    if report_remote_unreachable:
+        return "final_message_token"
+    if report_writable:
+        return "report_token"
+    if str(final_evidence or "auto") == "auto":
+        return "transcript_binding"
+    return "final_message_token"
+
+
+def observation_mode_of(doc: Any) -> str:
+    if not isinstance(doc, dict):
+        return "events"
+    mode = str(doc.get("observation_mode") or "").strip().lower()
+    if mode:
+        return mode
+    if is_poll_backend(doc.get("backend")) and not doc.get("machine"):
+        return "poll"
+    return "events"
+
+
+def is_poll_control(control: Any) -> bool:
+    if not isinstance(control, dict):
+        return False
+    if str(control.get("observation_mode") or "").strip().lower() == "poll":
+        return True
+    return is_poll_backend(control.get("backend"))
+
+
+def is_poll_manifest(manifest: Any) -> bool:
+    """True only for an explicitly poll-observed local tmux/pty manifest.
+
+    Legacy tmux/pty manifests (no poll observation marker) are never treated
+    as poll-supervised by accident.
+    """
+    if not isinstance(manifest, dict):
+        return False
+    if not is_poll_backend(manifest.get("backend")):
+        return False
+    if manifest.get("machine") or manifest.get("owned_coordinator"):
+        return False
+    if str(manifest.get("observation_mode") or "").strip().lower() == "poll":
+        return True
+    sup = manifest.get("supervision")
+    if isinstance(sup, dict) and str(sup.get("mode") or "") in ("stewarded", "degraded"):
+        if str(sup.get("observation_mode") or "").strip().lower() == "poll":
+            return True
+        caps = sup.get("capabilities")
+        if isinstance(caps, dict) and str(caps.get("observation_mode") or "").strip().lower() == "poll":
+            return True
+        if sup.get("mode") == "stewarded" and is_poll_backend(sup.get("backend")):
+            return True
+    return False
+
+
 def resolve_supervision_eligibility(manifest: Dict[str, Any]) -> Dict[str, Any]:
     """Return supervision eligibility for a dispatch/run before steward startup."""
     backend = str(manifest.get("backend") or "hc")
-    if backend in ("tmux", "pty"):
+    if backend in POLL_BACKENDS:
+        if manifest.get("machine"):
+            return {
+                "eligible": False,
+                "mode": "unsupported",
+                "reason": "remote_machine",
+                "capabilities": event_capabilities(False, False),
+                "observation_mode": "poll",
+                "backend": backend,
+            }
+        if manifest.get("owned_coordinator"):
+            return {
+                "eligible": False,
+                "mode": "unsupported",
+                "reason": "owned_coordinator",
+                "capabilities": event_capabilities(False, False),
+                "observation_mode": "poll",
+                "backend": backend,
+            }
         return {
-            "eligible": False,
-            "mode": "unsupported",
-            "reason": f"backend_{backend}",
-            "capabilities": event_capabilities(False, False),
-        }
-    if manifest.get("machine"):
-        return {
-            "eligible": False,
-            "mode": "unsupported",
-            "reason": "remote_machine",
-            "capabilities": event_capabilities(False, False),
+            "eligible": True,
+            "mode": "candidate",
+            "reason": "local_poll_backend",
+            "capabilities": poll_capabilities(backend),
+            "observation_mode": "poll",
+            "backend": backend,
         }
     if manifest.get("owned_coordinator"):
         return {
@@ -157,6 +289,13 @@ def resolve_supervision_eligibility(manifest: Dict[str, Any]) -> Dict[str, Any]:
             "mode": "unsupported",
             "reason": "owned_coordinator",
             "capabilities": event_capabilities(False, False),
+        }
+    if manifest.get("machine"):
+        return {
+            "eligible": True,
+            "mode": "candidate",
+            "reason": "remote_hc_coordinator",
+            "capabilities": remote_hc_capabilities(False),
         }
     return {
         "eligible": True,
@@ -443,7 +582,9 @@ def write_control(paths: RunPaths, doc: Dict[str, Any], *, create_parent: bool =
 
 
 def create_provisional_control(paths: RunPaths, *, owner_pid: int, owner_lstart: Optional[str],
-                               boot_id: Optional[str], workers: Sequence[str], epoch: Optional[int] = None) -> Dict[str, Any]:
+                               boot_id: Optional[str], workers: Sequence[str], epoch: Optional[int] = None,
+                               backend: Optional[str] = None,
+                               observation_mode: Optional[str] = None) -> Dict[str, Any]:
     paths.fleets_dir.mkdir(parents=True, exist_ok=True)
     doc = {
         "schema": SIDECAR_SCHEMA,
@@ -457,6 +598,10 @@ def create_provisional_control(paths: RunPaths, *, owner_pid: int, owner_lstart:
         "worker_roster": list(workers),
         "created_at": now_utc(),
     }
+    if backend:
+        doc["backend"] = str(backend)
+    if observation_mode:
+        doc["observation_mode"] = str(observation_mode)
     return write_control(paths, doc, create_parent=True)
 
 
@@ -474,6 +619,37 @@ def transition_control(paths: RunPaths, *, expected_epoch: Optional[int], state:
     if extra:
         cur.update(extra)
     return write_control(paths, cur, create_parent=False)
+
+
+def record_control_spawn(paths: RunPaths, *, expected_epoch: Optional[int],
+                         worker: Dict[str, Any]) -> bool:
+    """Record a provisional worker's runtime metadata in the control document.
+
+    Dispatch publishes its manifest only after every worker is spawned and the
+    sidecar is initialized.  Recording each successful spawn immediately lets
+    the sentinel terminate orphaned tmux/pty workers if the dispatcher dies
+    before manifest publication (for example SIGKILL or SIGTERM).  Only
+    applies while the run is still provisional; returns True when recorded.
+    """
+    doc = read_control(paths)
+    if not isinstance(doc, dict) or str(doc.get("state") or "") != "provisional":
+        return False
+    if expected_epoch is not None and int(doc.get("epoch") or 0) != int(expected_epoch):
+        return False
+    name = str(worker.get("name") or "")
+    if not name:
+        return False
+    entries = [
+        e for e in (doc.get("spawned_workers") or [])
+        if isinstance(e, dict) and str(e.get("name") or "") != name
+    ]
+    entries.append(copy.deepcopy(worker))
+    doc["spawned_workers"] = entries
+    try:
+        write_control(paths, doc, create_parent=False)
+    except OSError:
+        return False
+    return True
 
 
 def write_tombstone(paths: RunPaths, *, reason: str, epoch: Optional[int] = None,
@@ -503,10 +679,41 @@ def clear_stale_control_files(paths: RunPaths) -> None:
             pass
 
 
+def coordinator_session_fingerprint(info: Any) -> str:
+    """Return a stable opaque fingerprint for the foreground agent session.
+
+    The fingerprint binds a controller lease to one concrete agent process in
+    one terminal.  It intentionally ignores volatile fields such as status
+    text or last activity.  When the agent exits and the terminal falls back
+    to a shell (or a new agent process starts), the fingerprint changes.
+    """
+    if not isinstance(info, dict):
+        return ""
+    parts: List[str] = [str(info.get("address") or "")]
+    fg = info.get("foreground")
+    if isinstance(fg, dict):
+        parts.extend([
+            str(fg.get("pid") if fg.get("pid") is not None else ""),
+            json.dumps(fg.get("argv") if fg.get("argv") is not None else [], ensure_ascii=False, sort_keys=True),
+            str(fg.get("cwd") or ""),
+        ])
+    else:
+        parts.append("")
+        parts.append("")
+        parts.append("")
+    argv = info.get("argv")
+    if not isinstance(fg, dict) and argv is not None:
+        parts.append(json.dumps(argv, ensure_ascii=False, sort_keys=True))
+    raw = "\x1f".join(parts)
+    return "sess-" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def controller_doc(*, run_id: str, coordinator_terminal: str, session_id: Optional[str] = None,
-                   ttl_seconds: int = CONTROLLER_TTL_SECONDS, adopted_from: Optional[str] = None) -> Dict[str, Any]:
+                   ttl_seconds: int = CONTROLLER_TTL_SECONDS, adopted_from: Optional[str] = None,
+                   state: str = "attached", adopted_at: Optional[str] = None,
+                   adopt_history: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     now = now_epoch()
-    return {
+    doc: Dict[str, Any] = {
         "schema": SIDECAR_SCHEMA,
         "run_id": run_id,
         "coordinator_terminal": coordinator_terminal,
@@ -521,18 +728,32 @@ def controller_doc(*, run_id: str, coordinator_terminal: str, session_id: Option
         },
         "last_activity": now_utc(),
         "adopted_from": adopted_from,
-        "state": "attached",
+        "state": state,
     }
+    if adopted_at is not None:
+        doc["adopted_at"] = adopted_at
+    if adopt_history:
+        doc["adopt_history"] = copy.deepcopy(list(adopt_history))
+    return doc
 
 
 def write_controller(paths: RunPaths, *, coordinator_terminal: str, session_id: Optional[str] = None,
-                     ttl_seconds: int = CONTROLLER_TTL_SECONDS, adopted_from: Optional[str] = None) -> Dict[str, Any]:
+                     ttl_seconds: int = CONTROLLER_TTL_SECONDS, adopted_from: Optional[str] = None,
+                     state: str = "attached", adopted_at: Optional[str] = None,
+                     adopt_history: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     doc = controller_doc(
         run_id=paths.run_id, coordinator_terminal=coordinator_terminal,
         session_id=session_id, ttl_seconds=ttl_seconds, adopted_from=adopted_from,
+        state=state, adopted_at=adopted_at, adopt_history=adopt_history,
     )
     atomic_write_json(paths.controller, doc, create_parent=True)
     return doc
+
+
+def controller_state(doc: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(doc, dict):
+        return ""
+    return str(doc.get("state") or "attached")
 
 
 def read_controller(paths: RunPaths) -> Optional[Dict[str, Any]]:
@@ -1022,7 +1243,9 @@ def queue_pending_count(queue: Dict[str, Any], worker: Optional[str] = None) -> 
 def new_round_doc(*, run_id: str, worker: str, round_num: int, delivery_id: str,
                   prompt_sha256: str, baseline: Dict[str, Any], report_path: str,
                   report_writable: bool, binding: str, token_policy: str,
-                  final_evidence: str, round_state: str = "reserved") -> Dict[str, Any]:
+                  final_evidence: str, round_state: str = "reserved",
+                  report_remote_unreachable: bool = False,
+                  completion_evidence_policy: Optional[str] = None) -> Dict[str, Any]:
     return {
         "schema": SIDECAR_SCHEMA,
         "run_id": run_id,
@@ -1052,7 +1275,12 @@ def new_round_doc(*, run_id: str, worker: str, round_num: int, delivery_id: str,
         "baseline": dict(baseline),
         "report_absent": not bool(report_writable),
         "report_writable": bool(report_writable),
-        "report_remote_unreachable": False,
+        "report_remote_unreachable": bool(report_remote_unreachable),
+        "completion_evidence_policy": (
+            completion_evidence_policy
+            or completion_evidence_policy_for(bool(report_writable),
+                                              report_remote_unreachable=bool(report_remote_unreachable))
+        ),
         "delivery_resolution": None,
         "delivery_acknowledged": False,
         "auto_acked": False,
@@ -1090,9 +1318,17 @@ def rebuild_settlement(manifest: Dict[str, Any], rounds: Sequence[Dict[str, Any]
         settled = [r for r in rs if r.get("state") in ("settled", "settled_on_close")]
         stalled = [r for r in rs if r.get("state") in ("needs_confirmation", "attention", "unconfirmed", "failed", "session_closed")]
         pending = queue_pending_count(queue, name)
+        # Outlive runs may pause undelivered queue items after the coordinator
+        # is lost; those items are intentionally dormant and must not keep the
+        # already-delivered rounds from settling.
+        effective_pending = pending
+        qrec = (queue.get("workers") or {}).get(name) or {}
+        if (str(manifest.get("warm_lifetime") or "") == "outlive_parent"
+                and qrec.get("paused_reason") == "paused_coordinator_lost"):
+            effective_pending = 0
         # all_settled follows protocol wording: every accepted round is terminal
         # (including attention/needs_confirmation) and the queue is empty.
-        worker_done = not active and pending == 0
+        worker_done = not active and effective_pending == 0
         if not worker_done:
             all_settled = False
         out_workers[name] = {

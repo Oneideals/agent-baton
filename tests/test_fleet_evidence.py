@@ -66,6 +66,32 @@ class QuietTrackerTests(unittest.TestCase):
             self.assertTrue(t["stable"])
             self.assertGreaterEqual(t["stable_seconds"], 2.0)
 
+    def test_fast_poll_samples_extend_trailing_run_across_window(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "r.md"
+            t = None
+            # 0.02s poll cadence with a 0.05s quiet window: after 3 identical
+            # samples the run spans 0.04s (not yet), after 4 it spans 0.06s.
+            for i, now in enumerate((0.0, 0.02, 0.04, 0.06)):
+                s = sample(p, "steady", now, rewrite=(i == 0))
+                t = fe.update_quiet_tracker(t, s, now=now, quiet_seconds=0.05, max_samples=3)
+                if i < 3:
+                    self.assertFalse(t["stable"], now)
+                else:
+                    self.assertTrue(t["stable"], now)
+                    self.assertAlmostEqual(t["stable_seconds"], 0.06, places=6)
+                    self.assertEqual(t["stable_since"], 0.0)
+            # A content change resets the run even if the old sample fell out
+            # of the retained window.
+            t = fe.update_quiet_tracker(t, sample(p, "changed", 0.08), now=0.08, quiet_seconds=0.05)
+            self.assertFalse(t["stable"])
+            self.assertEqual(t["stable_seconds"], 0.0)
+            t = fe.update_quiet_tracker(t, sample(p, "changed", 0.10, rewrite=False), now=0.10, quiet_seconds=0.05)
+            self.assertFalse(t["stable"])
+            t = fe.update_quiet_tracker(t, sample(p, "changed", 0.13, rewrite=False), now=0.13, quiet_seconds=0.05)
+            self.assertTrue(t["stable"])
+            self.assertEqual(t["stable_since"], 0.08)
+
     def test_changed_or_removed_report_clears_stability(self):
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td) / "r.md"
@@ -146,6 +172,28 @@ class ScreenEvidenceTests(unittest.TestCase):
         r = fe.parse_hc_read_result("not json")
         self.assertTrue(r["error"])
 
+    def test_parse_hc_read_result_preserves_errors_across_double_parse(self):
+        # hc_read_json falls back to a synthetic error dict on timeout/non-JSON;
+        # _prepare parses that result again.  The explicit error flag must survive.
+        fallback = {
+            "text": "", "complete": False, "how": "unknown",
+            "why": "command_failed", "blocked": False, "error": True,
+        }
+        once = fe.parse_hc_read_result(fallback)
+        twice = fe.parse_hc_read_result(once)
+        self.assertTrue(once["error"])
+        self.assertTrue(twice["error"])
+        self.assertEqual(twice["why"], "command_failed")
+        self.assertFalse(twice["blocked"])
+        # Error JSON emitted by hc (kind/error only, no why field).
+        not_found = fe.parse_hc_read_result({"kind": "not_found", "error": "not_found"})
+        self.assertTrue(not_found["error"])
+        self.assertEqual(not_found["why"], "not_found")
+        self.assertFalse(not_found["blocked"])
+        again = fe.parse_hc_read_result(not_found)
+        self.assertTrue(again["error"])
+        self.assertEqual(again["why"], "not_found")
+
     def test_screen_final_requires_last_two_identical_complete(self):
         base = {"text": "FINAL\nresult", "complete": True, "blocked": False, "error": False,
                 "how": "json", "ts": 1.0}
@@ -162,6 +210,26 @@ class ScreenEvidenceTests(unittest.TestCase):
         changed = {**base, "ts": 3.1, "text": "FINAL\nother"}
         res = fe.screen_final_evidence([{**base}, changed], quiet_seconds=2.0)
         self.assertFalse(res["valid"])
+
+    def test_screen_normalization_clamp_and_read_result_fields(self):
+        raw = "\x1b[32mFLEET FINAL RESULT\x1b[0m\r\nsummary\x1b]0;title\x07   \rline"
+        norm = fe.normalize_screen_text(raw)
+        self.assertEqual(norm, "FLEET FINAL RESULT\nsummary\nline")
+        self.assertEqual(fe.clamp_screen_lines(None), fe.DEFAULT_SCREEN_FINAL_LINES)
+        self.assertEqual(fe.clamp_screen_lines("bad"), fe.DEFAULT_SCREEN_FINAL_LINES)
+        self.assertEqual(fe.clamp_screen_lines(0), 1)
+        self.assertEqual(fe.clamp_screen_lines(99999), fe.MAX_SCREEN_FINAL_LINES)
+        r = fe.parse_hc_read_result({
+            "text": "\x1b[31mresult\x1b[0m\r\n", "complete": True,
+            "how": "stitched", "why": None, "truncated": True,
+        })
+        self.assertTrue(r["complete"])
+        self.assertEqual(r["how"], "stitched")
+        self.assertEqual(r["text"], "result")
+        self.assertTrue(r["non_empty"])
+        self.assertTrue(r["truncated"])
+        r = fe.parse_hc_read_result({"text": "\x1b[0m \r\n", "complete": True, "how": "screen", "why": None})
+        self.assertFalse(r["non_empty"])
 
 
 class TranscriptFinalTests(unittest.TestCase):
@@ -249,6 +317,143 @@ class TranscriptFinalTests(unittest.TestCase):
             self.assertFalse(res["valid"])
             self.assertEqual(res["reason"], "transcript_ambiguous_candidates")
 
+    def test_tool_call_turn_is_not_treated_as_final_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            turns = [
+                {"role": "user", "text": "fl-run-1 task", "ts": "2026-12-17T00:00:00Z",
+                 "is_compaction": False},
+                {"role": "assistant", "text": "working on fl-run-1", "ts": "2026-12-17T00:00:05Z",
+                 "is_compaction": False, "tool_calls": [object()]},
+            ]
+            fake = self._install_fake([self._desc("s1", proj)],
+                                      {"s1": self._transcript("s1", turns)})
+            with mock.patch.dict(sys.modules, {"baton_transcripts": fake}):
+                res = fe.find_transcript_final(
+                    proj, {"name": "w1", "agent": "claude", "cwd": str(proj)},
+                    {"run_id": "fl-run-1", "worker": "w1"},
+                    run_id="fl-run-1", delivery_baseline_epoch=1000.0,
+                )
+            self.assertFalse(res["valid"])
+            self.assertEqual(res["reason"], "transcript_candidate_not_found")
+
+    def test_mid_turn_narration_does_not_shadow_earlier_final_answer(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            turns = [
+                {"role": "user", "text": "fl-run-1 task", "ts": "2026-12-17T00:00:00Z",
+                 "is_compaction": False},
+                {"role": "assistant", "text": "FINAL fl-run-1 answer", "ts": "2026-12-17T00:00:05Z",
+                 "is_compaction": False, "tool_calls": []},
+                {"role": "assistant", "text": "mid-turn narration fl-run-1", "ts": "2026-12-17T00:00:08Z",
+                 "is_compaction": False, "tool_calls": [object()]},
+            ]
+            fake = self._install_fake([self._desc("s1", proj)],
+                                      {"s1": self._transcript("s1", turns)})
+            with mock.patch.dict(sys.modules, {"baton_transcripts": fake}):
+                res = fe.find_transcript_final(
+                    proj, {"name": "w1", "agent": "claude", "cwd": str(proj)},
+                    {"run_id": "fl-run-1", "worker": "w1"},
+                    run_id="fl-run-1", delivery_baseline_epoch=1000.0,
+                )
+            self.assertTrue(res["valid"], res)
+            self.assertEqual(res["text"], "FINAL fl-run-1 answer")
+
+    def test_unknown_agent_transcript_is_unavailable_and_conservative(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            res = fe.find_transcript_final(
+                proj, {"name": "w1", "agent": "unknowncli", "cwd": str(proj)},
+                {"run_id": "fl-run-1", "worker": "w1"},
+                run_id="fl-run-1", delivery_baseline_epoch=1000.0,
+            )
+            self.assertFalse(res["valid"])
+            self.assertEqual(res["reason"], "adapter_unavailable")
+            caps = fs.capabilities_for("unknowncli")
+            self.assertFalse(caps["reported_status"])
+            self.assertIsNone(caps["transcript"])
+            self.assertFalse(caps["auto_ack_capable"])
+
+    def test_pi_adapter_real_fixture_selects_final_and_skips_tool_turn(self):
+        import datetime as _dt
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            proj = root / "proj"
+            proj.mkdir()
+            pi_home = root / "pi_home"
+            sdir = pi_home / "sessions" / "2026" / "12" / "17"
+            sdir.mkdir(parents=True)
+            now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            sid = "sess-pi-1"
+            fp = sdir / f"2026-12-17_{sid}.jsonl"
+            final_text = (
+                "FLEET FINAL RESULT\n<!-- baton-round: 1 abc -->\n"
+                "pi final for fl-run-1\n<!-- baton-round-end: 1 abc -->"
+            )
+            lines = [
+                {"type": "session", "id": sid, "cwd": str(proj), "timestamp": now},
+                {"type": "message", "id": "m1", "parentId": None, "timestamp": now,
+                 "message": {"role": "user", "content": [{"type": "text", "text": "run fl-run-1 task"}]}},
+                {"type": "message", "id": "m2", "parentId": "m1", "timestamp": now,
+                 "message": {"role": "assistant", "content": [
+                     {"type": "text", "text": "mid-turn narration fl-run-1"},
+                     {"type": "toolCall", "id": "call1", "name": "bash", "arguments": {"command": "ls"}}]}},
+                {"type": "message", "id": "m3", "parentId": "m2", "timestamp": now,
+                 "message": {"role": "toolResult", "toolCallId": "call1",
+                             "content": [{"type": "text", "text": "ok"}]}},
+                {"type": "message", "id": "m4", "parentId": "m3", "timestamp": now,
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": final_text}]}},
+            ]
+            fp.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PI_HOME": str(pi_home)}):
+                res = fe.find_transcript_final(
+                    proj, {"name": "w1", "agent": "pi", "cwd": str(proj)},
+                    {"run_id": "fl-run-1", "worker": "w1"},
+                    run_id="fl-run-1", delivery_baseline_epoch=0.0,
+                )
+            self.assertTrue(res["valid"], res)
+            self.assertEqual(res["tool"], "pi")
+            self.assertEqual(res["session_id"], sid)
+            self.assertEqual(res["text"], final_text)
+            self.assertNotIn("mid-turn narration", res["text"])
+            self.assertTrue(res["marker_match"])
+
+    def test_pi_adapter_tool_call_only_tail_is_not_final(self):
+        import datetime as _dt
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            proj = root / "proj"
+            proj.mkdir()
+            pi_home = root / "pi_home"
+            sdir = pi_home / "sessions" / "2026" / "12" / "17"
+            sdir.mkdir(parents=True)
+            now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            sid = "sess-pi-2"
+            fp = sdir / f"2026-12-17_{sid}.jsonl"
+            lines = [
+                {"type": "session", "id": sid, "cwd": str(proj), "timestamp": now},
+                {"type": "message", "id": "m1", "parentId": None, "timestamp": now,
+                 "message": {"role": "user", "content": [{"type": "text", "text": "run fl-run-2 task"}]}},
+                {"type": "message", "id": "m2", "parentId": "m1", "timestamp": now,
+                 "message": {"role": "assistant", "content": [
+                     {"type": "text", "text": "fl-run-2 still working"},
+                     {"type": "toolCall", "id": "call1", "name": "bash", "arguments": {"command": "make"}}]}},
+            ]
+            fp.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PI_HOME": str(pi_home)}):
+                res = fe.find_transcript_final(
+                    proj, {"name": "w1", "agent": "pi", "cwd": str(proj)},
+                    {"run_id": "fl-run-2", "worker": "w1"},
+                    run_id="fl-run-2", delivery_baseline_epoch=0.0,
+                )
+            self.assertFalse(res["valid"])
+            self.assertEqual(res["reason"], "transcript_candidate_not_found")
+
     def test_cwd_mismatch_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             proj = pathlib.Path(td) / "proj"
@@ -307,7 +512,38 @@ class ArchiveAndSnapshotTests(unittest.TestCase):
             self.assertEqual(out, "report body\n")
             p = fe.snapshot_screen_text(paths, worker="w1", round_num=1, delivery_id="e" * 24,
                                         text="screen text")
-            self.assertEqual(p.read_text("utf-8"), "screen text")
+            raw = p.read_text("utf-8")
+            header, body = raw.split("\n---\n", 1)
+            self.assertIn("kind: fleet-screen-final", header)
+            self.assertIn("redacted: false", header)
+            self.assertIn("truncated: false", header)
+            self.assertEqual(body, "screen text\n")
+
+    def test_archive_screen_redacts_before_cap_and_records_provenance(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._paths(td)
+            did = "f" * 24
+            raw = "Authorization: Bearer fake-token-not-a-secret\n" + ("B" * (70 * 1024))
+            prov = fe.archive_screen(
+                paths, worker="w1", round_num=1, delivery_id=did, text=raw,
+                lines=300, captured_at="2026-12-17T00:00:05Z",
+            )
+            self.assertTrue(prov["available"])
+            self.assertTrue(prov["redacted"])
+            self.assertTrue(prov["truncated"])
+            self.assertLessEqual(prov["bytes"], 64 * 1024)
+            self.assertEqual(prov["kind"], "fleet-screen-final")
+            self.assertEqual(prov["path"], f"rounds/w1.r1.{did}.screen.txt")
+            out = paths.round_file("w1", 1, did, ".screen.txt").read_text("utf-8")
+            header, body = out.split("\n---\n", 1)
+            self.assertNotIn("fake-token-not-a-secret", out)
+            self.assertIn("Authorization: Bearer [REDACTED]", body)
+            self.assertIn("redacted: true", header)
+            self.assertIn("truncated: true", header)
+            self.assertIn("kind: fleet-screen-final", header)
+            self.assertIn("lines: 300", header)
+            self.assertIn('captured_at: "2026-12-17T00:00:05Z"', header)
+            self.assertEqual(len(body.rstrip("\n").encode("utf-8")), prov["bytes"])
 
     def test_compare_workspace_snapshot(self):
         before = {"entries": {"a": "1", "b": "2"}, "is_git": True, "head": "h1", "branch": "main"}

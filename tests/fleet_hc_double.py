@@ -140,6 +140,8 @@ def cmd_run(args: List[str], state: Dict[str, Any]) -> None:
     parent = None
     keep = False
     no_notify = False
+    outlive = False
+    machine = ""
     i = 0
     while i < len(args):
         a = args[i]
@@ -162,24 +164,36 @@ def cmd_run(args: List[str], state: Dict[str, Any]) -> None:
         elif a == "--no-notify":
             no_notify = True
             i += 1
+        elif a == "--outlive-parent":
+            outlive = True
+            i += 1
         elif a in ("--bg", "--all"):
             i += 1
         elif a == "--on" and i + 1 < len(args):
+            machine = args[i + 1]
             i += 2
         else:
             i += 1
     if not name:
         name = f"term-{len(state.get('terminals') or {}) + 1}"
+    addr = f"{machine}/{name}" if machine else name
     term = {
-        "address": name, "name": name, "state": "live",
+        "address": addr, "name": name, "machine": machine or None, "state": "live",
         "status": {"state": "idle"}, "reported": True, "turn": 0,
         "foreground": {"argv": ["claude"], "cwd": cwd or "/tmp", "name": "claude", "pid": 4000 + len(state.get("terminals") or {})},
         "labels": labels, "parent": parent, "keep": keep, "notify": not no_notify,
+        "outlive_parent": outlive, "die_with_parent": not outlive,
         "cwd": cwd,
     }
-    state.setdefault("terminals", {})[name] = term
+    defaults = state.get("spawn_defaults")
+    if isinstance(defaults, dict):
+        for k, v in defaults.items():
+            if k in ("address", "name", "labels", "parent"):
+                continue
+            term[k] = v
+    state.setdefault("terminals", {})[addr] = term
     save_state(state)
-    emit({"ok": True, "address": name, "name": name, "state": "live"})
+    emit({"ok": True, "address": addr, "name": name, "state": "live"})
 
 
 def cmd_get(args: List[str], state: Dict[str, Any]) -> None:
@@ -205,13 +219,23 @@ def cmd_ls(args: List[str], state: Dict[str, Any]) -> None:
 
 def cmd_read(args: List[str], state: Dict[str, Any]) -> None:
     want_json = "--json" in args
-    positional = [a for a in args if not a.startswith("--")]
-    # tolerate --lines N
-    try:
-        idx = args.index("--lines")
-        positional = [a for a in args if a not in ("--lines", args[idx + 1]) and not a.startswith("--")]
-    except (ValueError, IndexError):
-        pass
+    lines_limit: Optional[int] = None
+    positional: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--lines" and i + 1 < len(args):
+            try:
+                lines_limit = int(args[i + 1])
+            except (TypeError, ValueError):
+                lines_limit = None
+            i += 2
+            continue
+        if a.startswith("--"):
+            i += 1
+            continue
+        positional.append(a)
+        i += 1
     addr = positional[0] if positional else ""
     term = (state.get("terminals") or {}).get(addr)
     if term is None or term.get("removed"):
@@ -220,14 +244,25 @@ def cmd_read(args: List[str], state: Dict[str, Any]) -> None:
         err_json(3, {"kind": "not_found", "error": "not_found"})
     rd = term.get("read")
     if isinstance(rd, dict):
+        text = str(rd.get("text") or "")
         payload = {
-            "text": str(rd.get("text") or ""),
+            "text": text,
             "complete": bool(rd.get("complete", True)),
             "how": rd.get("how") or "json",
             "why": rd.get("why"),
         }
+        if "truncated" in rd:
+            payload["truncated"] = bool(rd.get("truncated"))
+        else:
+            payload["truncated"] = bool(
+                lines_limit is not None and len(text.splitlines()) > lines_limit
+            )
     else:
-        payload = {"text": str(term.get("screen") or rd or ""), "complete": True, "how": "json", "why": None}
+        text = str(term.get("screen") or rd or "")
+        payload = {
+            "text": text, "complete": True, "how": "json", "why": None,
+            "truncated": bool(lines_limit is not None and len(text.splitlines()) > lines_limit),
+        }
     if want_json:
         emit(payload)
     else:
@@ -261,10 +296,13 @@ def cmd_send(args: List[str], state: Dict[str, Any]) -> None:
     if str(term.get("state") or "live") != "live":
         err_json(3, {"kind": "not_found", "error": "finished", "address": addr})
     behavior = str(term.get("send_behavior") or state.get("send_behavior") or "accept")
+    reported = term.get("reported", True) is not False
     if behavior == "status_mismatch" or (if_idle and behavior != "accept_ignore_if"):
         status = term.get("status")
         st = status.get("state") if isinstance(status, dict) else status
-        if if_idle and st not in ("idle", None, ""):
+        # Real hc treats a program that never reported status as working until
+        # it exits: `--if idle` requires reported=True and state exactly "idle".
+        if if_idle and (not reported or st != "idle"):
             record_call(state, ["send", addr, message])
             save_state(state)
             err_json(10, {"kind": "status_mismatch", "error": "status_mismatch", "state": st})
@@ -282,6 +320,8 @@ def cmd_send(args: List[str], state: Dict[str, Any]) -> None:
         err_json(9, {"kind": "blocked", "error": "blocked"})
     state.setdefault("send_log", []).append({"addr": addr, "message": message, "if_idle": if_idle, "ts": time.time()})
     term.setdefault("sends", []).append({"message": message, "if_idle": if_idle, "ts": time.time()})
+    if "screen_after_send" in term:
+        term["screen"] = term.get("screen_after_send")
     record_call(state, ["send", addr, message])
     save_state(state)
     if behavior == "unknown":

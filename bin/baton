@@ -741,11 +741,13 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--diff", dest="diff_base", default=None, help="attach git diff (HEAD or base ref; review scene attaches uncommitted diff automatically)")
     x.add_argument("--allow-nested", action="store_true", help="bypass BATON_FLEET_WORKER recursion guard (expert use only)")
     x.add_argument("--watch-notify", choices=["attention", "none", "settled"], default=None, help="supervised warm-round coordinator wake policy (default attention)")
-    x.add_argument("--close-grace-seconds", type=int, default=None, help="post-close observation grace in seconds (3..15, supervised hc runs only)")
+    x.add_argument("--close-grace-seconds", type=int, default=None, help="post-close observation grace in seconds (3..15, supervised warm-round runs only)")
     x.add_argument("--no-close-grace", action="store_true", help="disable close-grace settling: closing a worker mid-round always raises attention")
-    x.add_argument("--final-evidence", choices=["auto", "screen", "strict"], default="auto", help="structural-unwritable final evidence mode (auto=transcript_final preferred)")
+    x.add_argument("--final-evidence", choices=["auto", "screen", "strict"], default="auto", help="final evidence mode when report files are structurally unwritable or remote: auto=local transcript_final only (remote advisory attention), screen=explicit degraded screen capture (never auto-ACK), strict=require report/attention")
     x.add_argument("--token-policy", choices=["preferred", "strict", "off"], default="preferred", help="round report token policy")
-    x.add_argument("--require-supervision", action="store_true", help="fail dispatch unless the local hc warm-round steward handshake succeeds")
+    x.add_argument("--require-supervision", action="store_true", help="fail dispatch unless the warm-round steward handshake succeeds (local hc events or local tmux/pty poll observation)")
+    x.add_argument("--outlive-parent", action="store_true", help="keep warm workers alive when the coordinator ends (requires a verified local hc coordinator agent session; re-attach explicitly with `baton fleet adopt`)")
+    x.add_argument("--stop-hook-accelerator", action="store_true", help="opt in to an optional low-latency worker Stop-hook hint (best-effort only; never required for correctness or settlement)")
     x.add_argument("--tool", default="fleet", type=canon_tool_name)
     x.add_argument("--json", action="store_true")
 
@@ -773,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--force", action="store_true", help="override scene max_rounds or explicitly retry after inspecting an unknown delivery")
     x.add_argument("--steer", action="store_true", help="mid-turn steering: deliver immediately and require confirmation (no auto ACK/settle/queue advance)")
     x.add_argument("--cancel", dest="cancel_queue_id", default=None, help="cancel a queued message by queue id")
-    x.add_argument("--require-supervision", action="store_true", help="fail if the supervised steward is unavailable")
+    x.add_argument("--require-supervision", action="store_true", help="fail if the supervised steward is unavailable (local hc events or tmux/pty poll observation)")
     x.add_argument("--timeout", type=int, default=180)
     x.add_argument("--json", action="store_true")
 
@@ -860,6 +862,22 @@ def build_parser() -> argparse.ArgumentParser:
     add_project_arg(x)
     x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
     x.add_argument("--ensure", action="store_true", help="start an owned steward if it is not running")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("adopt", help="explicitly re-bind an outlive warm run to the caller's live coordinator agent")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--force", action="store_true", help="adopt even while the old coordinator lease is still attached and fresh")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("daemon", help="optional host-level watchdog that restarts missing warm-round supervisors for owned runs")
+    x.add_argument("--once", action="store_true", help="run one discovery/ensure scan and exit")
+    x.add_argument("--interval", type=float, default=10.0, help="scan interval in seconds (default: 10)")
+    x.add_argument("--status", action="store_true", help="read-only daemon status")
+    x.add_argument("--fleets-dir", action="append", default=[], help="extra fleet directory to scan (repeatable; registered projects and non-git fleets are scanned automatically)")
+    x.add_argument("--print-service", choices=["launchd", "systemd"], default=None, help="print a LaunchAgent plist or systemd --user unit to stdout")
+    x.add_argument("--service-output", default=None, help="write the generated service unit to this path (requires --print-service; refuses overwrite without --force)")
+    x.add_argument("--force", action="store_true", help="overwrite an existing --service-output file")
     x.add_argument("--json", action="store_true")
 
     x = fl_sub.add_parser("__sentinel", help=argparse.SUPPRESS)
@@ -1914,6 +1932,18 @@ def main(argv: List[str] = None) -> int:
                     print(f"fleet {res['run_id']} status={res.get('status')} protocol={res.get('protocol')} supervision={sup.get('mode')}"
                           + (f" ({sup.get('reason')})" if sup.get("reason") else ""))
                     stl = res.get("settlement") or {}
+                    ctrl = res.get("controller") or {}
+                    if ctrl:
+                        extra_c = f" session={ctrl.get('session_id')}" if ctrl.get("session_id") else ""
+                        if ctrl.get("adopted_from"):
+                            extra_c += f" adopted_from={ctrl.get('adopted_from')}"
+                        if ctrl.get("end_reason"):
+                            extra_c += f" end_reason={ctrl.get('end_reason')}"
+                        print(f"  controller terminal={ctrl.get('coordinator_terminal')} state={ctrl.get('state')} lease_fresh={ctrl.get('lease_fresh')}{extra_c}")
+                    if res.get("dormant_warm"):
+                        print(f"  dormant_warm=True since={res.get('dormant_since')} live_workers={res.get('live_worker_count', 0)}")
+                    elif res.get("orphan"):
+                        print(f"  ORPHAN warm workers={res.get('orphan_worker_count')} age={res.get('orphan_age_seconds')}s since={res.get('orphan_since')}")
                     if stl.get("all_settled") is False:
                         print(f"  all_settled=False queue_pending={res.get('queue_pending', 0)}")
                     if res.get("queue_paused_any"):
@@ -1943,8 +1973,11 @@ def main(argv: List[str] = None) -> int:
                     print(f"fleet {res['run_id']}: all_settled={stl.get('all_settled')} queue_pending={res.get('queue_pending', 0)}")
                     for w in res.get("rounds") or []:
                         ack = (w.get("ack") or {}).get("automatic") if isinstance(w.get("ack"), dict) else w.get("ack")
+                        absent = "yes" if w.get("report_absent") else "no"
+                        caps = ",".join(str(p) for p in (w.get("capture_paths") or [])) or "-"
                         print(f"  - {w.get('worker'):<14} round={w.get('round')} state={w.get('state')} outcome={w.get('outcome')}"
-                              f" evidence={w.get('evidence_grade') or '-'} binding={w.get('binding_used') or '-'} ack={ack}")
+                              f" evidence={w.get('evidence_grade') or '-'} binding={w.get('binding_used') or '-'}"
+                              f" report_absent={absent} capture_paths={caps} ack={ack}")
                     for warn_msg in res.get("warnings") or []:
                         print(f"  warning: {warn_msg}")
             elif args.fleet_cmd == "queue":
@@ -2000,6 +2033,81 @@ def main(argv: List[str] = None) -> int:
                     sup = res.get("supervision") or {}
                     print(f"supervision {sup.get('mode')} ({sup.get('reason') or '-'}) sentinel_alive={sup.get('sentinel_alive')}"
                           + (f" ensure={res.get('ensure')}" if res.get("ensure") is not None else ""))
+            elif args.fleet_cmd == "adopt":
+                res = fm.adopt(proj, args.run_id, force=args.force)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    old = res.get("old_session") or {}
+                    print(f"adopted {res['run_id']}: terminal={res['coordinator_terminal']} "
+                          f"from={res.get('adopted_from') or '-'} session={res.get('session_id')}")
+                    print(f"  old session: state={old.get('state')} reason={res.get('old_session_end_reason')} "
+                          f"ended_at={old.get('ended_at') or '-'} lease_fresh={old.get('lease_fresh')}")
+                    live = res.get("live_workers") or []
+                    print(f"  live workers: {', '.join(live) if live else '-'}; "
+                          f"continuable: {', '.join(res.get('continuable_workers') or []) or '-'}")
+                    for r in res.get("current_rounds") or []:
+                        print(f"  - current round {r.get('worker')} r{r.get('round')} {r.get('delivery_id')} "
+                              f"state={r.get('state')} outcome={r.get('outcome')}")
+                    resumed = res.get("paused_queue_resumed") or []
+                    if resumed:
+                        print("  resumed queue: " + ", ".join(f"{x.get('worker')}({x.get('count')})" for x in resumed))
+                    if res.get("dormant_warm_cleared"):
+                        print("  dormant_warm cleared")
+                    sup = res.get("supervisor") or {}
+                    print(f"  supervisor: ok={sup.get('ok')} started={sup.get('started')} "
+                          f"already_running={sup.get('already_running')} reason={sup.get('reason') or '-'}")
+            elif args.fleet_cmd == "daemon":
+                import baton_fleet_daemon as bfd
+                store_root = pathlib.Path(os.environ.get("AGENT_BATON_HOME", "~/.agent-baton")).expanduser()
+                if args.interval <= 0:
+                    raise ValueError("--interval must be positive")
+                if args.status:
+                    res = bfd.daemon_status(store_root)
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"fleet daemon running={res.get('running')} pid={res.get('pid') or '-'} "
+                              f"scans={(res.get('state') or {}).get('scans', 0)} "
+                              f"state={res.get('state_path')}")
+                elif args.print_service or args.service_output:
+                    if not args.print_service:
+                        raise ValueError("--service-output requires --print-service launchd|systemd")
+                    if args.service_output:
+                        target = bfd.write_service_unit(
+                            args.print_service, args.service_output,
+                            store_root=store_root, interval=args.interval, force=args.force,
+                        )
+                        if args.json:
+                            print(json.dumps({"ok": True, "kind": args.print_service,
+                                              "path": str(target)}, ensure_ascii=False, indent=2))
+                        else:
+                            print(f"wrote {args.print_service} service definition: {target}")
+                    else:
+                        print(bfd.service_unit(
+                            args.print_service, store_root=store_root, interval=args.interval,
+                        ), end="")
+                else:
+                    res = bfd.run_daemon(
+                        store_root, extra_dirs=args.fleets_dir,
+                        interval=args.interval, once=args.once,
+                    )
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    elif res.get("already_running"):
+                        print("fleet daemon already running")
+                    elif args.once:
+                        scan = res.get("last_scan") or {}
+                        print(f"fleet daemon scan: candidates={len(scan.get('candidates') or [])} "
+                              f"ensured={len(scan.get('ensured') or [])} skipped={len(scan.get('skipped') or [])} "
+                              f"errors={len(scan.get('errors') or [])}")
+                        for entry in scan.get("ensured") or []:
+                            print(f"  ensured {entry.get('run_id')}: started={entry.get('started')} "
+                                  f"sentinel_pid={entry.get('sentinel_pid')} epoch={entry.get('epoch')}")
+                        for entry in scan.get("skipped") or []:
+                            print(f"  skipped {entry.get('run_id')}: {entry.get('reason')}")
+                    else:
+                        print(f"fleet daemon stopped (scans={res.get('scans', 0)})")
             elif args.fleet_cmd == "dispatch":
                 res = fm.dispatch(
                     proj,
@@ -2029,6 +2137,8 @@ def main(argv: List[str] = None) -> int:
                     final_evidence=args.final_evidence,
                     token_policy=args.token_policy,
                     require_supervision=args.require_supervision,
+                    outlive_parent=args.outlive_parent,
+                    stop_hook_accelerator=args.stop_hook_accelerator,
                 )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2036,6 +2146,9 @@ def main(argv: List[str] = None) -> int:
                     sup = res.get("supervision") or {}
                     if args.watch_notify and sup.get("mode") != "stewarded":
                         print(f"WARNING: --watch-notify ignored: supervisor {sup.get('mode')} ({sup.get('reason') or 'unsupported'})", file=sys.stderr)
+                    acc = ((res.get("accelerator") or {}).get("stop_hook") or {})
+                    if args.stop_hook_accelerator and not acc.get("enabled"):
+                        print(f"WARNING: --stop-hook-accelerator inactive: {acc.get('reason') or 'disabled'} (best-effort hint only; settlement unaffected)", file=sys.stderr)
                     print(f"fleet dispatched: {res['run_id']} (backend={res['backend']}, parent={res['parent_terminal']}, brief={res['brief_path']}, supervision={sup.get('mode') or '-'})")
                     for w in res["workers"]:
                         attach_hint = f" attach={w['attach_cmd']}" if w.get("attach_cmd") else ""
@@ -2185,7 +2298,14 @@ def main(argv: List[str] = None) -> int:
                     print(json.dumps(rows, ensure_ascii=False, indent=2))
                 else:
                     for r in rows:
-                        print(f"{r['run_id']}  [{r.get('backend', 'hc')}:{r['status']}]  {r['created_at']}  workers={','.join(r['workers'])}  goal={r['goal']}")
+                        tags = []
+                        if r.get("dormant_warm"):
+                            tags.append("dormant_warm")
+                        if r.get("orphan"):
+                            age = r.get("orphan_age_seconds")
+                            tags.append(f"ORPHAN workers={r.get('orphan_worker_count')}" + (f" age={age}s" if age is not None else ""))
+                        tag_s = ("  [" + " ".join(tags) + "]") if tags else ""
+                        print(f"{r['run_id']}  [{r.get('backend', 'hc')}:{r['status']}]  {r['created_at']}  workers={','.join(r['workers'])}{tag_s}  goal={r['goal']}")
             elif args.fleet_cmd == "job":
                 if args.job_cmd == "__worker":
                     return bj.run_worker(args.job_id)

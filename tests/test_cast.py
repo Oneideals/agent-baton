@@ -366,6 +366,18 @@ class CastEngineTests(unittest.TestCase):
         self.assertEqual(parsed["name"], "BOM Test")
         self.assertEqual(parsed["access"], "read")
         self.assertTrue(parsed["diff"])
+        self.assertFalse(parsed["outlive_parent"])
+        outlive = bc.parse_scene_text(
+            "outlive-test",
+            "---\nname: Outlive\naccess: read\noutlive_parent: \"true\"\n---\nBody\n",
+        )
+        self.assertTrue(outlive["outlive_parent"])
+        for bad in ("yes", "1", "maybe"):
+            with self.assertRaises(bc.CastError):
+                bc.parse_scene_text(
+                    "outlive-bad",
+                    f"---\nname: Bad\naccess: read\noutlive_parent: {bad}\n---\nBody\n",
+                )
 
         user_sc = self.home / "user_scenes_iso"
         user_sc.mkdir(parents=True, exist_ok=True)

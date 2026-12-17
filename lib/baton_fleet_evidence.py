@@ -25,6 +25,28 @@ from baton_fleet_state import (
 )
 
 MAX_REPORT_READ_BYTES = 16 * 1024 * 1024
+DEFAULT_SCREEN_FINAL_LINES = 300
+MAX_SCREEN_FINAL_LINES = 1000
+ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+)
+
+
+def normalize_screen_text(text: Any) -> str:
+    """Strip ANSI escapes and normalize line endings/whitespace for screen evidence."""
+    out = ANSI_ESCAPE_RE.sub("", str(text or ""))
+    out = out.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.rstrip() for line in out.split("\n")).strip("\n")
+
+
+def clamp_screen_lines(lines: Any, default: int = DEFAULT_SCREEN_FINAL_LINES) -> int:
+    try:
+        value = int(lines)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(MAX_SCREEN_FINAL_LINES, value))
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -116,13 +138,20 @@ def update_quiet_tracker(
 ) -> Dict[str, Any]:
     """Update Q (quiet) samples for report presence/content.
 
-    `stable` requires the last two complete samples to be identical (same
-    sha256/size/mtime_ns) and separated by at least ``quiet_seconds``.
+    `stable` requires a trailing run of present/complete observations with
+    identical content (same sha256/size/mtime_ns) spanning at least
+    ``quiet_seconds``.  A later changed or removed observation resets the run
+    and can never reuse an older pair.  The run start is carried in the
+    tracker, so fast poll intervals settle once content has truly been quiet
+    even when the sample window holds only a few observations.
     Absence stability is tracked separately when the file does not exist.
     """
     ts = float(now if now is not None else sample.get("ts") or dt.datetime.now(dt.timezone.utc).timestamp())
     tracker = dict(tracker or {})
     samples: List[Dict[str, Any]] = list(tracker.get("samples") or [])
+    prev_sample = samples[-1] if samples else None
+    prev_stable_sha = tracker.get("stable_sha256")
+    prev_stable_since = tracker.get("stable_since")
     sample_clean = {
         "exists": bool(sample.get("exists")),
         "size": sample.get("size"),
@@ -138,36 +167,61 @@ def update_quiet_tracker(
     samples.append(sample_clean)
     samples = samples[-max_samples:]
 
-    # Presence stability (content samples): the two most recent observations
-    # must both be present/complete and identical. A stale earlier pair must
-    # never mark the report stable after a later observation changed or
-    # removed it.
-    last_two = samples[-2:]
-    if len(last_two) == 2 and all(
-        s.get("exists") and s.get("complete") and s.get("sha256") for s in last_two
-    ):
-        a, b = last_two[0], last_two[1]
-        same = (a.get("sha256") == b.get("sha256") and a.get("size") == b.get("size") and a.get("mtime_ns") == b.get("mtime_ns"))
-        span = float(b.get("ts") or 0) - float(a.get("ts") or 0)
-        if same and span >= quiet_seconds:
-            tracker.update({
-                "samples": samples, "stable": True, "stable_seconds": span,
-                "stable_sha256": b.get("sha256"), "stable_since": a.get("ts"),
-            })
-            return tracker
-        if same:
-            tracker.update({
-                "samples": samples, "stable": False, "stable_seconds": span,
-                "stable_sha256": b.get("sha256"), "stable_since": a.get("ts"),
-            })
-            return tracker
     def _is_empty_or_missing(s: Dict[str, Any]) -> bool:
         if not s.get("exists"):
             return True
         size = s.get("size")
         return size is not None and int(size) == 0 and not s.get("sha256")
 
-    tracker.update({"samples": samples, "stable": False, "stable_seconds": 0.0, "stable_since": None})
+    # Presence stability (content samples): continue the trailing run only
+    # when the previous observation was present/complete and identical. A
+    # stale earlier run must never mark the report stable after a later
+    # observation changed or removed it.
+    new_present_complete = bool(
+        sample_clean.get("exists") and sample_clean.get("complete") and sample_clean.get("sha256")
+    )
+    prev_present_complete = bool(
+        prev_sample
+        and prev_sample.get("exists")
+        and prev_sample.get("complete")
+        and prev_sample.get("sha256")
+    )
+    same = bool(
+        new_present_complete
+        and prev_present_complete
+        and prev_sample.get("sha256") == sample_clean.get("sha256")
+        and prev_sample.get("size") == sample_clean.get("size")
+        and prev_sample.get("mtime_ns") == sample_clean.get("mtime_ns")
+    )
+    if same:
+        prev_ts = float(prev_sample.get("ts") or 0.0)
+        run_start = prev_ts
+        # Extend the prior trailing run when it was the same content.  The
+        # guard on prev_ts >= stable_since keeps stale/foreign trackers from
+        # inventing a longer span.
+        try:
+            since = float(prev_stable_since) if prev_stable_since is not None else None
+        except (TypeError, ValueError):
+            since = None
+        if (
+            prev_stable_sha == sample_clean.get("sha256")
+            and since is not None
+            and prev_ts >= since
+        ):
+            run_start = since
+        span = max(0.0, ts - run_start)
+        stable = span >= quiet_seconds
+        tracker.update({
+            "samples": samples, "stable": stable, "stable_seconds": span,
+            "stable_sha256": sample_clean.get("sha256"), "stable_since": run_start,
+        })
+        if stable:
+            return tracker
+    else:
+        tracker.update({
+            "samples": samples, "stable": False, "stable_seconds": 0.0,
+            "stable_sha256": None, "stable_since": None,
+        })
 
     # Absence stability (for report_writable missing/empty -> attention after quiet).
     # An existing zero-byte report is treated as absent for stability tracking,
@@ -239,12 +293,31 @@ def close_samples_stable(
 def parse_hc_read_result(raw: Any) -> Dict[str, Any]:
     """Parse `hc read --json --lines N` (ReadResult {text, complete, how, why})."""
     if not isinstance(raw, dict):
-        return {"text": str(raw or ""), "complete": False, "how": "unknown", "why": "unparseable", "blocked": False, "error": True}
-    text = str(raw.get("text") or "")
+        return {
+            "text": normalize_screen_text(raw),
+            "complete": False,
+            "how": "unknown",
+            "why": "unparseable",
+            "blocked": False,
+            "error": True,
+            "non_empty": bool(normalize_screen_text(raw).strip()),
+            "truncated": False,
+        }
+    text = normalize_screen_text(raw.get("text"))
     why = raw.get("why")
+    raw_error = raw.get("error")
+    if not why:
+        if isinstance(raw_error, str) and raw_error:
+            why = raw_error
+        elif raw_error:
+            why = str(raw.get("kind") or "error")
+        elif raw.get("kind"):
+            why = str(raw.get("kind"))
     complete = bool(raw.get("complete"))
     blocked = why == "blocked"
-    error = why == "error"
+    # Preserve an explicit transport/parse error flag across repeated parsing:
+    # `hc_read_json` falls back to a synthetic error dict on timeout/non-JSON.
+    error = bool(raw_error) or why in ("error", "command_failed", "unparseable")
     return {
         "text": text,
         "complete": complete,
@@ -252,6 +325,8 @@ def parse_hc_read_result(raw: Any) -> Dict[str, Any]:
         "why": why,
         "blocked": blocked,
         "error": error,
+        "non_empty": bool(text.strip()),
+        "truncated": bool(raw.get("truncated", False)),
     }
 
 
@@ -397,6 +472,9 @@ def find_transcript_final(
         assistant_turns = [
             t for t in tr.turns
             if t.role == "assistant" and not t.is_compaction and str(t.text or "").strip()
+            # A mid-turn assistant message that also issues tool calls is not a
+            # final answer; accepting it would stabilize during a long tool run.
+            and not getattr(t, "tool_calls", None)
         ]
         if not assistant_turns:
             continue
@@ -515,10 +593,88 @@ def archive_report(paths: RunPaths, *, worker: str, round_num: int, delivery_id:
     }
 
 
-def snapshot_screen_text(paths: RunPaths, *, worker: str, round_num: int, delivery_id: str,
-                         text: str) -> pathlib.Path:
+def _redact_screen_text(text: str) -> str:
+    try:
+        import baton_transcripts as bt
+        return str(bt.redact_unbounded(str(text or "")))
+    except Exception:
+        return str(text or "")
+
+
+def archive_screen(
+    paths: RunPaths, *, worker: str, round_num: int, delivery_id: str, text: str,
+    kind: str = "fleet-screen-final", complete: bool = True, how: str = "screen",
+    lines: Optional[int] = None, captured_at: Optional[str] = None,
+    truncated: bool = False, source_path: Optional[str] = None,
+    session_id: Optional[str] = None, message_ts: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Write ``rounds/<worker>.r<N>.<did>.screen.txt`` with provenance header.
+
+    Mirrors ``archive_final_message``: redact credentials before applying the
+    64 KiB archive cap and prefix a YAML provenance header.
+    """
+    raw = str(text or "")
+    redacted_text = _redact_screen_text(raw)
+    redacted = redacted_text != raw
+    body, cut, nbytes = _archive_excerpt(redacted_text)
+    is_truncated = bool(cut or truncated)
+    archived_at = now_utc()
     path = paths.round_file(worker, round_num, delivery_id, ".screen.txt")
-    atomic_write_text(path, str(text or ""), create_parent=False)
+    rel = f"rounds/{path.name}"
+    provenance: Dict[str, Any] = {
+        "source_path": source_path or rel,
+        "session_id": session_id,
+        "message_ts": message_ts or captured_at,
+        "captured_at": captured_at or archived_at,
+        "how": how or "screen",
+        "complete": bool(complete),
+        "lines": lines,
+        "sha256": sha256_text(raw),
+        "bytes": nbytes,
+        "redacted": redacted,
+        "truncated": is_truncated,
+        "archived_at": archived_at,
+        "kind": kind,
+    }
+    header = "\n".join([
+        "---",
+        f"kind: {kind}",
+        f"run_id: {json.dumps(paths.run_id)}",
+        f"worker: {json.dumps(worker)}",
+        f"round: {int(round_num)}",
+        f"delivery_id: {json.dumps(delivery_id)}",
+        f"source_path: {json.dumps(provenance['source_path'])}",
+        f"session_id: {json.dumps(provenance['session_id'])}",
+        f"message_ts: {json.dumps(provenance['message_ts'])}",
+        f"captured_at: {json.dumps(provenance['captured_at'])}",
+        f"how: {json.dumps(provenance['how'])}",
+        f"complete: {'true' if provenance['complete'] else 'false'}",
+        f"lines: {json.dumps(provenance['lines'])}",
+        f"sha256: {json.dumps(provenance['sha256'])}",
+        f"bytes: {provenance['bytes']}",
+        f"redacted: {'true' if provenance['redacted'] else 'false'}",
+        f"truncated: {'true' if provenance['truncated'] else 'false'}",
+        f"archived_at: {json.dumps(archived_at)}",
+        "---",
+        "",
+    ])
+    content = header + body + ("\n" if body and not body.endswith("\n") else "")
+    written = False
+    if paths.rounds_dir.is_dir():
+        atomic_write_text(path, content, create_parent=False)
+        written = True
+    provenance["available"] = written
+    provenance["path"] = rel if written else None
+    return provenance
+
+
+def snapshot_screen_text(paths: RunPaths, *, worker: str, round_num: int, delivery_id: str,
+                         text: str, **kwargs: Any) -> pathlib.Path:
+    path = paths.round_file(worker, round_num, delivery_id, ".screen.txt")
+    res = archive_screen(paths, worker=worker, round_num=round_num,
+                         delivery_id=delivery_id, text=text, **kwargs)
+    if not res.get("available"):
+        atomic_write_text(path, str(text or ""), create_parent=False)
     return path
 
 

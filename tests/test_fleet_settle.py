@@ -532,6 +532,148 @@ class UnwritableEvidenceTests(unittest.TestCase):
         self.assertFalse(d["auto_ack"])
 
 
+class RemoteSettlementTests(unittest.TestCase):
+    def _remote_round(self, final_evidence="auto", *, state="delivered"):
+        rnd = make_round(report_writable=False, final_evidence=final_evidence, state=state)
+        rnd["report_remote_unreachable"] = True
+        rnd["completion_evidence_policy"] = "report_or_final"
+        return rnd
+
+    def _remote_policy(self, final_evidence="auto", **kw):
+        pol = base_policy(
+            report_writable=False, binding="final_message_token",
+            final_evidence=final_evidence, report_remote_unreachable=True,
+            completion_evidence_policy="report_or_final",
+        )
+        pol.update(kw)
+        return pol
+
+    def _screen(self):
+        return {
+            "valid": True, "text": "FLEET FINAL RESULT\nremote final screen", "complete": True,
+            "stable": True, "blocked": False, "error": False, "lines": 300,
+            "captured_at": "2026-12-17T00:00:05Z", "sha256": "e" * 64, "truncated": False,
+            "degraded": True, "how": "screen",
+        }
+
+    def test_remote_auto_is_advisory_tier1_attention(self):
+        rnd = self._remote_round("auto")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="idle")
+        d = evaluate_round_settlement(rnd, obs, self._remote_policy("auto"))
+        self.assertEqual(d["action"], "attention")
+        self.assertEqual(d["outcome"], "remote_final_evidence_unavailable")
+        self.assertFalse(d["wake"])
+        self.assertEqual((d.get("details") or {}).get("completion_evidence_policy"), "report_or_final")
+
+    def test_remote_auto_ignores_local_transcript_candidate(self):
+        rnd = self._remote_round("auto")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="idle")
+        obs["transcript_final"] = {
+            "valid": True, "text": "should not bind remotely", "complete": True,
+            "token_ok_for_ack": True, "message_epoch": 2000.0,
+            "reason": "transcript_final",
+            "provenance": {"source_path": "/tmp/fake", "session_id": "s", "message_ts": "2026-12-17T00:00:02Z",
+                           "how": "transcript_final", "complete": True, "lines": 1,
+                           "sha256": "f" * 64, "bytes": 10, "redacted": False, "truncated": False},
+        }
+        d = evaluate_round_settlement(rnd, obs, self._remote_policy("auto"))
+        self.assertEqual(d["action"], "attention")
+        self.assertEqual(d["outcome"], "remote_final_evidence_unavailable")
+        self.assertFalse(d["wake"])
+
+    def test_remote_strict_requires_report_with_wake(self):
+        rnd = self._remote_round("strict")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="idle")
+        d = evaluate_round_settlement(rnd, obs, self._remote_policy("strict"))
+        self.assertEqual(d["action"], "attention")
+        self.assertEqual(d["outcome"], "report_required_unwritable")
+        self.assertTrue(d["wake"])
+        self.assertEqual(d["wake_kind"], "report_required_unwritable")
+
+    def test_remote_screen_requires_explicit_allow_and_never_autoacks(self):
+        rnd = self._remote_round("screen")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="idle")
+        obs["screen_final"] = self._screen()
+        pol = self._remote_policy("screen", auto_ack_capable=True)
+        d = evaluate_round_settlement(rnd, obs, pol)
+        self.assertEqual(d["action"], "wait")
+        self.assertEqual(d["reason"], "screen_evidence_requires_explicit_settle")
+        pol["allow_screen_settle"] = True
+        d = evaluate_round_settlement(rnd, obs, pol)
+        self.assertEqual(d["action"], "settle")
+        self.assertEqual(d["evidence_grade"], "screen_final")
+        self.assertFalse(d["auto_ack"])
+
+    def test_remote_screen_invalid_stable_becomes_no_result_capture(self):
+        rnd = self._remote_round("screen")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="idle")
+        obs["screen_final_invalid"] = {
+            "reason": "incomplete", "complete": False, "blocked": False,
+            "error": False, "elapsed": 2.0, "stable": True,
+        }
+        d = evaluate_round_settlement(
+            rnd, obs, self._remote_policy("screen", allow_screen_settle=True),
+        )
+        self.assertEqual(d["action"], "attention")
+        self.assertEqual(d["outcome"], "no_result_capture")
+        self.assertTrue(d["wake"])
+        self.assertEqual(d["wake_kind"], "no_result_capture")
+
+    def test_remote_close_auto_is_advisory_attention(self):
+        rnd = self._remote_round("auto")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="exited")
+        obs["close"] = close_obs(elapsed=9.0)
+        d = evaluate_round_settlement(rnd, obs, self._remote_policy("auto"))
+        self.assertEqual(d["action"], "attention")
+        self.assertEqual(d["outcome"], "remote_final_evidence_unavailable")
+        self.assertFalse(d["wake"])
+
+    def test_remote_close_screen_without_capture_attention_wake(self):
+        rnd = self._remote_round("screen")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="exited")
+        obs["close"] = close_obs(elapsed=9.0)
+        d = evaluate_round_settlement(
+            rnd, obs, self._remote_policy("screen", allow_screen_settle=True),
+        )
+        self.assertEqual(d["action"], "attention")
+        self.assertEqual(d["outcome"], "no_result_capture")
+        self.assertTrue(d["wake"])
+
+    def test_remote_close_screen_unchanged_content_is_tier1_needs_confirmation(self):
+        rnd = self._remote_round("screen")
+        sf = self._screen()
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="exited")
+        obs["close"] = close_obs(elapsed=9.0)
+        obs["screen_final"] = sf
+        d = evaluate_round_settlement(
+            rnd, obs,
+            self._remote_policy(
+                "screen", allow_screen_settle=True,
+                previous_canonical_sha256=canonical_body_sha256(sf["text"]),
+                has_previous_archive=True,
+            ),
+        )
+        self.assertEqual(d["action"], "attention")
+        self.assertEqual(d["terminal_state"], "needs_confirmation")
+        self.assertEqual(d["outcome"], "pane_closed_mid_round")
+        self.assertEqual(d["reason"], "content_unchanged")
+        self.assertFalse(d["wake"])
+        self.assertIsNone(d["wake_kind"])
+
+    def test_remote_close_screen_preclose_capture_settles_on_close(self):
+        rnd = self._remote_round("screen")
+        obs = live_obs(report_obs(None, exists=False, non_empty=False), live_status="exited")
+        obs["close"] = close_obs(elapsed=9.0)
+        obs["screen_final"] = self._screen()
+        d = evaluate_round_settlement(
+            rnd, obs, self._remote_policy("screen", allow_screen_settle=True),
+        )
+        self.assertEqual(d["action"], "settle")
+        self.assertEqual(d["outcome"], "settled_on_close")
+        self.assertEqual(d["evidence_grade"], "screen_final")
+        self.assertFalse(d["auto_ack"])
+
+
 class TerminalAndSteerTests(unittest.TestCase):
     def test_already_terminal_is_terminal_noop(self):
         rnd = make_round(state="settled")
@@ -547,6 +689,21 @@ class TerminalAndSteerTests(unittest.TestCase):
         self.assertEqual(d["action"], "needs_confirmation")
         self.assertEqual(d["outcome"], "steer_ambiguous")
         self.assertFalse(d["wake"])
+
+    def test_steer_requested_waits_until_outcome_recorded(self):
+        rnd = make_round()
+        obs = live_obs(report_obs(valid_report()), steer_requested=True)
+        d = evaluate_round_settlement(rnd, obs, base_policy())
+        self.assertEqual(d["action"], "wait")
+        self.assertEqual(d["reason"], "steer_request_in_progress")
+        self.assertFalse(d["settled"])
+
+    def test_steer_requested_stale_needs_confirmation(self):
+        rnd = make_round()
+        obs = live_obs(report_obs(valid_report()), steer_requested=True, steer_requested_stale=True)
+        d = evaluate_round_settlement(rnd, obs, base_policy())
+        self.assertEqual(d["action"], "needs_confirmation")
+        self.assertEqual(d["outcome"], "steer_ambiguous")
 
     def test_identity_changed_needs_confirmation(self):
         rnd = make_round()

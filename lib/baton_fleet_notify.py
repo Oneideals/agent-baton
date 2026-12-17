@@ -18,6 +18,8 @@ from baton_fleet_state import (
     TIER2_COALESCE_SECONDS,
     TIER2_MIN_INTERVAL_SECONDS,
     controller_lease_fresh,
+    controller_state,
+    coordinator_session_fingerprint,
     epoch_from_iso,
     now_epoch,
     now_utc,
@@ -62,6 +64,7 @@ TIER2_WAKE_KINDS = frozenset({
     "delivery_unknown",
     "pane_closed_nonzero_exit",
     "report_required_unwritable",
+    "no_result_capture",
     "steward_degraded",
     "crash_loop",
     "host_restarted",
@@ -80,6 +83,8 @@ TIER1_ONLY_KINDS = frozenset({
     "transcript_unavailable",
     "session_closed",
     "coordinator_lost_mid_round",
+    "coordinator_agent_session_ended",
+    "coordinator_lost",
     "unconfirmed",
 })
 
@@ -138,9 +143,15 @@ def coordinator_identity_check(info: Any, *, expected_terminal: str = "") -> Dic
         # is a known agent binary (not an arbitrary shell/pager).
         if not status_app and fg_cmd not in KNOWN_AGENT_COMMANDS:
             return {"ok": False, "reason": "agent_session_unconfirmed"}
-        return {"ok": True, "reason": "agent_foreground", "foreground": fg_cmd, "status_app": status_app}
+        return {
+            "ok": True, "reason": "agent_foreground", "foreground": fg_cmd,
+            "status_app": status_app, "session_fingerprint": coordinator_session_fingerprint(info),
+        }
     if argv_cmd in KNOWN_AGENT_COMMANDS and argv_cmd not in SHELL_COMMANDS:
-        return {"ok": True, "reason": "agent_argv", "foreground": fg_cmd, "status_app": status_app}
+        return {
+            "ok": True, "reason": "agent_argv", "foreground": fg_cmd,
+            "status_app": status_app, "session_fingerprint": coordinator_session_fingerprint(info),
+        }
     return {"ok": False, "reason": "agent_session_unconfirmed"}
 
 
@@ -160,18 +171,40 @@ def validate_coordinator_for_tier2(
     ctl = read_controller(paths)
     if not ctl:
         return {"ok": False, "reason": "missing_controller_lease"}
-    if str(ctl.get("coordinator_terminal") or "") != parent:
+    ctl_state = controller_state(ctl)
+    if ctl_state != "attached":
+        return {"ok": False, "reason": f"controller_state:{ctl_state}", "controller_state": ctl_state}
+    terminal = str(ctl.get("coordinator_terminal") or "")
+    if not terminal:
+        return {"ok": False, "reason": "missing_controller_terminal"}
+    adopted_from = ctl.get("adopted_from")
+    if not adopted_from and terminal != parent:
         return {"ok": False, "reason": "controller_terminal_mismatch"}
     if not controller_lease_fresh(ctl, now=now):
         return {"ok": False, "reason": "controller_lease_expired"}
     try:
-        info = hc_get(parent)
+        info = hc_get(terminal)
     except Exception as exc:
         return {"ok": False, "reason": f"terminal_probe_failed:{exc}"}
-    ident = coordinator_identity_check(info, expected_terminal=parent)
+    ident = coordinator_identity_check(info, expected_terminal=terminal)
     if not ident.get("ok"):
         return {"ok": False, "reason": ident.get("reason") or "coordination_identity_failed"}
-    return {"ok": True, "reason": ident.get("reason"), "terminal": parent, "identity": ident}
+    stored_session = str(ctl.get("session_id") or "")
+    if stored_session:
+        got = str(ident.get("session_fingerprint") or "")
+        if not got or got != stored_session:
+            return {"ok": False, "reason": "coordinator_session_mismatch"}
+    lease = ctl.get("lease") if isinstance(ctl.get("lease"), dict) else {}
+    return {
+        "ok": True,
+        "reason": ident.get("reason"),
+        "terminal": terminal,
+        "identity": ident,
+        "controller_state": ctl_state,
+        "lease_id": str(lease.get("id") or ""),
+        "session_id": stored_session,
+        "session_fingerprint": str(ident.get("session_fingerprint") or ""),
+    }
 
 
 def _next_episode_id(inbox: Dict[str, Any]) -> str:
@@ -270,11 +303,16 @@ def plan_tier2_wakes(
     *,
     now: Optional[float] = None,
     pending_events: Sequence[Dict[str, Any]] = (),
+    coordinator_unattached: bool = False,
 ) -> List[Dict[str, Any]]:
     """Plan Tier-2 attempts into inbox (persisting attempts before any send).
 
     Returns actions with ``status == "pending_send"`` that the caller may
     deliver after releasing the run lock.  Never sends anything itself.
+    When ``coordinator_unattached`` is true (controller ended/lost/lease not
+    attached), Tier-2 is fully suppressed: every pending event is recorded as
+    a Tier-1 inbox episode only and existing open episodes are marked
+    ``wake_suppressed`` so they are never sent later by accident.
     """
     ts = float(now if now is not None else now_epoch())
     policy = str(manifest.get("notify_policy") or "attention")
@@ -332,6 +370,28 @@ def plan_tier2_wakes(
 
     if policy == "none":
         # local inbox only; no Tier-2 wakes ever.
+        return []
+
+    if coordinator_unattached:
+        # Tier-2 is fully suppressed while no coordinator agent session owns the
+        # run.  Record all pending events in the local inbox (Tier 1) and mark
+        # open wake episodes so they are not delivered after a later adopt.
+        for ep in inbox.get("episodes") or []:
+            if ep.get("state") == "open" and ep.get("wake_requested") and not ep.get("notified"):
+                ep["wake_suppressed"] = "coordinator_unattached"
+        for ev in pending_events:
+            kind = str(ev.get("kind") or "event")
+            if kind == "run_settled" and inbox.get("settled_wake_suppressed"):
+                continue
+            ep = record_episode(
+                inbox, run_id=run_id, worker=ev.get("worker"),
+                round_num=ev.get("round"), kind=kind,
+                detail=str(ev.get("detail") or kind), tier=1, wake=False,
+                delivery_id=ev.get("delivery_id"), now=ts, meta=ev.get("meta"),
+            )
+            if kind == "run_settled":
+                inbox["settled_wake_suppressed"] = "coordinator_unattached"
+                ep["wake_suppressed"] = "coordinator_unattached"
         return []
 
     if policy == "settled":
@@ -411,15 +471,20 @@ def send_tier2_via_hc(
     hc_bin: str,
     timeout: int = 90,
     runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    terminal: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Deliver one planned Tier-2 wake via `hc send` (timeout >= 75s).
 
     Caller must have persisted the attempt and validated the coordinator.  An
-    unknown result is final (no retry).
+    unknown result is final (no retry).  ``terminal`` must be the verified
+    controller terminal; the old ``parent_terminal`` is never used as a
+    fallback target when an explicit terminal is supplied.
     """
     if timeout < 75:
         timeout = 75
-    terminal = str(manifest.get("parent_terminal") or "")
+    terminal = str(terminal if terminal is not None else (manifest.get("parent_terminal") or ""))
+    if not terminal:
+        return {"status": "dispatch_failed", "ok": False, "error": "missing_terminal"}
     message = format_tier2_detail(manifest, attempt)
     cmd = [hc_bin, "send", "--json", terminal, message]
     run = runner or subprocess.run

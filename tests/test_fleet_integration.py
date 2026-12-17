@@ -101,6 +101,43 @@ def coord_sends(h):
     return [s for s in h.send_log() if s.get("addr") == h.coord]
 
 
+def start_outlive_run(h, specs=("w1:claude:ro:outlive task",), **kwargs):
+    return start_run(h, specs=specs, outlive_parent=True, **kwargs)
+
+
+def wait_controller_state(h, rp, state, timeout=8.0):
+    def _pred():
+        ctl = fs.read_controller(rp)
+        if isinstance(ctl, dict) and fs.controller_state(ctl) == state:
+            return ctl
+        return None
+    return wait_until(_pred, timeout=timeout)
+
+
+def queue_paused_reason(h, rp, worker):
+    qrec = ((h.queue(rp).get("workers") or {}).get(worker) or {})
+    return qrec.get("paused_reason")
+
+
+def make_dormant_outlive(h):
+    """Start an outlive run, lose the coordinator, settle the in-flight round
+    and wait until the run is settled + dormant_warm with one paused queue item."""
+    mf, rp, worker, term, rnd = start_outlive_run(h)
+    enq = h.manager.send_to_worker(h.project, worker, "queued next round after adopt")
+    if not enq.get("queued"):
+        enq = h.manager.send_to_worker(h.project, worker, "queued next round after adopt")
+    wait_start(h, rp, worker, term)
+    h.finish_terminal(h.coord, reason="killed", exit_code=0)
+    wait_controller_state(h, rp, "coordinator_lost")
+    wait_until(lambda: queue_paused_reason(h, rp, worker) == "paused_coordinator_lost", timeout=6)
+    write_report(rnd, "outlive result body\n")
+    time.sleep(0.12)
+    h.set_idle(term)
+    got = wait_round(h, rp, worker, 1, states=fs.TERMINAL_ROUND_STATES, timeout=8)
+    wait_until(lambda: h.manifest(mf["run_id"]).get("dormant_warm") is True, timeout=6)
+    return mf, rp, worker, term, rnd, got
+
+
 def run_cli(h, *args, timeout=20):
     env = dict(os.environ)
     env["AGENT_BATON_HOME"] = str(h.store_dir)
@@ -199,12 +236,20 @@ class DispatchLifecycleTests(unittest.TestCase):
                 "owned_coordinator": False,
                 "workers": [{"name": "w1", "agent": "claude"}]}
         self.assertTrue(fs.resolve_supervision_eligibility(base).get("eligible"))
-        for backend, reason in (("tmux", "backend_tmux"), ("pty", "backend_pty")):
+        for backend in ("tmux", "pty"):
             r = fs.resolve_supervision_eligibility({**base, "backend": backend})
-            self.assertFalse(r.get("eligible"))
-            self.assertEqual(r.get("reason"), reason)
-        r = fs.resolve_supervision_eligibility({**base, "machine": "remote-box"})
+            self.assertTrue(r.get("eligible"))
+            self.assertEqual(r.get("mode"), "candidate")
+            self.assertEqual(r.get("reason"), "local_poll_backend")
+            self.assertEqual(r.get("observation_mode"), "poll")
+        r = fs.resolve_supervision_eligibility({**base, "backend": "tmux", "machine": "remote-box"})
+        self.assertFalse(r.get("eligible"))
         self.assertEqual(r.get("reason"), "remote_machine")
+        r = fs.resolve_supervision_eligibility({**base, "machine": "remote-box"})
+        self.assertTrue(r.get("eligible"))
+        self.assertEqual((r.get("mode"), r.get("reason")), ("candidate", "remote_hc_coordinator"))
+        self.assertFalse(r.get("capabilities", {}).get("report_writable"))
+        self.assertTrue(r.get("capabilities", {}).get("report_remote_unreachable"))
         r = fs.resolve_supervision_eligibility({**base, "owned_coordinator": True})
         self.assertEqual(r.get("reason"), "owned_coordinator")
 
@@ -1150,6 +1195,427 @@ class LifecycleTests(unittest.TestCase):
             self.assertIn("fleet_host_suspended_reconcile", audit_names)
 
 
+class OutliveAdoptTests(unittest.TestCase):
+    def test_outlive_dispatch_flag_manifest_and_validation(self):
+        with harness() as h:
+            mf, rp, worker, term, rnd = start_outlive_run(h)
+            self.assertEqual(mf.get("warm_lifetime"), "outlive_parent")
+            self.assertEqual(mf["workers"][0]["name"], worker)
+            runs = [c["argv"] for c in h.read_state().get("calls") or []
+                    if c.get("argv") and c["argv"][0] == "run"]
+            self.assertTrue(runs)
+            self.assertTrue(all("--outlive-parent" in a for a in runs), runs)
+            t0 = h.read_state()["terminals"][term]
+            self.assertTrue(t0.get("outlive_parent"))
+            self.assertFalse(t0.get("die_with_parent"))
+            # controller records the verified coordinator session fingerprint
+            ctl = fs.read_controller(rp)
+            self.assertEqual(ctl.get("coordinator_terminal"), h.coord)
+            self.assertTrue(str(ctl.get("session_id") or "").startswith("sess-"))
+            self.assertEqual(fs.controller_state(ctl), "attached")
+            self.assertTrue(ctl.get("lease", {}).get("id"))
+        # default run remains follow_coordinator and die_with_parent
+        with harness() as h:
+            mf, rp, worker, term, rnd = start_run(h)
+            self.assertEqual(mf.get("warm_lifetime"), "follow_coordinator")
+            t0 = h.read_state()["terminals"][term]
+            self.assertTrue(t0.get("die_with_parent"))
+            self.assertFalse(t0.get("outlive_parent"))
+            runs = [c["argv"] for c in h.read_state().get("calls") or []
+                    if c.get("argv") and c["argv"][0] == "run"]
+            self.assertTrue(runs)
+            self.assertTrue(all("--outlive-parent" not in a for a in runs), runs)
+
+    def test_outlive_dispatch_rejects_unverified_or_unsupported_preconditions(self):
+        with harness() as h:
+            # wrapper shell coordinator (agent gone) is not a verified agent session
+            h.set_terminal(h.coord, foreground={"argv": ["/bin/zsh"], "pid": 71,
+                                                "cwd": str(h.project), "name": "zsh"})
+            with self.assertRaises(RuntimeError) as cm:
+                h.dispatch(outlive_parent=True)
+            msg = str(cm.exception)
+            self.assertIn("--outlive-parent", msg)
+            self.assertIn("verified live coordinator", msg)
+            self.assertIn("wrapper_shell_not_agent", msg)
+            # no terminals leaked by the failed dispatch
+            live_workers = [n for n, t in (h.read_state().get("terminals") or {}).items()
+                            if n != h.coord and t.get("state") == "live" and not t.get("removed")]
+            self.assertEqual(live_workers, [])
+        with harness() as h:
+            # missing coordinator terminal
+            h.drop_terminal(h.coord)
+            with self.assertRaises(RuntimeError) as cm:
+                h.dispatch(outlive_parent=True)
+            self.assertIn("terminal_missing", str(cm.exception))
+        with harness() as h:
+            wrapper = failing_events_hc(h.root)
+            h.set_env(BATON_HC_BIN=str(wrapper), BATON_FLEET_HANDSHAKE_TIMEOUT="0.4")
+            with self.assertRaises(RuntimeError) as cm:
+                h.dispatch(outlive_parent=True)
+            self.assertIn("events support is unavailable", str(cm.exception))
+        with harness() as h:
+            # remote and non-hc backends reject --outlive-parent
+            with self.assertRaises(ValueError) as cm:
+                h.dispatch(outlive_parent=True, machine="remote-box")
+            self.assertIn("--outlive-parent requires a local hc backend", str(cm.exception))
+            with self.assertRaises(ValueError) as cm:
+                h.dispatch(outlive_parent=True, backend="tmux")
+            self.assertIn("--outlive-parent requires a local hc backend", str(cm.exception))
+
+    def test_outlive_wrapper_shell_agent_ended_suppresses_tier2_and_dormant(self):
+        with harness() as h:
+            mf, rp, worker, term, rnd = start_outlive_run(h)
+            rid = mf["run_id"]
+            enq = h.manager.send_to_worker(h.project, worker, "queued follow up")
+            self.assertTrue(enq.get("queued"))
+            wait_start(h, rp, worker, term)
+            # agent process exits; wrapper shell keeps the terminal live
+            h.set_terminal(h.coord, foreground={"argv": ["/bin/zsh"], "pid": 777,
+                                                "cwd": str(h.project), "name": "zsh"},
+                           status={"state": "idle"})
+            ctl = wait_controller_state(h, rp, "coordinator_agent_session_ended")
+            self.assertTrue(ctl, "controller state was not marked ended")
+            self.assertEqual(ctl.get("end_reason"), "wrapper_shell_not_agent")
+            self.assertTrue(ctl.get("ended_at"))
+            eps = wait_until(lambda: [e for e in episodes(h, rp)
+                                      if e.get("kind") == "coordinator_agent_session_ended"], timeout=5)
+            self.assertTrue(eps)
+            self.assertEqual(eps[0].get("tier"), 1)
+            self.assertFalse(eps[0].get("wake_requested"))
+            self.assertTrue(wait_until(
+                lambda: queue_paused_reason(h, rp, worker) == "paused_coordinator_lost", timeout=5))
+            # worker stays alive and the in-flight round settles normally without auto-ack/wake
+            write_report(rnd, "outlive wrapper result\n")
+            time.sleep(0.12)
+            h.set_idle(term)
+            got = wait_round(h, rp, worker, 1, states=fs.TERMINAL_ROUND_STATES, timeout=8)
+            self.assertEqual(got.get("state"), "settled")
+            self.assertFalse(got.get("auto_acked"))
+            self.assertFalse(got.get("delivery_acknowledged"))
+            self.assertTrue(wait_until(
+                lambda: h.manifest(rid).get("dormant_warm") is True, timeout=6))
+            m = h.manifest(rid)
+            self.assertEqual(m.get("status"), "settled")
+            self.assertTrue(m.get("dormant_since"))
+            self.assertIsNone(round_of(h, rp, worker, 2))
+            self.assertEqual(queue_paused_reason(h, rp, worker), "paused_coordinator_lost")
+            self.assertEqual(((h.queue(rp).get("workers") or {}).get(worker) or {}).get("items", [{}])[0].get("state"),
+                             "queued")
+            self.assertEqual(coord_sends(h), [])
+            # all Tier-2 attempts suppressed
+            self.assertEqual(h.inbox(rp).get("attempts") or [], [])
+            self.assertEqual(h.read_state()["terminals"][term].get("state"), "live")
+            # read-only views expose dormant/orphan state and digest hint
+            st = h.manager.status(h.project, rid)
+            self.assertEqual(st.get("warm_lifetime"), "outlive_parent")
+            self.assertTrue(st.get("dormant_warm"))
+            self.assertTrue(st.get("orphan"))
+            self.assertEqual(st.get("orphan_worker_count"), 1)
+            self.assertGreaterEqual(st.get("orphan_age_seconds"), 0)
+            self.assertEqual((st.get("controller") or {}).get("state"),
+                             "coordinator_agent_session_ended")
+            dg = h.manager.digest_view(h.project, rid)
+            self.assertTrue(dg.get("orphan"))
+            self.assertTrue(dg.get("dormant_warm"))
+            self.assertIn("adopt", dg.get("digest") or "")
+            rows = h.manager.list_runs(h.project)
+            row = next(r for r in rows if r.get("run_id") == rid)
+            self.assertEqual(row.get("warm_lifetime"), "outlive_parent")
+            self.assertTrue(row.get("orphan"))
+            self.assertEqual(row.get("orphan_worker_count"), 1)
+            self.assertTrue(row.get("dormant_warm"))
+            sw = h.manager.show_worker(h.project, worker, run_id=rid)
+            self.assertEqual(sw.get("warm_lifetime"), "outlive_parent")
+            self.assertTrue(sw.get("dormant_warm"))
+            self.assertTrue(sw.get("orphan"))
+            self.assertEqual(sw.get("orphan_worker_count"), 1)
+
+    def test_outlive_coordinator_lost_settles_and_wait_skips_paused_queue(self):
+        with harness() as h:
+            mf, rp, worker, term, rnd, got = make_dormant_outlive(h)
+            rid = mf["run_id"]
+            self.assertEqual(got.get("state"), "settled")
+            self.assertNotEqual(got.get("outcome"), "coordinator_lost_mid_round")
+            self.assertFalse(got.get("auto_acked"))
+            ctl = fs.read_controller(rp)
+            self.assertEqual(fs.controller_state(ctl), "coordinator_lost")
+            self.assertEqual(ctl.get("end_reason"), "terminal_finished")
+            eps = [e for e in episodes(h, rp) if e.get("kind") == "coordinator_lost"]
+            self.assertTrue(eps)
+            self.assertEqual(eps[0].get("tier"), 1)
+            self.assertFalse(eps[0].get("wake_requested"))
+            m = h.manifest(rid)
+            self.assertEqual(m.get("status"), "settled")
+            self.assertTrue(m.get("dormant_warm"))
+            # wait must not hang on the paused queue
+            t0 = time.monotonic()
+            res = h.manager.wait(h.project, rid, timeout=3)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertTrue(res.get("all_settled"))
+            self.assertEqual(res.get("queue_pending"), 1)
+            self.assertEqual((res.get("protocol") or {}).get("warm_lifetime"), "outlive_parent")
+            self.assertTrue((res.get("protocol") or {}).get("dormant_warm"))
+            self.assertIsNone(round_of(h, rp, worker, 2))
+            self.assertEqual(coord_sends(h), [])
+            # default follow_coordinator keeps old coordinator_lost_mid_round semantics
+        with harness() as h:
+            mf, rp, worker, term, rnd = start_run(h)
+            wait_start(h, rp, worker, term)
+            h.finish_terminal(h.coord, reason="killed", exit_code=0)
+            time.sleep(0.2)
+            h.finish_terminal(term, reason="killed", exit_code=0)
+            got = wait_round(h, rp, worker, 1, states=fs.TERMINAL_ROUND_STATES, timeout=8)
+            self.assertEqual(got.get("outcome"), "coordinator_lost_mid_round")
+
+    def test_adopt_transfers_controller_resumes_queue_without_side_effects(self):
+        with harness() as h:
+            mf, rp, worker, term, rnd, got = make_dormant_outlive(h)
+            rid = mf["run_id"]
+            h.add_terminal("coord2", foreground={"argv": ["claude"], "pid": 5555,
+                                                 "cwd": str(h.project), "name": "claude"},
+                           status={"state": "idle"})
+            h.set_env(HC_TERMINAL_ID="coord2")
+            # without an attached controller, send refuses and points at adopt
+            with self.assertRaises(RuntimeError) as cm:
+                h.manager.send_to_worker(h.project, worker, "before adopt")
+            self.assertIn("adopt", str(cm.exception).lower())
+            sends_before = list(h.send_log())
+            rounds_before = [dict(r) for r in h.rounds(rp)]
+            adopt = h.manager.adopt(h.project, rid)
+            self.assertTrue(adopt.get("ok"))
+            self.assertTrue(adopt.get("adopted"))
+            self.assertEqual(adopt.get("coordinator_terminal"), "coord2")
+            self.assertEqual(adopt.get("adopted_from"), h.coord)
+            self.assertTrue(str(adopt.get("session_id") or "").startswith("sess-"))
+            self.assertEqual((adopt.get("old_session") or {}).get("state"), "coordinator_lost")
+            self.assertEqual(adopt.get("old_session_end_reason"), "terminal_finished")
+            self.assertEqual(adopt.get("live_workers"), [worker])
+            self.assertEqual(adopt.get("live_worker_count"), 1)
+            self.assertEqual(adopt.get("continuable_workers"), [worker])
+            self.assertEqual(adopt.get("paused_queue_resumed"),
+                             [{"worker": worker, "count": 1}])
+            self.assertTrue(adopt.get("dormant_warm_cleared"))
+            self.assertEqual(adopt.get("run_status"), "running")
+            self.assertTrue((adopt.get("controller") or {}).get("lease_fresh"))
+            self.assertTrue((adopt.get("supervisor") or {}).get("ok"), adopt.get("supervisor"))
+            # adopt itself never sends/resends or changes existing rounds
+            self.assertEqual(h.send_log(), sends_before)
+            self.assertEqual([{k: r.get(k) for k in ("worker", "round", "delivery_id", "state")}
+                              for r in h.rounds(rp)],
+                             [{k: r.get(k) for k in ("worker", "round", "delivery_id", "state")}
+                              for r in rounds_before])
+            # controller is attached to the new terminal, history recorded, queue resumed
+            ctl = fs.read_controller(rp)
+            self.assertEqual(fs.controller_state(ctl), "attached")
+            self.assertEqual(ctl.get("coordinator_terminal"), "coord2")
+            self.assertEqual(ctl.get("adopted_from"), h.coord)
+            self.assertEqual(len(ctl.get("adopt_history") or []), 1)
+            self.assertEqual(ctl["adopt_history"][0].get("adopted_from"), h.coord)
+            self.assertEqual(ctl["adopt_history"][0].get("previous_state"), "coordinator_lost")
+            self.assertFalse(ctl["adopt_history"][0].get("force"))
+            m = h.manifest(rid)
+            self.assertFalse(m.get("dormant_warm"))
+            self.assertNotIn("dormant_since", m)
+            qrec = (h.queue(rp).get("workers") or {}).get(worker) or {}
+            self.assertIsNone(qrec.get("paused_reason"))
+            self.assertEqual(len(qrec.get("items") or []), 1)
+            self.assertEqual(qrec["items"][0].get("state"), "queued")
+            # new coordinator owns the run; old terminal cannot refresh or own it
+            self.assertTrue(h.manager._v2_owned(rp, m))
+            h.set_env(HC_TERMINAL_ID=h.coord)
+            old_ensure = h.manager.supervise(h.project, rid, ensure=True)
+            self.assertFalse(old_ensure["ensure"].get("ok"))
+            self.assertEqual(old_ensure["ensure"].get("reason"), "coordinator_not_attached")
+            h.set_env(HC_TERMINAL_ID="coord2")
+            # the resumed queued item flows as round 2 after adoption
+            r2 = wait_until(lambda: round_of(h, rp, worker, 2), timeout=8)
+            self.assertTrue(r2, "resumed queue item did not start round 2")
+            # new coordinator can send normally; old coordinator send still refused
+            h.set_env(HC_TERMINAL_ID=h.coord)
+            h.set_terminal(h.coord, state="finished")
+            with self.assertRaises(RuntimeError) as cm:
+                h.manager.send_to_worker(h.project, worker, "from old terminal")
+            self.assertIn("adopt", str(cm.exception).lower())
+            h.set_env(HC_TERMINAL_ID="coord2")
+            # adopt while the old lease is still attached+fresh requires --force
+            with self.assertRaises(RuntimeError) as cm:
+                h.manager.adopt(h.project, rid)
+            self.assertIn("--force", str(cm.exception))
+            forced = h.manager.adopt(h.project, rid, force=True)
+            self.assertTrue(forced.get("adopted"))
+            self.assertEqual(forced.get("old_session_end_reason"), "still_attached_forced")
+            self.assertEqual(len(fs.read_controller(rp).get("adopt_history") or []), 2)
+            self.assertTrue(any(int(r.get("round") or 0) == 2
+                                for r in forced.get("current_rounds") or []))
+
+    def test_adopt_same_terminal_new_agent_session_and_validations(self):
+        with harness() as h:
+            mf, rp, worker, term, rnd = start_outlive_run(h)
+            rid = mf["run_id"]
+            # validation: caller must be a verified live agent session
+            h.add_terminal("shell", foreground={"argv": ["/bin/zsh"], "pid": 12,
+                                                "cwd": str(h.project), "name": "zsh"},
+                           status={"state": "idle"})
+            h.set_env(HC_TERMINAL_ID="shell")
+            with self.assertRaises(RuntimeError) as cm:
+                h.manager.adopt(h.project, rid)
+            self.assertIn("not a verified agent session", str(cm.exception))
+            # missing caller terminal env
+            saved = os.environ.pop("HC_TERMINAL_ID", None)
+            try:
+                with self.assertRaises(ValueError) as cm:
+                    h.manager.adopt(h.project, rid)
+                self.assertIn("HC_TERMINAL_ID", str(cm.exception))
+            finally:
+                if saved is not None:
+                    os.environ["HC_TERMINAL_ID"] = saved
+            # live but unknown/not-live caller terminal
+            h.set_env(HC_TERMINAL_ID="ghost-terminal")
+            with self.assertRaises(RuntimeError) as cm:
+                h.manager.adopt(h.project, rid)
+            self.assertIn("not live", str(cm.exception))
+            # wrapper shell: agent exits while terminal stays live -> session ended
+            h.set_terminal(h.coord, state="live",
+                           foreground={"argv": ["/bin/zsh"], "pid": 999,
+                                       "cwd": str(h.project), "name": "zsh"},
+                           status={"state": "idle"})
+            ended = wait_controller_state(h, rp, "coordinator_agent_session_ended")
+            self.assertTrue(ended, "wrapper shell session end was not detected")
+            self.assertEqual(ended.get("end_reason"), "wrapper_shell_not_agent")
+            # same terminal re-enters a fresh agent session; adopt is allowed without --force
+            # because the previous controller state is already non-attached.
+            h.set_terminal(h.coord, foreground={"argv": ["claude"], "pid": 8888,
+                                                "cwd": str(h.project), "name": "claude"},
+                           status={"state": "idle"})
+            h.set_env(HC_TERMINAL_ID=h.coord)
+            same = h.manager.adopt(h.project, rid)
+            self.assertTrue(same.get("adopted"))
+            self.assertEqual(same.get("coordinator_terminal"), h.coord)
+            self.assertEqual((same.get("old_session") or {}).get("state"),
+                             "coordinator_agent_session_ended")
+            self.assertEqual(same.get("old_session_end_reason"), "wrapper_shell_not_agent")
+            fp1 = fs.read_controller(rp).get("session_id")
+            self.assertTrue(str(fp1 or "").startswith("sess-"))
+            # same terminal, new agent process -> session fingerprint changes -> ended again
+            h.set_terminal(h.coord, foreground={"argv": ["claude"], "pid": 8999,
+                                                "cwd": str(h.project), "name": "claude"},
+                           status={"state": "idle"})
+            changed = wait_controller_state(h, rp, "coordinator_agent_session_ended")
+            self.assertTrue(changed, "same-terminal session change was not detected")
+            self.assertEqual(changed.get("end_reason"), "coordinator_session_changed")
+            again = h.manager.adopt(h.project, rid)
+            self.assertTrue(again.get("adopted"))
+            self.assertEqual((again.get("old_session") or {}).get("state"),
+                             "coordinator_agent_session_ended")
+            self.assertEqual(again.get("old_session_end_reason"), "coordinator_session_changed")
+            self.assertNotEqual(fs.read_controller(rp).get("session_id"), fp1)
+            # now no live worker -> adopt is rejected even with --force
+            h.finish_terminal(term, reason="killed", exit_code=0)
+            with self.assertRaises(RuntimeError) as cm:
+                h.manager.adopt(h.project, rid, force=True)
+            self.assertIn("at least one live warm worker", str(cm.exception))
+
+    def test_controller_lease_readonly_ensure_steward_refresh_and_expiry_suppression(self):
+        with harness() as h:
+            mf, rp, worker, term, rnd = start_run(h)
+            rid = mf["run_id"]
+            bst.stop_supervisor(rp, timeout=2.0)
+            self.assertFalse(bst.sentinel_alive(rp))
+            ctl = fs.read_controller(rp)
+            self.assertEqual(fs.controller_state(ctl), "attached")
+            lease_id = ctl["lease"]["id"]
+            near = time.time() + 40.0
+            ctl["lease"]["expires_epoch"] = near
+            ctl["lease"]["expires_at"] = fs.iso_from_epoch(near)
+            fs.atomic_write_json(rp.controller, ctl, create_parent=True)
+            before = rp.controller.read_bytes()
+            # Read-only commands never refresh (or rewrite) the controller lease.
+            h.manager.status(h.project, rid)
+            h.manager.settle_view(h.project, rid)
+            h.manager.queue_view(h.project, rid)
+            h.manager.inbox_view(h.project, rid)
+            h.manager.digest_view(h.project, rid)
+            h.manager.collect(h.project, rid)
+            h.manager.show_worker(h.project, worker, run_id=rid)
+            h.manager.supervise(h.project, rid, ensure=False)
+            self.assertEqual(rp.controller.read_bytes(), before)
+            h.manager.status(h.project, rid, ensure=False)
+            # A different terminal cannot refresh via ensure.
+            h.add_terminal("other", foreground={"argv": ["claude"], "pid": 7777,
+                                                "cwd": str(h.project), "name": "claude"},
+                           status={"state": "idle"})
+            h.set_env(HC_TERMINAL_ID="other")
+            res_other = h.manager.supervise(h.project, rid, ensure=True)
+            self.assertFalse(res_other["ensure"].get("ok"))
+            self.assertEqual(res_other["ensure"].get("reason"), "coordinator_not_attached")
+            self.assertEqual(rp.controller.read_bytes(), before)
+            # The owning verified agent refreshes the lease via ensure/touch.
+            h.set_env(HC_TERMINAL_ID=h.coord)
+            res_own = h.manager.supervise(h.project, rid, ensure=True)
+            self.assertTrue(res_own["ensure"].get("ok"), res_own)
+            self.assertTrue(bst.sentinel_alive(rp))
+            after = fs.read_controller(rp)
+            self.assertEqual(after["lease"]["id"], lease_id)
+            self.assertGreater(after["lease"]["expires_epoch"], near + 100.0)
+            self.assertTrue(fs.controller_lease_fresh(after))
+            # Wrong session fingerprint on the same terminal cannot refresh.
+            ctl = fs.read_controller(rp)
+            ctl["lease"]["expires_epoch"] = time.time() + 40.0
+            ctl["lease"]["expires_at"] = fs.iso_from_epoch(ctl["lease"]["expires_epoch"])
+            ctl["session_id"] = "sess-0000000000000000"
+            fs.atomic_write_json(rp.controller, ctl, create_parent=True)
+            before_bad = rp.controller.read_bytes()
+            res_bad = h.manager.supervise(h.project, rid, ensure=True)
+            self.assertFalse(res_bad["ensure"].get("ok"))
+            self.assertEqual(res_bad["ensure"].get("detail"), "coordinator_session_mismatch")
+            self.assertEqual(rp.controller.read_bytes(), before_bad)
+        with harness() as h:
+            mf, rp, worker, term, rnd = start_run(h)
+            rid = mf["run_id"]
+            wait_start(h, rp, worker, term)
+            ctl = fs.read_controller(rp)
+            lease_id = ctl["lease"]["id"]
+            # Steward auxiliary observation refreshes a fresh lease before expiry.
+            near = time.time() + 40.0
+            ctl["lease"]["expires_epoch"] = near
+            ctl["lease"]["expires_at"] = fs.iso_from_epoch(near)
+            fs.atomic_write_json(rp.controller, ctl, create_parent=True)
+            refreshed = wait_until(
+                lambda: (lambda c: c if c and c["lease"]["expires_epoch"] > near + 100.0 else None)(
+                    fs.read_controller(rp)),
+                timeout=5,
+            )
+            self.assertTrue(refreshed, "steward did not refresh near-expiry lease")
+            self.assertEqual(refreshed["lease"]["id"], lease_id)
+            # An already expired lease is never resurrected by the steward.
+            past = time.time() - 30.0
+            refreshed["lease"]["expires_epoch"] = past
+            refreshed["lease"]["expires_at"] = fs.iso_from_epoch(past)
+            fs.atomic_write_json(rp.controller, refreshed, create_parent=True)
+            time.sleep(0.35)
+            expired = fs.read_controller(rp)
+            self.assertLess(expired["lease"]["expires_epoch"], past + 1)
+            # With an expired lease (controller state still attached), Tier-2 is
+            # suppressed into Tier-1 inbox only and nothing is sent to the coordinator.
+            h.set_idle(term)
+            got = wait_round(h, rp, worker, 1, states=fs.TERMINAL_ROUND_STATES, timeout=8)
+            self.assertEqual(got.get("outcome"), "report_missing")
+            eps = [e for e in episodes(h, rp) if e.get("kind") == "report_missing"]
+            self.assertTrue(eps)
+            self.assertEqual(eps[-1].get("tier"), 1)
+            self.assertFalse(eps[-1].get("wake_requested"))
+            self.assertEqual(eps[-1].get("wake_suppressed"), "coordinator_unattached")
+            self.assertEqual(h.inbox(rp).get("attempts") or [], [])
+            self.assertEqual(coord_sends(h), [])
+            # Owner mutating ensure revalidates the live agent and refreshes the expired lease.
+            h.set_env(HC_TERMINAL_ID=h.coord)
+            recovered = h.manager.supervise(h.project, rid, ensure=True)
+            self.assertTrue(recovered["ensure"].get("ok"), recovered["ensure"])
+            fresh = fs.read_controller(rp)
+            self.assertTrue(fs.controller_lease_fresh(fresh))
+            self.assertGreater(fresh["lease"]["expires_epoch"], time.time() + 100)
+
+
 class CliMcpTests(unittest.TestCase):
     def test_cli_read_views_and_queue_cancel_clear(self):
         with harness() as h:
@@ -1290,6 +1756,63 @@ class CliMcpTests(unittest.TestCase):
                         "ensure": True}, h.project)
             self.assertEqual(shown.get("name"), worker)
             self.assertTrue(bst.sentinel_alive(rp))
+
+    def test_cli_and_mcp_adopt_outlive_run(self):
+        import baton_mcp
+        with harness() as h:
+            mf, rp, worker, term, rnd, got = make_dormant_outlive(h)
+            rid = mf["run_id"]
+            # read-only CLI views show dormant/orphan state before adopt
+            cli = run_cli(h, "fleet", "status", rid)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertIn("dormant_warm=True", cli.stdout)
+            self.assertIn("live_workers=1", cli.stdout)
+            self.assertIn("controller terminal=coord state=coordinator_lost", cli.stdout)
+            cli = run_cli(h, "fleet", "list")
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertIn("dormant_warm", cli.stdout)
+            self.assertIn("ORPHAN", cli.stdout)
+            cli = run_cli(h, "fleet", "digest", rid)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertIn("adopt", cli.stdout)
+            st_json = json.loads(run_cli(h, "fleet", "status", rid, "--json").stdout)
+            self.assertEqual(st_json.get("warm_lifetime"), "outlive_parent")
+            self.assertTrue(st_json.get("dormant_warm"))
+            self.assertTrue(st_json.get("orphan"))
+            self.assertEqual(st_json.get("orphan_worker_count"), 1)
+            list_json = json.loads(run_cli(h, "fleet", "list", "--json").stdout)
+            row = next(r for r in list_json if r.get("run_id") == rid)
+            self.assertTrue(row.get("orphan"))
+            self.assertEqual(row.get("orphan_worker_count"), 1)
+            self.assertTrue(row.get("dormant_warm"))
+            # MCP adopt handler requires a live verified caller and transfers the lease
+            tools = {t["name"] for t in baton_mcp.TOOLS}
+            self.assertIn("fleet_adopt", tools)
+            self.assertIn("fleet_adopt", baton_mcp._TOOL_HANDLERS)
+            h.add_terminal("coord2", foreground={"argv": ["claude"], "pid": 6001,
+                                                 "cwd": str(h.project), "name": "claude"},
+                           status={"state": "idle"})
+            h.set_env(HC_TERMINAL_ID="coord2")
+            mcp_res = baton_mcp._handle_fleet_adopt(
+                h.store, {"project": str(h.project), "run_id": rid}, h.project)
+            self.assertTrue(mcp_res.get("adopted"))
+            self.assertEqual(mcp_res.get("coordinator_terminal"), "coord2")
+            self.assertEqual(mcp_res.get("adopted_from"), h.coord)
+            # CLI adopt without --force now fails (fresh attached lease) and --force works
+            cli = run_cli(h, "fleet", "adopt", rid)
+            self.assertNotEqual(cli.returncode, 0)
+            self.assertIn("--force", cli.stdout + cli.stderr)
+            cli = run_cli(h, "fleet", "adopt", rid, "--force")
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertIn("adopted", cli.stdout)
+            self.assertIn("old session", cli.stdout)
+            self.assertIn("live workers", cli.stdout)
+            cli = run_cli(h, "fleet", "adopt", rid, "--force", "--json")
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            res = json.loads(cli.stdout)
+            self.assertTrue(res.get("force"))
+            self.assertEqual(res.get("old_session_end_reason"), "still_attached_forced")
+            self.assertTrue((res.get("controller") or {}).get("lease_fresh"))
 
 
 if __name__ == "__main__":

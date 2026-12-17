@@ -59,6 +59,7 @@ VALID_EFFORTS = ("", "none", "low", "medium", "high", "xhigh", "max")
 SCENE_META_KEYS = frozenset({
     "no", "name", "say", "gist", "when", "access", "effort",
     "prefer", "max_rounds", "exec", "diff", "task", "after",
+    "outlive_parent",
 })
 MEMBER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 SCENE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -279,6 +280,10 @@ def parse_scene_text(name: str, text: str, *, source: str = "") -> Dict[str, Any
     if diff_raw not in ("true", "false"):
         raise CastError(f"场景 {name} 的 diff 非法：{diff_raw!r}", 1)
 
+    outlive_raw = meta.get("outlive_parent", "false").lower()
+    if outlive_raw not in ("true", "false"):
+        raise CastError(f"场景 {name} 的 outlive_parent 非法：{outlive_raw!r}", 1)
+
     max_rounds: Optional[int] = None
     if meta.get("max_rounds"):
         try:
@@ -308,6 +313,7 @@ def parse_scene_text(name: str, text: str, *, source: str = "") -> Dict[str, Any
         "effort": effort,
         "max_rounds": max_rounds,
         "diff": diff_raw == "true",
+        "outlive_parent": outlive_raw == "true",
         "prefer": [p for p in meta.get("prefer", "").split() if p],
         "task": [t for t in meta.get("task", "").split() if t],
         "after": meta.get("after") or DEFAULT_COLLECT_GUIDANCE,

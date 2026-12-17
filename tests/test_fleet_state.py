@@ -46,10 +46,27 @@ class ProtocolAndCapabilityTests(unittest.TestCase):
         self.assertEqual(res["mode"], "candidate")
         for backend in ("tmux", "pty"):
             res = fs.resolve_supervision_eligibility({"backend": backend})
-            self.assertEqual((res["mode"], res["reason"]), ("unsupported", f"backend_{backend}"))
-            self.assertFalse(res["eligible"])
-        res = fs.resolve_supervision_eligibility({"backend": "hc", "machine": "other-host"})
+            self.assertTrue(res["eligible"])
+            self.assertEqual((res["mode"], res["reason"]), ("candidate", "local_poll_backend"))
+            self.assertEqual(res.get("observation_mode"), "poll")
+            self.assertFalse(res["capabilities"]["auto_ack"])
+            self.assertFalse(res["capabilities"]["auto_ack_capable"])
+            self.assertTrue(res["capabilities"]["reported_status"])
+        res = fs.resolve_supervision_eligibility({"backend": "tmux", "machine": "other-host"})
         self.assertEqual(res["reason"], "remote_machine")
+        self.assertFalse(res["eligible"])
+        res = fs.resolve_supervision_eligibility({"backend": "pty", "owned_coordinator": True})
+        self.assertEqual(res["reason"], "owned_coordinator")
+        self.assertFalse(res["eligible"])
+        res = fs.resolve_supervision_eligibility({"backend": "hc", "machine": "other-host"})
+        self.assertTrue(res["eligible"])
+        self.assertEqual((res["mode"], res["reason"]), ("candidate", "remote_hc_coordinator"))
+        self.assertFalse(res["capabilities"]["report_writable"])
+        self.assertTrue(res["capabilities"]["report_remote_unreachable"])
+        self.assertFalse(res["capabilities"]["transcript_final"])
+        self.assertEqual(res["capabilities"]["screen_final"], "explicit")
+        self.assertFalse(res["capabilities"]["auto_ack"])
+        self.assertFalse(res["capabilities"]["auto_ack_capable"])
         res = fs.resolve_supervision_eligibility({"backend": "hc", "owned_coordinator": True})
         self.assertEqual(res["reason"], "owned_coordinator")
 
@@ -63,6 +80,16 @@ class ProtocolAndCapabilityTests(unittest.TestCase):
         s = fs.make_supervision("unsupported", "backend_tmux", capabilities=fs.event_capabilities(False, False))
         self.assertFalse(s["degraded"])
         self.assertFalse(s["capabilities"]["events"])
+        poll = fs.poll_capabilities("tmux")
+        self.assertEqual(poll["observation_mode"], "poll")
+        self.assertTrue(poll["reported_status"])
+        self.assertTrue(poll["prompt_ready"])
+        self.assertFalse(poll["auto_ack"])
+        self.assertFalse(poll["auto_ack_capable"])
+        self.assertEqual(fs.observation_mode_of({"backend": "tmux"}), "poll")
+        self.assertTrue(fs.is_poll_control({"backend": "pty"}))
+        self.assertTrue(fs.is_poll_manifest({"backend": "tmux", "supervision": {"mode": "stewarded", "reason": "local_poll_backend", "observation_mode": "poll"}}))
+        self.assertFalse(fs.is_poll_manifest({"backend": "tmux", "machine": "other"}))
 
 
 class ValidationTests(unittest.TestCase):
@@ -226,6 +253,36 @@ class RoundAndSettlementTests(unittest.TestCase):
         self.assertEqual(s["workers"]["w1"]["attention_rounds"], [2])
         self.assertEqual(s["workers"]["w1"]["last_outcome"], "report_stale")
 
+    def test_settlement_outlive_paused_queue_exemption(self):
+        base = {"run_id": "fl-1", "workers": [{"name": "w1"}],
+                "warm_lifetime": "outlive_parent"}
+        rounds = [self._round("w1", 1)]
+        queue = {}
+        fs.enqueue_item(queue, "w1", "follow up after coordinator loss")
+        fs.set_queue_paused(queue, "w1", "paused_coordinator_lost")
+        s = fs.rebuild_settlement(base, rounds, queue)
+        self.assertTrue(s["all_settled"])
+        self.assertTrue(s["workers"]["w1"]["all_settled"])
+        # raw pending count is still reported for visibility
+        self.assertEqual(s["workers"]["w1"]["pending_queue"], 1)
+        # default follow_coordinator runs keep the strict pending block
+        strict = fs.rebuild_settlement({"run_id": "fl-1", "workers": [{"name": "w1"}]},
+                                       rounds, queue)
+        self.assertFalse(strict["all_settled"])
+        # paused for a different reason still blocks
+        q2 = {}
+        fs.enqueue_item(q2, "w1", "other pause")
+        fs.set_queue_paused(q2, "w1", "paused_other")
+        s2 = fs.rebuild_settlement(base, rounds, q2)
+        self.assertFalse(s2["all_settled"])
+        # active round still blocks even with the exemption
+        q3 = {}
+        fs.enqueue_item(q3, "w1", "paused")
+        fs.set_queue_paused(q3, "w1", "paused_coordinator_lost")
+        s3 = fs.rebuild_settlement(base, [self._round("w1", 1, state="running")], q3)
+        self.assertFalse(s3["all_settled"])
+        self.assertEqual(s3["workers"]["w1"]["active_round"], 1)
+
 
 class RunPathsAndControllerTests(unittest.TestCase):
     def test_paths_outside_run_dir(self):
@@ -256,6 +313,70 @@ class RunPathsAndControllerTests(unittest.TestCase):
             # corrupt lease -> not fresh
             self.assertFalse(fs.controller_lease_fresh({"lease": {}}))
             self.assertFalse(fs.controller_lease_fresh({"lease": {"expires_at": "not-a-date"}}))
+
+    def test_controller_state_and_adopt_history_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = fs.RunPaths(pathlib.Path(td), "fl-a")
+            self.assertEqual(fs.controller_state(None), "")
+            self.assertEqual(fs.controller_state({"coordinator_terminal": "t1"}), "attached")
+            history = [{"adopted_at": "2026-01-01T00:00:00Z", "adopted_from": "t1",
+                        "force": False, "previous_state": "coordinator_lost"}]
+            doc = fs.write_controller(
+                paths, coordinator_terminal="t2", session_id="s2",
+                adopted_from="t1", state="attached",
+                adopted_at="2026-01-01T00:00:00Z", adopt_history=history,
+            )
+            loaded = fs.read_controller(paths)
+            self.assertEqual(loaded["state"], "attached")
+            self.assertEqual(loaded["adopted_from"], "t1")
+            self.assertEqual(loaded["adopted_at"], "2026-01-01T00:00:00Z")
+            self.assertEqual(loaded["adopt_history"], history)
+            self.assertEqual(fs.controller_state(loaded), "attached")
+            self.assertEqual(doc["lease"]["id"], loaded["lease"]["id"])
+            # non-attached controller state round-trips
+            lost = fs.write_controller(paths, coordinator_terminal="t2",
+                                       session_id="s2", state="coordinator_lost")
+            self.assertEqual(fs.controller_state(fs.read_controller(paths)), "coordinator_lost")
+            self.assertNotIn("adopt_history", lost)
+            ended = fs.write_controller(paths, coordinator_terminal="t2",
+                                        session_id="s2", state="coordinator_agent_session_ended")
+            self.assertEqual(fs.controller_state(fs.read_controller(paths)),
+                             "coordinator_agent_session_ended")
+
+    def test_coordinator_session_fingerprint_stability_and_change(self):
+        base = {
+            "address": "t1", "state": "live", "name": "main",
+            "foreground": {"argv": ["claude", "--flag"], "pid": 123, "cwd": "/w"},
+            "status": {"app": "claude", "state": "working", "turn": 4},
+            "last_activity": "2026-01-01T00:00:00Z",
+        }
+        fp = fs.coordinator_session_fingerprint(base)
+        self.assertTrue(fp.startswith("sess-"))
+        self.assertEqual(len(fp), 5 + 16)
+        # volatile fields are ignored
+        changed_volatile = dict(base, status={"app": "claude", "state": "idle", "turn": 5},
+                                last_activity="2026-02-02T00:00:00Z", labels={"x": "y"})
+        self.assertEqual(fs.coordinator_session_fingerprint(changed_volatile), fp)
+        # pid / argv / cwd / terminal changes produce a different fingerprint
+        for key, val in (
+            ("pid", 124),
+            ("argv", ["claude", "--other"]),
+            ("cwd", "/elsewhere"),
+        ):
+            fg = dict(base["foreground"], **{key: val})
+            self.assertNotEqual(fs.coordinator_session_fingerprint(dict(base, foreground=fg)), fp)
+        self.assertNotEqual(fs.coordinator_session_fingerprint(dict(base, address="t2")), fp)
+        # wrapper shell fallback differs from agent session
+        shell = dict(base, foreground={"argv": ["/bin/zsh"], "pid": 123, "cwd": "/w"})
+        self.assertNotEqual(fs.coordinator_session_fingerprint(shell), fp)
+        # top-level argv fallback when no foreground dict
+        argv_doc = {"address": "t1", "argv": ["/opt/bin/codex"]}
+        argv_fp = fs.coordinator_session_fingerprint(argv_doc)
+        self.assertTrue(argv_fp.startswith("sess-"))
+        self.assertNotEqual(fs.coordinator_session_fingerprint({"address": "t1", "argv": ["/bin/bash"]}),
+                            argv_fp)
+        self.assertEqual(fs.coordinator_session_fingerprint(None), "")
+        self.assertEqual(fs.coordinator_session_fingerprint("bad"), "")
 
     def test_control_lifecycle_and_epoch_guard(self):
         with tempfile.TemporaryDirectory() as td:

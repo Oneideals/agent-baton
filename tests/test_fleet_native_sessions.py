@@ -1382,8 +1382,12 @@ def test_remote_with_omitted_policy_stays_restricted(
 
     by_name = {w["name"]: w for w in manifest["workers"]}
     assert by_name["cx"]["report_writable"] is False
+    assert by_name["cx"]["report_remote_unreachable"] is True
+    assert by_name["cx"]["completion_evidence_policy"] == "report_or_final"
     assert by_name["cx"]["launch_command"] == ["codex", "--no-daemon", "-s", "read-only", "-a", "never"]
-    assert by_name["cc"]["report_writable"] is True
+    assert by_name["cc"]["report_writable"] is False
+    assert by_name["cc"]["report_remote_unreachable"] is True
+    assert by_name["cc"]["completion_evidence_policy"] == "report_or_final"
     assert "--permission-mode" in by_name["cc"]["launch_command"] and "dontAsk" in by_name["cc"]["launch_command"]
     for w in manifest["workers"]:
         assert w["permissions"] == manifest["permissions"]

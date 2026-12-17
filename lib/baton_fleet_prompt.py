@@ -37,8 +37,8 @@ def round_delivery_block(*, round_num: int, delivery_id: str, report_path: pathl
         return "\n".join(lines) + "\n"
     lines = [
         f"{meta}",
-        "   This workspace cannot write a report file. Print the complete result in your final reply, "
-        "conclusion first, plain text.",
+        "   This workspace cannot write a report file. Print a short summary first, then the complete "
+        "result in your final reply, conclusion first, plain text.",
         "   Begin the final reply with the stable line `FLEET FINAL RESULT`, followed within the first 3 non-empty "
         f"lines by this exact standalone marker line: `{head}` and end with `{tail}`.",
         "   Do not attempt a report write, disable sandboxes, or bypass permissions.",

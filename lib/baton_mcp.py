@@ -325,6 +325,10 @@ TOOLS = [
                        "require_supervision": {"type": "boolean"},
                        "timeout": {"type": "integer"}},
         "required": ["worker", "message"]}},
+    {"name": "fleet_adopt", "description": "Explicitly re-bind an outlive warm-round fleet run to the caller's verified live coordinator agent (never resends/ACKs/verifies/applies/stops/cleans)", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "force": {"type": "boolean"}}}},
     {"name": "fleet_stop", "description": "Stop one fleet worker preserving sandbox and reports", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
@@ -1021,6 +1025,15 @@ def _handle_fleet_clean(store: baton_core.Store, arguments: Dict[str, Any], proj
     )
 
 
+def _handle_fleet_adopt(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).adopt(
+        project, _opt_str(arguments, "run_id"),
+        force=_parse_bool(arguments.get("force"), False),
+    )
+
+
 def _handle_fleet_status(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
     if baton_fleet is None:
         raise RuntimeError("baton_fleet module unavailable")
@@ -1165,6 +1178,7 @@ _TOOL_HANDLERS = {
     "fleet_ask": _handle_fleet_ask,
     "fleet_wait": _handle_fleet_wait,
     "fleet_send": _handle_fleet_send,
+    "fleet_adopt": _handle_fleet_adopt,
     "fleet_stop": _handle_fleet_stop,
     "fleet_acknowledge": _handle_fleet_acknowledge,
     "fleet_verify": _handle_fleet_verify,

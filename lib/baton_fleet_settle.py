@@ -320,6 +320,8 @@ def _screen_evidence(round_doc: Dict[str, Any], obs: Dict[str, Any], policy: Dic
 
 def _auto_ack_allowed(policy: Dict[str, Any], obs: Dict[str, Any], *, token_ok_for_ack: bool,
                       evidence_grade: str, digest_ok: bool) -> bool:
+    if policy.get("report_remote_unreachable") or obs.get("report_remote_unreachable"):
+        return False
     if not policy.get("auto_ack_capable"):
         return False
     if not policy.get("reported_status", True):
@@ -434,7 +436,13 @@ def evaluate_round_settlement(
             res.update({"action": "wait", "reason": "delivery_unknown_within_grace"})
         return res
 
-    if obs.get("steer") or obs.get("steer_ambiguous"):
+    if obs.get("steer_requested") and not obs.get("steer_requested_stale"):
+        # A mid-turn steer send is in flight. Hold evaluation until its outcome
+        # is recorded (delivered -> ambiguous, failed -> marker removed) rather
+        # than prematurely classifying the round as steer_ambiguous.
+        res.update({"action": "wait", "reason": "steer_request_in_progress"})
+        return res
+    if obs.get("steer") or obs.get("steer_ambiguous") or obs.get("steer_requested"):
         res.update({
             "action": "needs_confirmation", "terminal_state": "needs_confirmation",
             "outcome": "steer_ambiguous", "reason": "steer_ambiguous",
@@ -449,7 +457,12 @@ def evaluate_round_settlement(
         })
         return res
 
-    report_writable = bool(pol.get("report_writable", round_doc.get("report_writable", True)))
+    remote_round = bool(
+        pol.get("report_remote_unreachable")
+        or round_doc.get("report_remote_unreachable")
+        or obs.get("report_remote_unreachable")
+    )
+    report_writable = bool(pol.get("report_writable", round_doc.get("report_writable", True))) and not remote_round
     binding = str(pol.get("binding") or round_doc.get("binding") or ("report_token" if report_writable else "final_message_token"))
     final_policy = str(pol.get("final_evidence") or round_doc.get("final_evidence") or "auto")
     token_policy = str(pol.get("token_policy") or round_doc.get("token_policy") or "preferred")
@@ -491,6 +504,16 @@ def evaluate_round_settlement(
     evidence: Dict[str, Any]
     if binding == "report_token" or report_writable:
         evidence = _report_evidence(round_doc, obs, {**pol, "token_policy": token_policy})
+    elif remote_round:
+        # Remote workers cannot expose a local transcript or report file.
+        if final_policy == "strict":
+            evidence = {"kind": "attention", "reason": "report_required_unwritable"}
+        elif final_policy == "screen":
+            evidence = _screen_evidence(round_doc, obs, {**pol, "token_policy": token_policy})
+            if evidence.get("kind") == "absent":
+                evidence = {"kind": "waiting", "reason": "screen_final_pending"}
+        else:
+            evidence = {"kind": "remote_unavailable", "reason": "remote_final_evidence_unavailable"}
     else:
         if final_policy == "strict":
             evidence = {"kind": "attention", "reason": "report_required_unwritable"}
@@ -531,6 +554,18 @@ def evaluate_round_settlement(
                 "grace": close_grace_seconds, "reason": close.get("reason"),
                 "exit_code": close.get("exit_code"), "signal": close.get("signal"),
             }
+            if remote_round:
+                info.update({
+                    "report_remote_unreachable": True,
+                    "completion_evidence_policy": str(
+                        pol.get("completion_evidence_policy")
+                        or round_doc.get("completion_evidence_policy")
+                        or "report_or_final"
+                    ),
+                    "final_evidence": final_policy,
+                })
+            if isinstance(obs.get("screen_final_invalid"), dict) and obs.get("screen_final_invalid"):
+                info["screen_final_invalid"] = obs.get("screen_final_invalid")
             if details:
                 info.update(details)
             res.update({
@@ -562,6 +597,40 @@ def evaluate_round_settlement(
         if structural_unwritable and final_policy == "strict":
             # Explicit strict (unwritable) demands a report: Tier 2 wake.
             return close_attention("report_required_unwritable", outcome="report_required_unwritable")
+        if remote_round and final_policy == "auto":
+            # No bindable local transcript or remote report exists: advisory
+            # Tier-1 attention (never a Tier-2 wake, never settle/auto-ACK).
+            if close_elapsed < close_fail_fast_seconds:
+                res.update({
+                    "action": "close_candidate", "reason": "remote_final_evidence_unavailable",
+                    "details": {"close_elapsed": close_elapsed,
+                                "report_remote_unreachable": True},
+                })
+                return res
+            return close_attention(
+                "remote_final_evidence_unavailable",
+                outcome="remote_final_evidence_unavailable",
+                wake=False,
+            )
+        if remote_round and final_policy == "screen" and evidence.get("kind") == "needs_confirmation":
+            # Unchanged content requires human confirmation (Tier 1), not a
+            # Tier-2 capture failure: the capture itself succeeded.
+            return close_attention(
+                str(evidence.get("reason") or "needs_confirmation"),
+                terminal_state="needs_confirmation",
+                wake=False,
+            )
+        if remote_round and final_policy == "screen" and evidence.get("kind") not in ("valid", "needs_confirmation"):
+            # Explicit remote screen mode with no complete stable pre-close
+            # capture: attention, never settle.  This is a special escalation.
+            if close_elapsed < close_fail_fast_seconds:
+                res.update({
+                    "action": "close_candidate", "reason": "no_result_capture",
+                    "details": {"close_elapsed": close_elapsed,
+                                "report_remote_unreachable": True},
+                })
+                return res
+            return close_attention("no_result_capture", outcome="no_result_capture", wake=True)
         close_evidence_ok = natural_completion or (
             structural_unwritable and binding != "report_token" and evidence.get("kind") == "valid"
         )
@@ -728,6 +797,43 @@ def evaluate_round_settlement(
             res.update({"action": "wait", "reason": f"worker_status_{live_status}"})
             return res
 
+    if final_policy == "screen":
+        sf_inv = obs.get("screen_final_invalid") if isinstance(obs.get("screen_final_invalid"), dict) else {}
+        if sf_inv and (bool(sf_inv.get("stable"))
+                       or float(sf_inv.get("elapsed") or 0.0) >= quiet_seconds):
+            res.update({
+                "action": "attention", "terminal_state": "attention",
+                "outcome": "no_result_capture", "reason": "no_result_capture",
+                "wake": True, "wake_kind": "no_result_capture",
+                "details": {
+                    "screen_final_invalid": sf_inv,
+                    "report_remote_unreachable": remote_round,
+                    "completion_evidence_policy": str(
+                        pol.get("completion_evidence_policy")
+                        or round_doc.get("completion_evidence_policy")
+                        or ("report_or_final" if remote_round else "report")
+                    ),
+                },
+            })
+            return res
+
+    if remote_round and final_policy == "auto":
+        # Remote default evidence mode: the worker completed (status gating
+        # above), but neither local transcript nor remote report is bindable.
+        # Record advisory Tier-1 attention with diagnostic metadata only.
+        res.update({
+            "action": "attention", "terminal_state": "attention",
+            "outcome": "remote_final_evidence_unavailable",
+            "reason": "remote_final_evidence_unavailable",
+            "wake": False, "wake_kind": None,
+            "details": {
+                "report_remote_unreachable": True,
+                "completion_evidence_policy": "report_or_final",
+                "final_evidence": "auto",
+            },
+        })
+        return res
+
     ev_kind = evidence.get("kind")
     if ev_kind == "needs_confirmation":
         res.update({
@@ -738,11 +844,23 @@ def evaluate_round_settlement(
         return res
 
     if ev_kind == "attention":
+        details: Dict[str, Any] = {}
+        if remote_round:
+            details.update({
+                "report_remote_unreachable": True,
+                "completion_evidence_policy": str(
+                    pol.get("completion_evidence_policy")
+                    or round_doc.get("completion_evidence_policy")
+                    or "report_or_final"
+                ),
+                "final_evidence": final_policy,
+            })
         res.update({
             "action": "attention", "terminal_state": "attention",
             "outcome": str(evidence.get("reason") or "attention"),
             "reason": str(evidence.get("reason") or "attention"),
             "wake": True, "wake_kind": str(evidence.get("reason") or "attention"),
+            "details": details,
         })
         return res
 

@@ -68,6 +68,12 @@ import baton_fleet_state as fs
 import baton_fleet_evidence as fe
 import baton_fleet_notify as fn
 import baton_fleet_prompt as fp
+import baton_fleet_observe as observe
+import baton_fleet_stop_hook as stop_hook
+
+
+def _truthy_env_bf(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 SUPPORTED_AGENTS: Dict[str, Dict[str, str]] = {
     "claude": {
@@ -170,6 +176,7 @@ ENV_SCRUB_KEYS = (
     "CODEX_THREAD_ID",
     "CODEX_CI",
     "CODEX_SANDBOX",
+    "BATON_FLEET_STOP_SIGNAL",
 )
 
 
@@ -623,6 +630,30 @@ def _report_fresh_detail(
 def _report_fresh(worker: Dict[str, Any]) -> Tuple[bool, bool, Optional[os.stat_result]]:
     """Return `(report_exists, report_fresh, stat)` relative to `boot_report_mtime_ns`."""
     return _report_fresh_detail(worker, ignore_unknown=False)
+
+
+def _has_remote_v2_markers(manifest: Any) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    return bool(
+        manifest.get("fleet_schema")
+        or manifest.get("round_protocol")
+        or manifest.get("settle_protocol")
+        or isinstance(manifest.get("supervision"), dict)
+    )
+
+
+def _worker_remote_unreachable(manifest: Any, worker: Any) -> bool:
+    """True when this worker's report path is on a remote machine (v2/degraded only).
+
+    Legacy manifests (no warm-round v2 markers) keep their historical behavior
+    even when ``machine`` is set.
+    """
+    if not _has_remote_v2_markers(manifest):
+        return False
+    if isinstance(manifest, dict) and manifest.get("machine"):
+        return True
+    return bool(isinstance(worker, dict) and worker.get("report_remote_unreachable"))
 
 
 def _log_grew(worker: Dict[str, Any]) -> bool:
@@ -3104,6 +3135,7 @@ class HcBackend:
         ui_ctx: Optional[Dict[str, Any]] = None,
         worker_index: int = 0,
         suppress_notify: bool = False,
+        outlive_parent: bool = False,
     ) -> Dict[str, Any]:
         hc_term_name = sanitize_slug(f"bf-{short_tok}-{worker['name']}", max_len=30)
         run_cmd = [
@@ -3116,7 +3148,13 @@ class HcBackend:
         run_cmd.extend(["--cwd", str(work_cwd)])
         if owned_coord or suppress_notify:
             run_cmd.append("--no-notify")
+        if outlive_parent:
+            run_cmd.append("--outlive-parent")
         hc_scrub = [sk for sk in ENV_SCRUB_KEYS if sk != "HC_TERMINAL_ID"]
+        stop_signal_env = (
+            f"{stop_hook.STOP_SIGNAL_ENV}={worker['stop_signal_path']}"
+            if (not machine and worker.get("stop_signal_path")) else None
+        )
         if machine:
             run_cmd.extend(["--on", machine])
             wrapped_cmd = ["env"]
@@ -3129,6 +3167,8 @@ class HcBackend:
             for sk in hc_scrub:
                 wrapped_cmd.extend(["-u", sk])
             wrapped_cmd.append(f"{FLEET_RECURSION_ENV}={run_id}:{worker['name']}")
+            if stop_signal_env:
+                wrapped_cmd.append(stop_signal_env)
             wrapped_cmd.extend(cmd_argv)
         run_cmd.extend(wrapped_cmd)
 
@@ -3154,18 +3194,38 @@ class HcBackend:
         st_name = (raw_st.get("state") if isinstance(raw_st, dict) else raw_st) or ""
         msg_hint = (raw_st.get("msg") if isinstance(raw_st, dict) else "") or ""
         turn = int(info.get("turn") or 0)
-        ready = st_name in ("idle", "done")
+        reported_field = info.get("reported")
+        if isinstance(reported_field, bool):
+            reported = reported_field
+        elif raw_st is not None:
+            reported = True
+        else:
+            reported = bool(fs.capabilities_for(
+                str(worker.get("agent") or ""), report_writable=True
+            ).get("reported_status"))
+        ready = bool(reported) and st_name in ("idle", "done")
         # Read the screen only during startup (turn 0 / not ready) to spot trust
         # prompts that don't set `status.state = blocked` (notably Grok Build).
         # Once ready, `hc get` status alone is enough and we avoid hc read churn.
         screen = ""
         if not ready or turn <= int(worker.get("boot_turn") or 0):
             screen = self.read_screen({"terminal": addr}, lines=30)
+        ready_cue = False
+        if not ready and not reported and screen:
+            # Non-OSC workers (pi/omp/unknown) never report status through hc;
+            # use the visible prompt as the boot readiness cue instead of the
+            # slow stable-screen fallback.
+            try:
+                ready_cue = bool(_is_prompt_ready_screen(screen))
+            except Exception:
+                ready_cue = False
         return {
             "known": True,
             "proc_state": proc_state,
             "exit_code": info.get("exit_code"),
             "ready": ready,
+            "ready_cue": ready_cue,
+            "reported": reported,
             "turn": turn,
             "check_trust": (st_name in ("blocked", "") or "trust" in str(msg_hint).lower()
                             or bool(detect_folder_trust_keys(screen))),
@@ -3412,14 +3472,28 @@ class TmuxBackend:
         # caller PATH so nested CLIs work cleanly even on an older tmux server.
         caller_path = os.environ.get("PATH") or os.defpath
         worker_marker = f"{run_id}:{worker['name']}"
-        wrapped_argv = [
-            "/bin/sh", "-c",
-            f'export PATH="$1"; export {FLEET_RECURSION_ENV}="$2"; shift 2; unset {" ".join(ENV_SCRUB_KEYS)}; exec "$@"',
-            "_",
-            caller_path,
-            worker_marker,
-            *cmd_argv,
-        ]
+        stop_signal_path = str(worker.get("stop_signal_path") or "")
+        if stop_signal_path:
+            wrapped_argv = [
+                "/bin/sh", "-c",
+                f'export PATH="$1"; export {FLEET_RECURSION_ENV}="$2"; '
+                f'unset {" ".join(ENV_SCRUB_KEYS)}; export {stop_hook.STOP_SIGNAL_ENV}="$3"; '
+                f'shift 3; exec "$@"',
+                "_",
+                caller_path,
+                worker_marker,
+                stop_signal_path,
+                *cmd_argv,
+            ]
+        else:
+            wrapped_argv = [
+                "/bin/sh", "-c",
+                f'export PATH="$1"; export {FLEET_RECURSION_ENV}="$2"; shift 2; unset {" ".join(ENV_SCRUB_KEYS)}; exec "$@"',
+                "_",
+                caller_path,
+                worker_marker,
+                *cmd_argv,
+            ]
         sess_name = sanitize_slug(f"bf-{short_tok}-{worker['name']}", max_len=30)
         window_id = None
         if split:
@@ -3512,24 +3586,43 @@ class TmuxBackend:
     def _pane_status(self, worker: Dict[str, Any]) -> Tuple[str, Optional[int]]:
         target = self._pane_target(worker)
         res = self._tmux(
-            ["display-message", "-p", "-t", target, "#{pane_id}|#{pane_dead}|#{pane_dead_status}"],
+            ["display-message", "-p", "-t", target,
+             "#{pane_id}|#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}"],
             timeout=8,
             check=False,
         )
         if res.returncode != 0:
             error = (res.stderr or "").strip()
-            if error.startswith(("no server running on ", "can't find pane:")) or error.endswith(": No such file or directory"):
+            if (
+                error.startswith(("no server running on ", "can't find pane:"))
+                or error.endswith(": No such file or directory")
+                or "(No such file or directory)" in error
+            ):
                 return "missing", None
             raise RuntimeError(f"cannot inspect tmux pane {target}: {error}")
         # A removed pane on a still-running server expands to empty fields with rc=0.
         fields = (res.stdout or "").strip().split("|")
-        if fields == ["", "", ""]:
+        if len(fields) in (3, 4) and all(f == "" for f in fields):
             return "missing", None
-        if len(fields) != 3 or not fields[0] or fields[1] not in ("0", "1") or (target.startswith("%") and fields[0] != target):
+        # Accept the legacy 3-field reply for compatibility with older mocks;
+        # real tmux replies carry the trailing pane_dead_signal field.
+        if len(fields) == 3:
+            fields.append("")
+        if len(fields) != 4 or not fields[0] or fields[1] not in ("0", "1") or (target.startswith("%") and fields[0] != target):
             raise RuntimeError(f"unconfirmed tmux pane status for {target}")
-        _, dead_flag, code_s = fields
+        _, dead_flag, code_s, sig_s = fields
         if dead_flag == "1":
             exit_code = int(code_s) if code_s.lstrip("-").isdigit() else None
+            if exit_code is None and sig_s:
+                import signal as _signal
+                sig_name = sig_s.strip().upper()
+                signum = getattr(
+                    _signal,
+                    sig_name if sig_name.startswith("SIG") else f"SIG{sig_name}",
+                    None,
+                )
+                if isinstance(signum, int):
+                    exit_code = -int(signum)
             return "exited", exit_code
         return "live", None
 
@@ -3710,6 +3803,9 @@ class PtyBackend:
             raise ValueError(f"PTY socket path exceeds AF_UNIX limit ({len(str(sock_path).encode('utf-8'))} >= 100 bytes): {sock_path}")
         sock_path.unlink(missing_ok=True)
 
+        extra_env = {FLEET_RECURSION_ENV: f"{run_id}:{worker['name']}"}
+        if worker.get("stop_signal_path"):
+            extra_env[stop_hook.STOP_SIGNAL_ENV] = str(worker["stop_signal_path"])
         atomic_write(
             spec_path,
             json.dumps({
@@ -3720,7 +3816,7 @@ class PtyBackend:
                 "state_path": str(state_path),
                 "rows": 60,
                 "cols": 200,
-                "extra_env": {FLEET_RECURSION_ENV: f"{run_id}:{worker['name']}"},
+                "extra_env": extra_env,
             }) + "\n",
             mode=0o600,
         )
@@ -4673,7 +4769,10 @@ class FleetManager:
         writable_fallback = (
             ""
             if report_writable
-            else "      (This sandbox cannot write files. Do not attempt a report write; print the full result in your final message instead — never disable sandboxes or bypass permissions.)\n"
+            else (
+                "      (This sandbox cannot write files. Do not attempt a report write; print the full result in your final message instead — never disable sandboxes or bypass permissions.)\n"
+                "      Begin the final message with the stable marker line `FLEET FINAL RESULT`, followed by a short summary and then the complete result in plain text.\n"
+            )
         )
 
         v2_deliverable = ""
@@ -4760,10 +4859,12 @@ class FleetManager:
         manifest_seed: Dict[str, Any],
         launched: Sequence[Dict[str, Any]],
         parent_addr: str,
+        coordinator_session_id: str = "",
     ) -> None:
         """Write initial provisional sidecar (round 1 reservations + empty queue/inbox)."""
         final_evidence = str(manifest_seed.get("final_evidence") or "auto")
         token_policy = str(manifest_seed.get("token_policy") or "preferred")
+        poll_mode = fs.is_poll_manifest(manifest_seed)
         with fs.run_lock(paths):
             ctl = fs.read_control(paths)
             if ctl is None or int(ctl.get("epoch") or 0) != int(epoch) or str(ctl.get("state") or "") not in ("provisional", "open"):
@@ -4796,17 +4897,30 @@ class FleetManager:
                 did = str(rec.get("delivery_id") or fs.new_delivery_id())
                 rec["delivery_id"] = did
                 report_path = pathlib.Path(str(rec.get("report_path") or ""))
-                report_writable = bool(rec.get("report_writable", True))
-                if report_writable:
-                    binding = "report_token"
-                elif final_evidence == "auto":
-                    binding = "transcript_binding"
-                else:
-                    binding = "final_message_token"
+                report_remote_unreachable = bool(
+                    rec.get("report_remote_unreachable") or manifest_seed.get("machine")
+                )
+                report_writable = bool(rec.get("report_writable", True)) and not report_remote_unreachable
+                completion_policy = str(
+                    rec.get("completion_evidence_policy")
+                    or fs.completion_evidence_policy_for(
+                        report_writable, report_remote_unreachable=report_remote_unreachable
+                    )
+                )
+                binding = fs.round_binding(
+                    report_writable, final_evidence,
+                    report_remote_unreachable=report_remote_unreachable,
+                )
                 rec["binding"] = binding
+                rec["report_writable"] = report_writable
+                rec["report_remote_unreachable"] = report_remote_unreachable
+                rec["completion_evidence_policy"] = completion_policy
                 rec["pending_round"] = 1
                 rec["delivery_phase"] = "reserved"
-                sample = fe.sample_report(report_path)
+                if report_remote_unreachable:
+                    sample = {"exists": False, "size": None, "mtime_ns": None, "sha256": None}
+                else:
+                    sample = fe.sample_report(report_path)
                 baseline = {
                     "report_exists": bool(sample.get("exists")),
                     "report_size": sample.get("size"),
@@ -4814,6 +4928,10 @@ class FleetManager:
                     "report_sha256": sample.get("sha256"),
                     "turn": int(rec.get("boot_turn") or 0),
                 }
+                if poll_mode:
+                    baseline.update(observe.poll_baseline(rec))
+                elif rec.get("stop_signal_path"):
+                    baseline.update(stop_hook.baseline_fields(rec))
                 rnd = fs.new_round_doc(
                     run_id=paths.run_id, worker=name, round_num=1, delivery_id=did,
                     prompt_sha256=str(rec.get("prompt_sha256") or ""),
@@ -4821,6 +4939,8 @@ class FleetManager:
                     report_writable=report_writable, binding=binding,
                     token_policy=token_policy, final_evidence=final_evidence,
                     round_state="reserved",
+                    report_remote_unreachable=report_remote_unreachable,
+                    completion_evidence_policy=completion_policy,
                 )
                 rnd["delivery_owner"] = "dispatch"
                 rnd["event_floor_seq"] = event_floor
@@ -4832,6 +4952,8 @@ class FleetManager:
                     "phase": "reserved", "first_message": {"sent": False, "reason": "booting"},
                     "last_delivery_unknown": False, "last_delivery_attempt_at": now_utc(),
                     "report_path": str(report_path), "report_writable": report_writable,
+                    "report_remote_unreachable": report_remote_unreachable,
+                    "completion_evidence_policy": completion_policy,
                     "binding": binding,
                 }
             settlement = fs.rebuild_settlement(manifest_seed, rounds, queue)
@@ -4843,28 +4965,42 @@ class FleetManager:
                                "round": 1}],
                 expected_epoch=epoch,
             )
-            fs.write_controller(paths, coordinator_terminal=parent_addr)
+            if not poll_mode:
+                fs.write_controller(paths, coordinator_terminal=parent_addr,
+                                    session_id=coordinator_session_id)
 
     def _v2_prepare_initial_send(self, ctx: Dict[str, Any], rec: Dict[str, Any], did: str, cur_turn: int) -> None:
         paths: fs.RunPaths = ctx["paths"]
         epoch = int(ctx["epoch"])
         name = str(rec["name"])
         report_path = pathlib.Path(str(rec.get("report_path") or ""))
+        remote_round = bool(rec.get("report_remote_unreachable") or ctx.get("remote"))
         with fs.run_lock(paths):
             store = fs.SidecarStore(paths)
             rnd = store.load_round(name, 1, did)
             if rnd is None:
                 return
-            sample = fe.sample_report(report_path)
+            if remote_round:
+                sample = {"exists": False, "size": None, "mtime_ns": None, "sha256": None}
+            else:
+                sample = fe.sample_report(report_path)
             hb = fs.read_heartbeat(paths)
             floor = int(hb.get("events_seq") or hb.get("snapshot_seq") or 0)
-            rnd["baseline"] = {
+            baseline = {
                 "report_exists": bool(sample.get("exists")),
                 "report_size": sample.get("size"),
                 "report_mtime_ns": sample.get("mtime_ns"),
                 "report_sha256": sample.get("sha256"),
                 "turn": int(cur_turn),
             }
+            rnd["baseline"] = baseline
+            if ctx.get("poll"):
+                rnd["baseline"].update(observe.poll_baseline(rec))
+            elif rec.get("stop_signal_path"):
+                rnd["baseline"].update(stop_hook.baseline_fields(rec))
+            if remote_round:
+                rnd["report_remote_unreachable"] = True
+                rnd["report_writable"] = False
             rnd["report"]["baseline_exists"] = bool(sample.get("exists"))
             rnd["report"]["baseline_size"] = sample.get("size")
             rnd["report"]["baseline_mtime_ns"] = sample.get("mtime_ns")
@@ -5149,7 +5285,10 @@ class FleetManager:
         final_evidence: str = "auto",
         token_policy: str = "preferred",
         require_supervision: bool = False,
+        outlive_parent: bool = False,
+        stop_hook_accelerator: bool = False,
     ) -> Dict[str, Any]:
+        stop_hook_requested = bool(stop_hook_accelerator)
         from baton_fleet_permissions import load_parent_context, public_launch_command, public_permission_record
         from baton_fleet_web import validate_domains
         policy = permission_policy if permission_policy is not None else (
@@ -5187,6 +5326,7 @@ class FleetManager:
         if scene:
             from baton_cast import load_scene
             scene_spec = load_scene(scene)
+        outlive_requested = bool(outlive_parent or (scene_spec or {}).get("outlive_parent"))
 
         notify_policy = fs.validate_notify_policy(
             watch_notify if watch_notify is not None
@@ -5210,6 +5350,7 @@ class FleetManager:
             raise ValueError(f"--float is only supported with the 'hc' backend (got backend={raw_backend!r})")
 
         backend_name = resolve_backend_name(backend, machine=machine)
+        poll_local = backend_name in fs.POLL_BACKENDS and machine is None
         if policy == "inherit":
             if backend_name not in ("hc", "tmux"):
                 raise ValueError("permission inheritance requires a caller-bound hc or tmux backend")
@@ -5218,9 +5359,20 @@ class FleetManager:
                 raise ValueError("parent context does not match the selected backend's caller terminal")
         if floating and backend_name != "hc":
             raise ValueError(f"--float is only supported with the 'hc' backend (resolved backend: {backend_name!r})")
-        if require_supervision and (backend_name != "hc" or machine is not None or not caller_terminal):
+        if require_supervision:
+            if backend_name in fs.POLL_BACKENDS:
+                if machine is not None:
+                    raise ValueError(
+                        "--require-supervision requires a local backend (local hc coordinator, tmux, or pty)"
+                    )
+            elif backend_name != "hc" or not caller_terminal:
+                raise ValueError(
+                    "--require-supervision requires an hc backend with a live coordinator terminal "
+                    "(HC_TERMINAL_ID) and events support, or a local tmux/pty backend"
+                )
+        if outlive_requested and (backend_name != "hc" or machine is not None or not caller_terminal):
             raise ValueError(
-                "--require-supervision requires a local hc backend with a live coordinator terminal (HC_TERMINAL_ID) and events support"
+                "--outlive-parent requires a local hc backend with a live coordinator terminal (HC_TERMINAL_ID)"
             )
         if visible and (machine or backend_name == "pty" or (backend_name == "tmux" and not _in_target_tmux())):
             if split is True:
@@ -5273,13 +5425,37 @@ class FleetManager:
         ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
         run_id = f"fl-{ts_slug}-{short_tok}"
 
-        candidate_local_hc = (backend_name == "hc" and machine is None and bool(caller_terminal))
+        candidate_hc = (backend_name == "hc" and bool(caller_terminal))
         events_supported = False
-        if candidate_local_hc:
+        if candidate_hc:
             from baton_fleet_steward import probe_events_support
             events_supported = probe_events_support(run_id)
-        if require_supervision and not events_supported:
-            raise RuntimeError("--require-supervision: local hc events stream handshake is unavailable")
+        if require_supervision and backend_name == "hc" and not events_supported:
+            raise RuntimeError("--require-supervision: hc events stream handshake is unavailable")
+        coordinator_session_id = ""
+        coordinator_identity_error = ""
+        if candidate_hc:
+            from baton_fleet_steward import hc_get_terminal
+            cp = hc_get_terminal(caller_terminal)
+            if cp.get("ok"):
+                cinfo = cp.get("info") if isinstance(cp.get("info"), dict) else {}
+                cident = fn.coordinator_identity_check(cinfo, expected_terminal=caller_terminal)
+                if cident.get("ok"):
+                    coordinator_session_id = str(cident.get("session_fingerprint") or "")
+                else:
+                    coordinator_identity_error = str(cident.get("reason") or "agent_session_unconfirmed")
+            elif cp.get("missing"):
+                coordinator_identity_error = "terminal_missing"
+            else:
+                coordinator_identity_error = str(cp.get("error") or "probe_failed")
+        if outlive_requested:
+            if not events_supported:
+                raise RuntimeError("--outlive-parent: local hc events support is unavailable")
+            if not coordinator_session_id:
+                raise RuntimeError(
+                    "--outlive-parent requires a verified live coordinator agent session "
+                    f"(got {coordinator_identity_error or 'unconfirmed'})"
+                )
 
         ui_ctx: Dict[str, Any] = (
             rt.prepare_ui(project, short_tok, machine=machine, visible=visible or floating)
@@ -5302,10 +5478,26 @@ class FleetManager:
         supervision_degraded_reason: Optional[str] = None
         supervision_epoch: Optional[int] = None
         handshake_ready = False
-        if backend_name != "hc":
+        if poll_local:
+            if require_supervision:
+                supervision_mode = "pending_handshake"
+                supervision_reason = "local_poll_backend"
+            else:
+                supervision_reason = f"backend_{backend_name}"
+        elif backend_name in fs.POLL_BACKENDS and machine is not None:
+            supervision_reason = "remote_machine"
+        elif backend_name != "hc":
             supervision_reason = f"backend_{backend_name}"
         elif machine is not None:
-            supervision_reason = "remote_machine"
+            if caller_terminal:
+                supervision_reason = "remote_hc_coordinator"
+                if not events_supported:
+                    supervision_mode = "degraded"
+                    supervision_degraded_reason = "events_unsupported"
+                else:
+                    supervision_mode = "pending_handshake"
+            else:
+                supervision_reason = "remote_machine"
         elif not caller_terminal:
             supervision_reason = "owned_coordinator"
         elif not events_supported:
@@ -5336,6 +5528,8 @@ class FleetManager:
                 if owned_coord:
                     supervision_mode = "unsupported"
                     supervision_reason = "owned_coordinator"
+                    if outlive_requested:
+                        raise RuntimeError("--outlive-parent requires an attached local coordinator, not an owned dummy")
                 else:
                     from baton_fleet_steward import start_sentinel, stop_supervisor
                     epoch_candidate = secrets.randbelow(2**31 - 1) + 1
@@ -5346,16 +5540,24 @@ class FleetManager:
                         boot_id=fs.host_boot_id(),
                         workers=[w["name"] for w in parsed_workers],
                         epoch=epoch_candidate,
+                        backend=(backend_name if poll_local else None),
+                        observation_mode=("poll" if poll_local else None),
                     )
                     hs = start_sentinel(v2_paths, project, epoch=epoch_candidate, wait_ready=True)
                     if hs.get("ok") and hs.get("ready"):
                         supervision_epoch = epoch_candidate
                         supervision_mode = "stewarded"
-                        supervision_reason = "local_hc_coordinator"
+                        supervision_reason = (
+                            "local_poll_backend" if poll_local
+                            else ("remote_hc_coordinator" if machine is not None else "local_hc_coordinator")
+                        )
                         handshake_ready = True
                     else:
                         supervision_mode = "degraded"
-                        supervision_reason = "local_hc_coordinator"
+                        supervision_reason = (
+                            "local_poll_backend" if poll_local
+                            else ("remote_hc_coordinator" if machine is not None else "local_hc_coordinator")
+                        )
                         supervision_degraded_reason = str(hs.get("reason") or "handshake_failed")
                         try:
                             stop_supervisor(v2_paths, timeout=2.0)
@@ -5363,7 +5565,24 @@ class FleetManager:
                             pass
                         fs.clear_stale_control_files(v2_paths)
                         if require_supervision:
-                            raise RuntimeError(f"--require-supervision: events handshake failed ({supervision_degraded_reason})")
+                            hs_label = "poll observation handshake" if poll_local else "events handshake"
+                            raise RuntimeError(f"--require-supervision: {hs_label} failed ({supervision_degraded_reason})")
+                        if outlive_requested:
+                            raise RuntimeError(f"--outlive-parent: events handshake failed ({supervision_degraded_reason})")
+
+            stop_hook_enabled = False
+            stop_hook_disabled_reason: Optional[str] = None
+            if stop_hook_requested:
+                if supervision_mode != "stewarded":
+                    if machine is not None:
+                        stop_hook_disabled_reason = "remote_machine"
+                    else:
+                        stop_hook_disabled_reason = f"supervision_{supervision_mode}"
+                elif machine is not None:
+                    stop_hook_disabled_reason = "remote_machine"
+                else:
+                    stop_hook_enabled = True
+            stop_hook_workers: Dict[str, Dict[str, Any]] = {}
 
             diff_block = ""
             review_diff_path: Optional[pathlib.Path] = None
@@ -5404,6 +5623,10 @@ class FleetManager:
 
                 w["web_reader_name"] = web_reader_name if w["agent"] == "codex" and w["mode"] == "ro" else None
                 w["web_domains"] = list(domains) if w["web_reader_name"] else []
+                stop_signal_path: Optional[pathlib.Path] = None
+                if stop_hook_enabled:
+                    stop_signal_path = stop_hook.signal_path_for(workers_dir, w_name)
+                    w["stop_signal_path"] = str(stop_signal_path)
                 cmd_argv = resolve_agent_command(
                     w["agent"], w["mode"],
                     writable_dirs=(workers_dir,),
@@ -5413,20 +5636,34 @@ class FleetManager:
                     permission_policy=policy,
                     parent_context=inherited_context,
                 )
-                report_writable = not (
+                if stop_signal_path is not None:
+                    cmd_argv, stop_inject_info = stop_hook.inject_claude_hook(
+                        cmd_argv, signal_path=str(stop_signal_path),
+                    )
+                    injected = bool(stop_inject_info.get("injected"))
+                    stop_hook_workers[w_name] = {
+                        "agent": w["agent"],
+                        "signal_path": str(stop_signal_path),
+                        "injected": injected,
+                        "reason": "injected" if injected else str(stop_inject_info.get("reason") or "not_injected"),
+                        "manual_hook_required": not injected,
+                    }
+                local_report_writable = not (
                     policy == "restricted" and w["mode"] == "ro" and w["agent"] == "codex" and codex_profile_token is None
                 )
+                report_remote_unreachable = machine is not None
+                report_writable = bool(local_report_writable and not report_remote_unreachable)
+                completion_policy = fs.completion_evidence_policy_for(
+                    report_writable, report_remote_unreachable=report_remote_unreachable)
                 planned_delivery_id: Optional[str] = None
                 planned_binding: Optional[str] = None
                 v2_round_spec: Optional[Dict[str, Any]] = None
                 if supervision_mode == "stewarded":
                     planned_delivery_id = fs.new_delivery_id()
-                    if report_writable:
-                        planned_binding = "report_token"
-                    elif final_evidence == "auto":
-                        planned_binding = "transcript_binding"
-                    else:
-                        planned_binding = "final_message_token"
+                    planned_binding = fs.round_binding(
+                        report_writable, final_evidence,
+                        report_remote_unreachable=report_remote_unreachable,
+                    )
                     v2_round_spec = {
                         "round": 1, "delivery_id": planned_delivery_id,
                         "binding": planned_binding,
@@ -5464,16 +5701,23 @@ class FleetManager:
                     ui_ctx=ui_ctx,
                     worker_index=w_idx,
                 )
-                if supervision_mode == "stewarded" or (
+                if (supervision_mode == "stewarded" and backend_name == "hc") or (
                     backend_name == "hc" and machine is None and notify_policy == "none"
                 ):
                     spawn_kwargs["suppress_notify"] = True
+                if outlive_requested:
+                    spawn_kwargs["outlive_parent"] = True
                 try:
                     spawn_meta = rt.spawn_worker(**spawn_kwargs)
                 except TypeError as exc:
-                    if "suppress_notify" not in str(exc):
+                    msg = str(exc)
+                    removed = False
+                    for kw in ("suppress_notify", "outlive_parent"):
+                        if kw in msg and kw in spawn_kwargs:
+                            spawn_kwargs.pop(kw, None)
+                            removed = True
+                    if not removed:
                         raise
-                    spawn_kwargs.pop("suppress_notify", None)
                     spawn_meta = rt.spawn_worker(**spawn_kwargs)
 
                 rec: Dict[str, Any] = {
@@ -5491,6 +5735,8 @@ class FleetManager:
                     "baseline_sha": baseline_sha,
                     "report_path": str(report_path),
                     "report_writable": report_writable,
+                    "report_remote_unreachable": report_remote_unreachable,
+                    "completion_evidence_policy": completion_policy,
                     "web_reader_name": w["web_reader_name"],
                     "web_domains": w["web_domains"],
                     "boot_turn": 0,
@@ -5502,12 +5748,55 @@ class FleetManager:
                     rec["pending_round"] = 1
                     rec["delivery_phase"] = "reserved"
                     rec["prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                if stop_signal_path is not None:
+                    rec["stop_signal_path"] = str(stop_signal_path)
                 rec.update(spawn_meta)
+                if poll_local and supervision_epoch is not None:
+                    # Publish spawn metadata before manifest publication so the
+                    # sentinel can terminate an orphaned tmux/pty worker if the
+                    # dispatcher dies during startup.
+                    spawn_rec: Dict[str, Any] = {
+                        "name": w_name,
+                        "backend": backend_name,
+                        "terminal": rec.get("terminal"),
+                    }
+                    for key in (
+                        "sock_path", "state_path", "holder_pid", "pty_pid",
+                        "tmux_session", "tmux_pane", "tmux_kind",
+                        "log_path", "done_path", "attach_cmd",
+                    ):
+                        if rec.get(key) is not None:
+                            spawn_rec[key] = rec[key]
+                    fs.record_control_spawn(
+                        v2_paths, expected_epoch=supervision_epoch, worker=spawn_rec,
+                    )
                 launched.append(rec)
                 pending_deliveries.append((rec, prompt))
 
             if visible and hasattr(rt, "arrange_ui"):
                 rt.arrange_ui(ui_ctx, launched, short_tok)
+
+            if supervision_mode == "stewarded" and machine is not None:
+                # Validate remote label/events visibility before opening the
+                # sidecar and delivering any prompt; failure rolls back closed.
+                from baton_fleet_steward import validate_remote_workers
+                try:
+                    val_timeout = float(os.environ.get("BATON_FLEET_REMOTE_VALIDATION_TIMEOUT") or 3.0)
+                except (TypeError, ValueError):
+                    val_timeout = 3.0
+                val = validate_remote_workers(
+                    run_id,
+                    [{"name": rec["name"], "terminal": rec.get("terminal"), "mode": rec["mode"]}
+                     for rec in launched],
+                    timeout=val_timeout,
+                )
+                if not val.get("ok"):
+                    raise RuntimeError(
+                        "remote supervision validation failed: "
+                        f"{val.get('reason')}"
+                        + (f" worker={val.get('worker')}" if val.get("worker") else "")
+                        + (f" error={val.get('error')}" if val.get("error") else "")
+                    )
 
             v2_ctx: Optional[Dict[str, Any]] = None
             if supervision_mode == "stewarded":
@@ -5517,16 +5806,22 @@ class FleetManager:
                     "run_id": run_id, "backend": backend_name, "is_git": is_git,
                     "project": str(project), "status": "running",
                     "parent_terminal": parent_addr, "owned_coordinator": owned_coord,
+                    "machine": machine,
                     "workers": [{"name": rec["name"]} for rec in launched],
                     "final_evidence": final_evidence, "token_policy": token_policy,
                 }
+                if poll_local:
+                    manifest_seed["observation_mode"] = "poll"
                 self._init_v2_sidecar(
                     paths=v2_paths, epoch=supervision_epoch,
                     manifest_seed=manifest_seed, launched=launched, parent_addr=parent_addr,
+                    coordinator_session_id=coordinator_session_id,
                 )
                 v2_ctx = {
                     "paths": v2_paths, "epoch": supervision_epoch,
                     "worker_names": [rec["name"] for rec in launched],
+                    "poll": poll_local,
+                    "remote": machine is not None,
                 }
             if v2_ctx is not None:
                 self._bootstrap_and_deliver(rt, pending_deliveries, v2_ctx=v2_ctx)
@@ -5570,24 +5865,63 @@ class FleetManager:
                 "notes": list(notes),
                 "workers": launched,
             }
+            if stop_hook_requested:
+                manifest["accelerator"] = {
+                    "stop_hook": {
+                        "requested": True,
+                        "mode": "best_effort",
+                        "required_for_correctness": False,
+                        "enabled": bool(stop_hook_enabled),
+                        "reason": None if stop_hook_enabled else (stop_hook_disabled_reason or "disabled"),
+                        "script": str(stop_hook.script_path()),
+                        "env_var": stop_hook.STOP_SIGNAL_ENV,
+                        "consumed_by_steward": bool(stop_hook_enabled),
+                        "workers": stop_hook_workers,
+                    },
+                }
             if supervision_mode == "stewarded":
-                supervision_doc = fs.make_supervision(
-                    "stewarded", "local_hc_coordinator",
-                    capabilities=fs.event_capabilities(True, True),
-                )
+                if poll_local:
+                    supervision_doc = fs.make_supervision(
+                        "stewarded", "local_poll_backend",
+                        capabilities=fs.poll_capabilities(backend_name),
+                        extra={"observation_mode": "poll", "backend": backend_name},
+                    )
+                elif machine is not None:
+                    supervision_doc = fs.make_supervision(
+                        "stewarded", "remote_hc_coordinator",
+                        capabilities=fs.remote_hc_capabilities(True),
+                        extra={"remote_machine": True},
+                    )
+                else:
+                    supervision_doc = fs.make_supervision(
+                        "stewarded", "local_hc_coordinator",
+                        capabilities=fs.event_capabilities(True, True),
+                    )
             elif supervision_mode == "degraded":
+                caps = (fs.remote_hc_capabilities(events_supported) if machine is not None
+                        else fs.event_capabilities(events_supported, True))
                 supervision_doc = fs.make_supervision(
-                    "degraded", "local_hc_coordinator",
-                    capabilities=fs.event_capabilities(events_supported, True),
+                    "degraded", supervision_reason,
+                    capabilities=caps,
                     degraded_reason=supervision_degraded_reason,
                 )
             else:
                 mode_label = "unsupported" if supervision_mode in ("unsupported", "pending_handshake") else supervision_mode
-                supervision_doc = fs.make_supervision(
-                    "unsupported" if mode_label != "stewarded" else "stewarded",
-                    supervision_reason,
-                    capabilities=fs.event_capabilities(False, False),
-                )
+                if poll_local:
+                    supervision_doc = fs.make_supervision(
+                        "unsupported",
+                        supervision_reason,
+                        capabilities=fs.poll_capabilities(backend_name),
+                        extra={"observation_mode": "poll", "backend": backend_name},
+                    )
+                else:
+                    caps = (fs.remote_hc_capabilities(False) if machine is not None
+                            else fs.event_capabilities(False, False))
+                    supervision_doc = fs.make_supervision(
+                        "unsupported" if mode_label != "stewarded" else "stewarded",
+                        supervision_reason,
+                        capabilities=caps,
+                    )
             manifest["supervision"] = supervision_doc
             if supervision_mode in ("stewarded", "degraded"):
                 manifest.update({
@@ -5598,7 +5932,8 @@ class FleetManager:
                     "close_grace": close_grace,
                     "token_policy": token_policy,
                     "final_evidence": final_evidence,
-                    "warm_lifetime": "follow_coordinator",
+                    "warm_lifetime": "outlive_parent" if outlive_requested else "follow_coordinator",
+                    "dormant_warm": False,
                 })
             if ui_ctx.get("actual_tab_id"):
                 manifest["herdr_tab"] = ui_ctx["actual_tab_id"]
@@ -5616,20 +5951,27 @@ class FleetManager:
                     if ctl is None or int(ctl.get("epoch") or 0) != int(supervision_epoch) or str(ctl.get("state") or "") != "provisional":
                         raise RuntimeError("supervision control changed before manifest publication")
                     self.save_manifest(project, manifest, is_git=is_git)
+                    open_extra: Dict[str, Any] = {"opened_at": now_utc(), "manifest_published": True}
+                    if poll_local:
+                        open_extra.update({"observation_mode": "poll", "backend": backend_name})
                     fs.transition_control(
                         v2_paths, expected_epoch=supervision_epoch, state="open",
-                        extra={"opened_at": now_utc(), "manifest_published": True},
+                        extra=open_extra,
                     )
-                    try:
-                        fs.write_controller(v2_paths, coordinator_terminal=parent_addr)
-                    except Exception:
-                        pass
+                    if not poll_local:
+                        try:
+                            fs.write_controller(v2_paths, coordinator_terminal=parent_addr,
+                                                session_id=coordinator_session_id)
+                        except Exception:
+                            pass
             else:
                 self.save_manifest(project, manifest, is_git=is_git)
             atomic_write(self._fleets_dir(project, is_git=is_git) / "latest", run_id + "\n", mode=0o644)
-        except Exception:
+        except BaseException as exc:
             # Never remove a potentially live worker's cwd. Keep a recoverable
             # manifest even if dispatch failed before publishing latest.
+            # Catch BaseException so Ctrl-C (KeyboardInterrupt) and SIGTERM
+            # handlers still run the full worker/sandbox rollback.
             if supervision_mode == "stewarded" or supervision_epoch is not None:
                 try:
                     fs.transition_control(v2_paths, expected_epoch=supervision_epoch, state="closing",
@@ -5649,8 +5991,8 @@ class FleetManager:
             if not errors:
                 try:
                     shutil.rmtree(rdir)
-                except OSError as exc:
-                    errors.append(f"run directory: {exc}")
+                except OSError as rmtree_exc:
+                    errors.append(f"run directory: {rmtree_exc}")
             if not errors and supervision_epoch is not None:
                 try:
                     fs.clear_stale_control_files(v2_paths)
@@ -5673,6 +6015,9 @@ class FleetManager:
                     "parent_cleaned": parent_cleaned, "cleanup_errors": errors,
                     "rollback_sandboxes": boxes,
                 }, is_git=is_git)
+                if not isinstance(exc, Exception):
+                    # Preserve interruption semantics; cleanup still ran.
+                    raise
                 raise RuntimeError(f"dispatch rollback incomplete; retry fleet clean for {run_id}: {errors}")
             raise
 
@@ -5719,26 +6064,103 @@ class FleetManager:
         return fs.RunPaths(fdir, run_id)
 
     def _v2_owned(self, paths: fs.RunPaths, manifest: Dict[str, Any]) -> bool:
+        if fs.is_poll_manifest(manifest):
+            return True
         controller = fs.read_controller(paths)
         if not isinstance(controller, dict) or not fs.controller_lease_fresh(controller):
             return False
+        if fs.controller_state(controller) != "attached":
+            return False
         ct = str(controller.get("coordinator_terminal") or "")
+        if not ct:
+            return False
         parent = str(manifest.get("parent_terminal") or "")
-        if parent and ct != parent:
+        if parent and not controller.get("adopted_from") and ct != parent:
             return False
         env_term = (os.environ.get("HC_TERMINAL_ID") or "").strip()
         if env_term and env_term != ct:
             return False
         return True
 
-    def _touch_controller(self, paths: fs.RunPaths, manifest: Dict[str, Any]) -> None:
+    def _touch_controller(self, paths: fs.RunPaths, manifest: Dict[str, Any]) -> Dict[str, Any]:
+        """Verify the caller is the live attached coordinator agent and refresh its lease.
+
+        Refreshing requires a local hc live terminal, a confirmed agent process
+        (not a wrapper shell/dummy), and a matching session fingerprint when
+        the controller recorded one.  The final write is a CAS under the run
+        lock: any concurrent adopt (new lease id/terminal/session) aborts it.
+        """
         env_term = (os.environ.get("HC_TERMINAL_ID") or "").strip()
-        parent = str(manifest.get("parent_terminal") or "")
-        if env_term and parent and env_term == parent:
+        if fs.is_poll_manifest(manifest):
+            return {"ok": True, "refreshed": False, "poll_mode": True,
+                    "reason": "poll_backend_no_controller"}
+        if not env_term:
+            return {"ok": False, "refreshed": False, "reason": "no_caller_terminal"}
+        controller = fs.read_controller(paths)
+        if not isinstance(controller, dict):
+            return {"ok": False, "refreshed": False, "reason": "missing_controller"}
+        cstate = fs.controller_state(controller)
+        if cstate != "attached":
+            return {"ok": False, "refreshed": False, "reason": f"controller_state:{cstate}"}
+        ct = str(controller.get("coordinator_terminal") or "")
+        if not ct:
+            return {"ok": False, "refreshed": False, "reason": "missing_controller_terminal"}
+        if env_term != ct:
+            return {"ok": False, "refreshed": False, "reason": "not_controller_terminal"}
+        from baton_fleet_steward import hc_get_terminal
+        probe = hc_get_terminal(ct)
+        if not probe.get("ok"):
+            reason = "terminal_missing" if probe.get("missing") else f"probe_failed:{probe.get('error') or 'error'}"
+            return {"ok": False, "refreshed": False, "reason": reason}
+        info = probe.get("info") if isinstance(probe.get("info"), dict) else {}
+        ident = fn.coordinator_identity_check(info, expected_terminal=ct)
+        if not ident.get("ok"):
+            return {"ok": False, "refreshed": False,
+                    "reason": str(ident.get("reason") or "agent_session_unconfirmed")}
+        fingerprint = str(ident.get("session_fingerprint") or "")
+        stored_session = str(controller.get("session_id") or "")
+        if stored_session and fingerprint != stored_session:
+            return {"ok": False, "refreshed": False, "reason": "coordinator_session_mismatch"}
+        lease_id = str((controller.get("lease") or {}).get("id") or "")
+        with fs.run_lock(paths):
+            latest = fs.read_controller(paths)
+            if not isinstance(latest, dict):
+                return {"ok": False, "refreshed": False, "reason": "missing_controller"}
+            if fs.controller_state(latest) != "attached":
+                return {"ok": False, "refreshed": False,
+                        "reason": f"controller_state:{fs.controller_state(latest)}"}
+            if str(latest.get("coordinator_terminal") or "") != ct:
+                return {"ok": False, "refreshed": False, "reason": "controller_changed"}
+            if str((latest.get("lease") or {}).get("id") or "") != lease_id:
+                return {"ok": False, "refreshed": False, "reason": "controller_changed"}
+            if stored_session and str(latest.get("session_id") or "") != stored_session:
+                return {"ok": False, "refreshed": False, "reason": "controller_changed"}
+            now = fs.now_epoch()
+            lease = dict(latest.get("lease") or {})
             try:
-                fs.refresh_controller_lease(paths, terminal=env_term)
-            except Exception:
-                pass
+                ttl = int(lease.get("ttl_seconds") or fs.CONTROLLER_TTL_SECONDS)
+            except (TypeError, ValueError):
+                ttl = fs.CONTROLLER_TTL_SECONDS
+            lease.update({
+                "expires_at": fs.iso_from_epoch(now + ttl),
+                "expires_epoch": now + ttl,
+                "ttl_seconds": ttl,
+                "refreshed_at": fs.now_utc(),
+            })
+            latest["lease"] = lease
+            latest["last_activity"] = fs.now_utc()
+            if not latest.get("session_id") and fingerprint:
+                latest["session_id"] = fingerprint
+            try:
+                fs.atomic_write_json(paths.controller, latest, create_parent=True)
+            except Exception as exc:
+                return {"ok": False, "refreshed": False, "reason": f"write_failed:{exc}"}
+            return {
+                "ok": True, "refreshed": True, "terminal": ct,
+                "session_id": str(latest.get("session_id") or fingerprint),
+                "lease_id": str(lease.get("id") or ""),
+                "lease_expires_at": lease.get("expires_at"),
+            }
 
     @staticmethod
     def _v2_supervisable(manifest: Dict[str, Any]) -> bool:
@@ -5751,6 +6173,21 @@ class FleetManager:
     @staticmethod
     def _v2_has_live_warm_worker(manifest: Dict[str, Any]) -> bool:
         """Probe the manifest's warm workers; true only while one is live."""
+        if fs.is_poll_manifest(manifest):
+            try:
+                rt = observe.resolve_backend(None, {"backend": manifest.get("backend") or "tmux"})
+            except Exception:
+                return False
+            for w in manifest.get("workers") or []:
+                if w.get("status") == "stopped" or not w.get("terminal"):
+                    continue
+                try:
+                    probe = observe.probe_worker(rt, w, baseline=None, lines=1)
+                except Exception:
+                    continue
+                if not probe.get("probe_error") and probe.get("state") == "live":
+                    return True
+            return False
         from baton_fleet_steward import hc_json_call
         for w in manifest.get("workers") or []:
             if w.get("status") == "stopped":
@@ -5794,17 +6231,38 @@ class FleetManager:
         ctl = fs.read_control(paths)
         if ctl is not None and str(ctl.get("state") or "") in ("closing", "closed"):
             return {"ok": False, "started": False, "reason": f"control_{ctl.get('state')}"}
+        env_term = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+        is_poll = fs.is_poll_manifest(manifest)
+        touch_res: Optional[Dict[str, Any]] = None
+        if refresh_controller and (env_term or is_poll):
+            touch_res = self._touch_controller(paths, manifest)
+            if not touch_res.get("ok"):
+                return {
+                    "ok": False, "started": False, "reason": "coordinator_not_attached",
+                    "detail": touch_res.get("reason"),
+                }
         with fs.run_lock(paths):
-            if refresh_controller:
-                self._touch_controller(paths, manifest)
-            if sentinel_alive(paths):
-                return {"ok": True, "started": False, "already_running": True}
             latest = fs.read_json(paths.manifest, None)
             if isinstance(latest, dict):
                 manifest = latest
+            is_poll = fs.is_poll_manifest(manifest)
+            # Ownership must be checked before the sentinel short-circuit: a
+            # different terminal must never treat an existing sentinel as if it
+            # were attached to the caller.
             owned = self._v2_owned(paths, manifest)
             if not owned:
-                return {"ok": False, "started": False, "reason": "coordinator_not_attached"}
+                res = {"ok": False, "started": False, "reason": "coordinator_not_attached"}
+                if touch_res and touch_res.get("reason"):
+                    res["detail"] = touch_res.get("reason")
+                return res
+            if sentinel_alive(paths):
+                return {"ok": True, "started": False, "already_running": True,
+                        "coordinator_terminal": (
+                            str(manifest.get("parent_terminal") or "local-poll") if is_poll
+                            else str((fs.read_controller(paths) or {}).get("coordinator_terminal") or "")
+                        ),
+                        "controller_touched": bool(touch_res and touch_res.get("refreshed")),
+                        **({"poll_mode": True} if is_poll else {})}
             if not allow_start:
                 return {"ok": False, "started": False, "reason": "supervisor_not_running"}
             if not self._v2_supervisable(manifest):
@@ -5812,6 +6270,380 @@ class FleetManager:
             if not self._v2_has_live_warm_worker(manifest):
                 return {"ok": False, "started": False, "reason": "no_live_worker"}
             return ensure_supervisor(paths, project, manifest, owned=True, supervisable=True)
+
+    @staticmethod
+    def _v2_live_workers(manifest: Dict[str, Any]) -> List[str]:
+        """Best-effort direct probe of manifest warm workers (never via old parent)."""
+        if fs.is_poll_manifest(manifest):
+            live: List[str] = []
+            try:
+                rt = observe.resolve_backend(None, {"backend": manifest.get("backend") or "tmux"})
+            except Exception:
+                return live
+            for w in manifest.get("workers") or []:
+                if w.get("status") == "stopped" or not w.get("terminal"):
+                    continue
+                try:
+                    probe = observe.probe_worker(rt, w, baseline=None, lines=1)
+                except Exception:
+                    continue
+                if not probe.get("probe_error") and probe.get("state") == "live":
+                    live.append(str(w.get("name") or ""))
+            return live
+        from baton_fleet_steward import hc_get_terminal
+        live: List[str] = []
+        for w in manifest.get("workers") or []:
+            if w.get("status") == "stopped":
+                continue
+            addr = str(w.get("terminal") or "")
+            if not addr:
+                continue
+            try:
+                probe = hc_get_terminal(addr)
+            except Exception:
+                continue
+            if not probe.get("ok"):
+                continue
+            info = probe.get("info") if isinstance(probe.get("info"), dict) else {}
+            if str(info.get("state") or "") == "live":
+                live.append(str(w.get("name") or ""))
+        return live
+
+    def _v2_controller_view(self, paths: fs.RunPaths, manifest: Dict[str, Any],
+                            *, live_workers: Optional[List[str]] = None) -> Dict[str, Any]:
+        if fs.is_poll_manifest(manifest):
+            live_names = list(live_workers) if live_workers is not None else self._v2_live_workers(manifest)
+            parent = str(manifest.get("parent_terminal") or "local-poll")
+            return {
+                "controller": {
+                    "coordinator_terminal": parent,
+                    "session_id": "",
+                    "attached_at": manifest.get("created_at"),
+                    "lease_fresh": True,
+                    "lease_expires_at": None,
+                    "adopted_from": None,
+                    "adopted_at": None,
+                    "state": "attached",
+                    "ended_at": None,
+                    "end_reason": None,
+                    "adopt_history_count": 0,
+                    "poll_mode": True,
+                    "observation_mode": "poll",
+                    "backend": manifest.get("backend"),
+                    "reason": "local_poll_backend",
+                },
+                "attached": True,
+                "live_workers": live_names,
+                "live_worker_count": len(live_names),
+                "orphan": False,
+                "orphan_workers": 0,
+                "orphan_worker_count": 0,
+                "orphan_since": None,
+                "orphan_age_seconds": None,
+                "dormant_warm": bool(manifest.get("dormant_warm")),
+                "dormant_since": manifest.get("dormant_since"),
+            }
+        controller = fs.read_controller(paths)
+        lease = (controller.get("lease") if isinstance(controller, dict)
+                 and isinstance(controller.get("lease"), dict) else {})
+        cstate = fs.controller_state(controller) if isinstance(controller, dict) else None
+        fresh = fs.controller_lease_fresh(controller) if isinstance(controller, dict) else False
+        attached = bool(isinstance(controller, dict) and cstate == "attached" and fresh)
+        controller_view = None
+        if isinstance(controller, dict):
+            history = controller.get("adopt_history")
+            controller_view = {
+                "coordinator_terminal": controller.get("coordinator_terminal"),
+                "session_id": controller.get("session_id") or "",
+                "attached_at": controller.get("attached_at"),
+                "lease_fresh": fresh,
+                "lease_expires_at": lease.get("expires_at"),
+                "adopted_from": controller.get("adopted_from"),
+                "adopted_at": controller.get("adopted_at"),
+                "state": cstate,
+                "ended_at": controller.get("ended_at"),
+                "end_reason": controller.get("end_reason"),
+                "adopt_history_count": len(history) if isinstance(history, list) else 0,
+            }
+        v2 = bool(fs.is_protocol_v2(manifest) or manifest.get("fleet_schema") == fs.FLEET_SCHEMA)
+        live_names = list(live_workers) if live_workers is not None else (
+            self._v2_live_workers(manifest) if v2 else []
+        )
+        orphan = bool(v2 and not attached and live_names)
+        orphan_since = None
+        if orphan:
+            if isinstance(controller, dict):
+                orphan_since = controller.get("ended_at") or (
+                    lease.get("expires_at") if not fresh else None
+                ) or controller.get("attached_at")
+            if not orphan_since:
+                orphan_since = manifest.get("dormant_since") or manifest.get("created_at")
+        orphan_age = None
+        if orphan and orphan_since:
+            since_epoch = fs.epoch_from_iso(str(orphan_since))
+            if since_epoch is not None:
+                orphan_age = max(0, int(time.time() - float(since_epoch)))
+        return {
+            "controller": controller_view,
+            "attached": attached,
+            "live_workers": live_names,
+            "live_worker_count": len(live_names),
+            "orphan": orphan,
+            "orphan_workers": len(live_names) if orphan else 0,
+            "orphan_worker_count": len(live_names) if orphan else 0,
+            "orphan_since": orphan_since if orphan else None,
+            "orphan_age_seconds": orphan_age if orphan else None,
+            "dormant_warm": bool(manifest.get("dormant_warm")),
+            "dormant_since": manifest.get("dormant_since"),
+        }
+
+    def adopt(
+        self,
+        project: pathlib.Path,
+        run_id: Optional[str] = None,
+        *,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Explicitly bind an outlive run to the caller's verified coordinator agent.
+
+        Adoption never resends, auto-ACKs, verifies, applies, stops, or cleans
+        anything.  It only transfers the controller lease (CAS under the run
+        lock), clears dormant/coordinator-lost queue pauses, records history,
+        and lazily ensures the steward.
+        """
+        project, is_git = self._resolve_workspace(project)
+        manifest0 = self.load_manifest(project, run_id, is_git=is_git)
+        rid = str(manifest0["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        if not self._is_stewarded(manifest0):
+            raise ValueError(f"fleet adopt requires a supervised warm-round run (adoption applies to local hc runs); {rid} is not")
+        if fs.is_tombstoned(paths):
+            raise ValueError(f"fleet run {rid} is cleaning or cleaned")
+        if manifest0.get("status") in ("cleaning", "cleaned", "cleanup_failed"):
+            raise ValueError(f"fleet run {rid} is {manifest0.get('status')}")
+        if manifest0.get("backend") != "hc" or manifest0.get("machine"):
+            raise ValueError(
+                "fleet adopt requires a local hc run (poll-observed tmux/pty runs have no coordinator lease to adopt)"
+            )
+        caller = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+        if not caller:
+            raise ValueError("fleet adopt requires a local hc caller terminal (HC_TERMINAL_ID)")
+        from baton_fleet_steward import hc_get_terminal
+        caller_probe = hc_get_terminal(caller)
+        if not caller_probe.get("ok"):
+            reason = "terminal_missing" if caller_probe.get("missing") else str(caller_probe.get("error") or "probe_failed")
+            raise RuntimeError(f"fleet adopt caller terminal {caller!r} is not live ({reason})")
+        caller_info = caller_probe.get("info") if isinstance(caller_probe.get("info"), dict) else {}
+        ident = fn.coordinator_identity_check(caller_info, expected_terminal=caller)
+        if not ident.get("ok"):
+            raise RuntimeError(
+                f"fleet adopt caller terminal {caller!r} is not a verified agent session "
+                f"({ident.get('reason') or 'agent_session_unconfirmed'})"
+            )
+        session_id = str(ident.get("session_fingerprint") or "")
+        if not session_id:
+            raise RuntimeError("fleet adopt could not fingerprint the caller agent session")
+        live_workers = self._v2_live_workers(manifest0)
+        if not live_workers:
+            raise RuntimeError(f"fleet adopt requires at least one live warm worker for {rid}")
+        old_dormant = bool(manifest0.get("dormant_warm"))
+        old_since = manifest0.get("dormant_since")
+        paused_resumed: List[Dict[str, Any]] = []
+        manifest_after: Dict[str, Any] = manifest0
+        old_session: Dict[str, Any] = {}
+        old_terminal = ""
+        adopt_history: List[Dict[str, Any]] = []
+        adopted_at = now_utc()
+        with fs.run_lock(paths):
+            if fs.is_tombstoned(paths):
+                raise ValueError(f"fleet run {rid} is cleaning or cleaned")
+            control = fs.read_control(paths)
+            if control is not None and str(control.get("state") or "") in ("closing", "closed"):
+                raise ValueError(f"fleet run {rid} is closing or closed")
+            manifest = fs.read_json(paths.manifest, None)
+            if not isinstance(manifest, dict):
+                raise FileNotFoundError(f"fleet manifest not found for {rid}")
+            if manifest.get("status") in ("cleaning", "cleaned", "cleanup_failed"):
+                raise ValueError(f"fleet run {rid} is {manifest.get('status')}")
+            old_ctl = fs.read_controller(paths)
+            if not isinstance(old_ctl, dict):
+                old_ctl = {}
+            old_terminal = str(old_ctl.get("coordinator_terminal") or manifest.get("parent_terminal") or "")
+            old_state = fs.controller_state(old_ctl) if old_ctl else "missing"
+            old_lease_fresh = fs.controller_lease_fresh(old_ctl) if old_ctl else False
+            old_lease_active = bool(old_ctl and old_state == "attached" and old_lease_fresh)
+            if old_lease_active and not force:
+                raise RuntimeError(
+                    f"coordinator lease for {rid} is still attached and fresh "
+                    f"(terminal={old_terminal}); pass --force to adopt explicitly"
+                )
+            old_lease = old_ctl.get("lease") if isinstance(old_ctl.get("lease"), dict) else {}
+            history = old_ctl.get("adopt_history")
+            history = list(history) if isinstance(history, list) else []
+            history.append({
+                "adopted_at": adopted_at,
+                "adopted_by": caller,
+                "adopted_from": old_terminal or None,
+                "previous_state": old_state,
+                "previous_session_id": old_ctl.get("session_id") or "",
+                "previous_end_reason": old_ctl.get("end_reason"),
+                "previous_ended_at": old_ctl.get("ended_at"),
+                "previous_attached_at": old_ctl.get("attached_at"),
+                "previous_lease_id": old_lease.get("id"),
+                "force": bool(force),
+            })
+            store = fs.SidecarStore(paths)
+            state = store.load_state()
+            queue = store.load_queue()
+            rounds = store.list_rounds()
+            queue_changed = False
+            for wn, qrec in (queue.get("workers") or {}).items():
+                if qrec.get("paused_reason") == "paused_coordinator_lost":
+                    count = sum(1 for it in qrec.get("items") or [] if it.get("state") == "queued")
+                    if fs.set_queue_paused(queue, wn, None):
+                        queue_changed = True
+                        paused_resumed.append({"worker": wn, "count": count})
+            manifest_changed = False
+            if manifest.get("dormant_warm") or manifest.get("dormant_since"):
+                manifest["dormant_warm"] = False
+                manifest.pop("dormant_since", None)
+                manifest_changed = True
+            settlement = fs.rebuild_settlement(manifest, rounds, queue)
+            if manifest.get("status") == "settled" and not settlement.get("all_settled"):
+                manifest["status"] = "running"
+                manifest_changed = True
+            epoch = (control or {}).get("epoch")
+            audit = [{
+                "event": "fleet_run_adopted",
+                "run_id": rid,
+                "coordinator_terminal": caller,
+                "adopted_from": old_terminal or None,
+                "old_state": old_state,
+                "old_end_reason": old_ctl.get("end_reason"),
+                "old_lease_fresh": bool(old_lease_fresh),
+                "force": bool(force),
+                "live_workers": live_workers,
+                "resumed_workers": [x["worker"] for x in paused_resumed],
+            }]
+            store.commit_locked(
+                manifest if manifest_changed else None,
+                queue=queue if queue_changed else None,
+                settlement=settlement if (queue_changed or manifest_changed) else None,
+                audit_events=audit,
+                expected_epoch=epoch,
+            )
+            new_ctl = fs.controller_doc(
+                run_id=rid, coordinator_terminal=caller, session_id=session_id,
+                ttl_seconds=fs.CONTROLLER_TTL_SECONDS,
+                adopted_from=old_terminal or None,
+                adopted_at=adopted_at,
+                adopt_history=history,
+            )
+            new_ctl["adopted_at"] = adopted_at
+            new_ctl["adopt_history"] = history
+            fs.atomic_write_json(paths.controller, new_ctl, create_parent=True)
+            old_session = {
+                "coordinator_terminal": old_terminal or None,
+                "state": old_state,
+                "end_reason": old_ctl.get("end_reason") if old_ctl else None,
+                "ended_at": old_ctl.get("ended_at") if old_ctl else None,
+                "session_id": str(old_ctl.get("session_id") or ""),
+                "attached_at": old_ctl.get("attached_at") if old_ctl else None,
+                "lease_fresh": bool(old_lease_fresh),
+                "lease_active": bool(old_lease_active),
+                "lease_id": old_lease.get("id"),
+            }
+            if old_ctl:
+                old_end_reason = old_ctl.get("end_reason")
+                if not old_end_reason:
+                    if old_lease_active:
+                        old_end_reason = "still_attached_forced"
+                    elif old_state == "attached":
+                        old_end_reason = "lease_expired"
+                    else:
+                        old_end_reason = old_state
+            else:
+                old_end_reason = "no_previous_controller"
+            # Build worker/current-round view from the authoritative sidecar.
+            state_workers = state.get("workers") or {}
+            merged_workers: List[Dict[str, Any]] = []
+            current_rounds: List[Dict[str, Any]] = []
+            for w in manifest.get("workers") or []:
+                name = str(w.get("name") or "")
+                sw = state_workers.get(name) or {}
+                qrec = (queue.get("workers") or {}).get(name) or {}
+                wrounds = sorted(
+                    [r for r in rounds if str(r.get("worker") or "") == name],
+                    key=lambda r: int(r.get("round") or 0),
+                )
+                active = [r for r in wrounds if r.get("state") not in fs.TERMINAL_ROUND_STATES]
+                latest_r = wrounds[-1] if wrounds else None
+                for r in active:
+                    current_rounds.append({
+                        "worker": name, "round": r.get("round"),
+                        "delivery_id": r.get("delivery_id"), "state": r.get("state"),
+                        "outcome": r.get("outcome"),
+                    })
+                live = name in live_workers
+                merged_workers.append({
+                    "name": name,
+                    "terminal": w.get("terminal"),
+                    "status": w.get("status") or sw.get("status") or "running",
+                    "phase": sw.get("phase"),
+                    "round": sw.get("accepted_round") or sw.get("round") or w.get("round"),
+                    "pending_round": sw.get("pending_round"),
+                    "delivery_id": sw.get("delivery_id") or w.get("delivery_id"),
+                    "delivery_phase": sw.get("delivery_phase"),
+                    "active_round": active[-1].get("round") if active else None,
+                    "active_state": active[-1].get("state") if active else None,
+                    "active_delivery_id": active[-1].get("delivery_id") if active else None,
+                    "latest_round": latest_r.get("round") if latest_r else None,
+                    "latest_state": latest_r.get("state") if latest_r else None,
+                    "latest_outcome": latest_r.get("outcome") if latest_r else None,
+                    "queue_pending": sum(1 for it in qrec.get("items") or [] if it.get("state") == "queued"),
+                    "queue_paused_reason": qrec.get("paused_reason"),
+                    "live": live,
+                    "continuable": bool(live and (w.get("status") != "stopped")),
+                })
+            manifest_after = manifest
+        supervisor_res: Optional[Dict[str, Any]] = None
+        try:
+            supervisor_res = self._v2_ensure(
+                paths, project, manifest_after, allow_start=True, refresh_controller=False,
+            )
+        except Exception as exc:
+            supervisor_res = {"ok": False, "started": False, "reason": f"ensure_failed:{exc}"}
+        return {
+            "ok": True,
+            "adopted": True,
+            "run_id": rid,
+            "project": str(project),
+            "coordinator_terminal": caller,
+            "session_id": session_id,
+            "adopted_from": old_terminal or None,
+            "adopted_at": adopted_at,
+            "force": bool(force),
+            "old_session": old_session,
+            "old_session_end_reason": old_end_reason,
+            "live_workers": live_workers,
+            "live_worker_count": len(live_workers),
+            "continuable_workers": [w["name"] for w in merged_workers if w.get("continuable")],
+            "workers": merged_workers,
+            "current_rounds": current_rounds,
+            "paused_queue_resumed": paused_resumed,
+            "queue_resumed": paused_resumed,
+            "dormant_warm_cleared": bool(old_dormant),
+            "dormant_since_cleared": old_since,
+            "run_status": manifest_after.get("status"),
+            "controller": {
+                "coordinator_terminal": caller,
+                "session_id": session_id,
+                "adopted_from": old_terminal or None,
+                "state": "attached",
+                "lease_fresh": True,
+            },
+            "supervisor": supervisor_res,
+        }
 
     def _v2_mark_supervision_degraded(self, paths: fs.RunPaths, manifest: Dict[str, Any], worker: Optional[str], reason: str) -> List[Dict[str, Any]]:
         """Degrade supervision under run lock and pause affected queue workers."""
@@ -5821,10 +6653,21 @@ class FleetManager:
             latest = read_json_safe(paths.manifest) or manifest
             if fs.is_tombstoned(paths):
                 return []
-            sup = fs.make_supervision("degraded", (latest.get("supervision") or {}).get("reason") or "local_hc_coordinator",
-                                      capabilities=fs.event_capabilities(False, True),
+            ctl_now = fs.read_control(paths)
+            is_poll = fs.is_poll_manifest(latest) or fs.is_poll_control(ctl_now)
+            base_reason = (latest.get("supervision") or {}).get("reason") or (
+                "local_poll_backend" if is_poll else "local_hc_coordinator"
+            )
+            degraded_extra: Dict[str, Any] = {"degraded_detail": reason}
+            degraded_caps = fs.event_capabilities(False, True)
+            if is_poll:
+                backend_name = str(latest.get("backend") or (ctl_now or {}).get("backend") or "tmux")
+                degraded_caps = fs.poll_capabilities(backend_name)
+                degraded_extra.update({"observation_mode": "poll", "backend": backend_name})
+            sup = fs.make_supervision("degraded", base_reason,
+                                      capabilities=degraded_caps,
                                       degraded_reason="supervisor_unavailable",
-                                      extra={"degraded_detail": reason})
+                                      extra=degraded_extra)
             latest["supervision"] = sup
             store = fs.SidecarStore(paths)
             state = store.load_state()
@@ -5836,15 +6679,17 @@ class FleetManager:
                     continue
                 fs.set_queue_paused(queue, wn, "paused_no_supervisor", reason)
             ev = fn.make_pending_event(kind="steward_degraded", worker=worker, wake=True, detail=reason)
-            fn.record_episode(inbox, run_id=paths.run_id, worker=worker, round_num=None,
-                              kind="steward_degraded", detail=reason, tier=2, wake=True)
-            planned = fn.plan_tier2_wakes(inbox, latest, pending_events=[ev])
+            if not is_poll:
+                fn.record_episode(inbox, run_id=paths.run_id, worker=worker, round_num=None,
+                                  kind="steward_degraded", detail=reason, tier=2, wake=True)
+            planned = fn.plan_tier2_wakes(inbox, latest, pending_events=[ev],
+                                          coordinator_unattached=is_poll)
             store.commit_locked(
                 latest, state=state, queue=queue, inbox=inbox,
                 audit_events=[{"event": "fleet_supervision_degraded", "worker": worker, "reason": "supervisor_unavailable", "detail": reason}],
                 expected_epoch=epoch,
             )
-        if planned:
+        if planned and not is_poll:
             try:
                 from baton_fleet_steward import execute_tier2_attempts
                 execute_tier2_attempts(paths, latest, planned)
@@ -5885,8 +6730,12 @@ class FleetManager:
                 raise ValueError(f"worker {worker_name!r} terminal is no longer live; dispatch a new worker instead")
             if reason == "not_supervisable":
                 raise ValueError(f"fleet run {rid} is not supervisable in its current state")
-            if not self._v2_owned(paths, manifest):
-                raise RuntimeError(f"coordinator lease not attached for {rid}: {reason}; run from the owning coordinator or re-attach")
+            if reason == "coordinator_not_attached" or not self._v2_owned(paths, manifest):
+                detail = f" ({ensure_res.get('detail')})" if ensure_res.get("detail") else ""
+                raise RuntimeError(
+                    f"coordinator lease not attached for {rid}: {reason}{detail}; "
+                    f"run from the owning coordinator or re-attach with `baton fleet adopt {rid}`"
+                )
             if require_supervision:
                 raise RuntimeError(f"supervision required for send to {worker_name!r} in {rid}: {reason}")
             # Enqueue the message but mark it clearly paused until a steward is available.
@@ -5906,10 +6755,21 @@ class FleetManager:
                 settlement = fs.rebuild_settlement(latest, store.list_rounds(), queue)
                 if latest.get("status") == "settled":
                     latest["status"] = "running"
+                ctl_now = fs.read_control(paths)
+                is_poll_deg = fs.is_poll_manifest(latest) or fs.is_poll_control(ctl_now)
+                deg_base = (latest.get("supervision") or {}).get("reason") or (
+                    "local_poll_backend" if is_poll_deg else "local_hc_coordinator"
+                )
+                deg_caps = fs.event_capabilities(False, True)
+                deg_extra: Dict[str, Any] = {"degraded_detail": reason}
+                if is_poll_deg:
+                    bname = str(latest.get("backend") or (ctl_now or {}).get("backend") or "tmux")
+                    deg_caps = fs.poll_capabilities(bname)
+                    deg_extra.update({"observation_mode": "poll", "backend": bname})
                 latest["supervision"] = fs.make_supervision(
-                    "degraded", (latest.get("supervision") or {}).get("reason") or "local_hc_coordinator",
-                    capabilities=fs.event_capabilities(False, True), degraded_reason="supervisor_unavailable",
-                    extra={"degraded_detail": reason},
+                    "degraded", deg_base,
+                    capabilities=deg_caps, degraded_reason="supervisor_unavailable",
+                    extra=deg_extra,
                 )
                 store.commit_locked(
                     latest, state=state, queue=queue, settlement=settlement, inbox=inbox,
@@ -5946,14 +6806,28 @@ class FleetManager:
                 raise ValueError(f"unknown worker {worker_name!r} in {rid}")
             if target.get("status") == "stopped" or latest.get("status") in ("cleaned", "cleanup_failed", "cleaning"):
                 raise ValueError(f"worker {worker_name!r} is stopped or cleaned; dispatch a new worker instead")
-            from baton_fleet_steward import hc_get_terminal
-            probe = hc_get_terminal(str(target.get("terminal") or ""))
-            if probe.get("ok"):
-                info = probe.get("info") if isinstance(probe.get("info"), dict) else {}
-                if str(info.get("state") or "live") != "live":
-                    raise ValueError(f"worker {worker_name!r} terminal is no longer live ({info.get('state') or 'finished'}); dispatch a new worker instead")
-            elif probe.get("missing"):
-                raise ValueError(f"worker {worker_name!r} terminal is missing; dispatch a new worker instead")
+            is_poll_run = fs.is_poll_manifest(latest)
+            poll_rt = self._backend_for_manifest(latest) if is_poll_run else None
+            if is_poll_run:
+                poll_probe = observe.probe_worker(
+                    poll_rt, target, baseline=None, lines=1,
+                )
+                pstate = str(poll_probe.get("state") or "")
+                if not poll_probe.get("probe_error") and pstate in ("exited", "missing"):
+                    if pstate == "missing":
+                        raise ValueError(f"worker {worker_name!r} terminal is missing; dispatch a new worker instead")
+                    raise ValueError(
+                        f"worker {worker_name!r} terminal is no longer live (exited); dispatch a new worker instead"
+                    )
+            else:
+                from baton_fleet_steward import hc_get_terminal
+                probe = hc_get_terminal(str(target.get("terminal") or ""))
+                if probe.get("ok"):
+                    info = probe.get("info") if isinstance(probe.get("info"), dict) else {}
+                    if str(info.get("state") or "live") != "live":
+                        raise ValueError(f"worker {worker_name!r} terminal is no longer live ({info.get('state') or 'finished'}); dispatch a new worker instead")
+                elif probe.get("missing"):
+                    raise ValueError(f"worker {worker_name!r} terminal is missing; dispatch a new worker instead")
             store = fs.SidecarStore(paths)
             state = store.load_state()
             queue = store.load_queue()
@@ -6005,6 +6879,7 @@ class FleetManager:
                     active_rnd["settled_at"] = now_utc()
                     active_rnd["updated_at"] = now_utc()
                     sw["last_delivery_unknown"] = False
+                    target["last_delivery_unknown"] = False
                     sw["delivery_phase"] = "superseded"
                     sw["phase"] = "idle"
                     sw.pop("pending_round", None)
@@ -6048,7 +6923,21 @@ class FleetManager:
             # Perform the actual mid-turn send outside the lock.
             from baton_fleet_steward import Steward, hc_bin
             st = Steward(paths, project, int(epoch or 0))
-            sres = st._send_round_attempt(terminal, message, if_idle=False)
+            steer_kwargs: Dict[str, Any] = {}
+            if is_poll_run:
+                # Probe with sidecar-authoritative worker flags and the active
+                # round's baseline so a prior round's done sentinel cannot mask
+                # a current blocked/error state (or reject a healthy steer).
+                steer_worker = copy.deepcopy(target)
+                if isinstance(state, dict) and state.get("workers"):
+                    fs.overlay_state_onto_manifest({"workers": [steer_worker]}, state)
+                steer_kwargs = {
+                    "worker": steer_worker, "poll": True, "backend": poll_rt,
+                    "baseline": (steer_round.get("baseline") or {}),
+                }
+            sres = st._send_round_attempt(
+                terminal, message, if_idle=False, **steer_kwargs,
+            )
             outcome = sres.get("outcome")
             with fs.run_lock(paths):
                 store = fs.SidecarStore(paths)
@@ -6092,7 +6981,7 @@ class FleetManager:
                 "delivered": delivered_flag if outcome in ("delivered",) else (None if outcome == "unknown" else False),
                 "settled": False, "timed_out": False,
                 "result": sres,
-                "run_id": rid, "backend": "hc", "worker": worker_name,
+                "run_id": rid, "backend": latest.get("backend") or "hc", "worker": worker_name,
                 "round": int(steer_round.get("round") or 0), "terminal": terminal,
                 "queue_id": None,
                 "message": ("steer delivered mid-turn; round requires confirmation (no auto ACK/settle/queue advance)"
@@ -6105,20 +6994,33 @@ class FleetManager:
         qrec = fs.read_json(paths.queue, {}) or {}
         # position is read after enqueue outside the lock; fall back to 1.
         position = 1
+        queue_paused_reason = None
         try:
             rec = (qrec.get("workers") or {}).get(worker_name) or {}
+            queue_paused_reason = rec.get("paused_reason")
             for idx, it in enumerate(rec.get("items") or [], 1):
                 if it.get("queue_id") == queued_item.get("queue_id"):
                     position = idx
                     break
         except Exception:
             pass
+        base_message = (
+            f"queued for {worker_name} (position {position}); queue paused ({queue_paused_reason}); "
+            "resolve or acknowledge the previous state before the steward can deliver"
+            if queue_paused_reason else
+            f"queued for {worker_name} (position {position}); steward will deliver when the worker is idle"
+        )
         response: Dict[str, Any] = {
             "ok": True, "accepted": True, "queued": True, "delivered": None, "settled": False,
-            "timed_out": False, "result": {"queue_id": queued_item["queue_id"], "position": position, "state": "queued"},
+            "timed_out": False, "result": {
+                "queue_id": queued_item["queue_id"], "position": position, "state": "queued",
+                **({"paused_reason": queue_paused_reason} if queue_paused_reason else {}),
+            },
             "run_id": rid, "backend": manifest.get("backend") or "hc", "worker": worker_name,
             "round": None, "terminal": terminal, "queue_id": queued_item["queue_id"],
-            "message": f"queued for {worker_name} (position {position}); steward will deliver when the worker is idle",
+            "paused_reason": queue_paused_reason,
+            "queue_paused_reason": queue_paused_reason,
+            "message": base_message,
         }
         if wait_turn:
             waited = self._wait_v2_queue_item(paths, worker_name, str(queued_item["queue_id"]), float(timeout))
@@ -6130,7 +7032,11 @@ class FleetManager:
             response["settled"] = waited.get("settled", False)
             response["ok"] = bool(waited.get("ok"))
             if waited.get("timed_out"):
-                response["message"] = "timed out waiting for queued round to settle; delivery may still be pending or running"
+                response["message"] = (
+                    f"timed out waiting for queued round to settle; queue paused ({queue_paused_reason})"
+                    if queue_paused_reason else
+                    "timed out waiting for queued round to settle; delivery may still be pending or running"
+                )
             elif waited.get("settled"):
                 response["message"] = "queued round settled"
             else:
@@ -6205,10 +7111,16 @@ class FleetManager:
         sup = manifest.get("supervision") if isinstance(manifest.get("supervision"), dict) else None
         if not sup:
             eligibility = fs.resolve_supervision_eligibility(manifest)
+            caps = fs.event_capabilities(False, False)
+            extra: Dict[str, Any] = {}
+            if eligibility.get("observation_mode") == "poll":
+                caps = fs.poll_capabilities(manifest.get("backend"))
+                extra = {"observation_mode": "poll", "backend": str(manifest.get("backend") or "")}
             sup = fs.make_supervision(
                 "unsupported",
                 eligibility.get("reason") if not eligibility.get("eligible") else "legacy_manifest",
-                capabilities=fs.event_capabilities(False, False),
+                capabilities=caps,
+                extra=extra,
             )
             if eligibility.get("eligible"):
                 sup["mode"] = "unsupported"
@@ -6282,6 +7194,23 @@ class FleetManager:
                 last_obs = active_rnd.get("last_observation") or {}
                 live_status = last_obs.get("live_status")
                 working = bool(last_obs.get("working"))
+            remote_round = bool(
+                (active_rnd or {}).get("report_remote_unreachable")
+                or (latest_any or {}).get("report_remote_unreachable")
+                or w.get("report_remote_unreachable")
+                or manifest.get("machine")
+            )
+            report_writable_view = bool(
+                w.get("report_writable", (active_rnd or {}).get("report_writable") if active_rnd else True)
+            ) and not remote_round
+            completion_policy_view = (
+                (active_rnd or {}).get("completion_evidence_policy")
+                or (latest_any or {}).get("completion_evidence_policy")
+                or w.get("completion_evidence_policy")
+                or fs.completion_evidence_policy_for(
+                    report_writable_view, report_remote_unreachable=remote_round
+                )
+            )
             workers.append({
                 "name": name,
                 "agent": w.get("agent"),
@@ -6290,7 +7219,9 @@ class FleetManager:
                 "attach_cmd": w.get("attach_cmd") or (f"hc attach {shlex.quote(str(w.get('terminal')))}" if w.get("terminal") else ""),
                 "cwd": w.get("cwd") or w.get("sandbox"),
                 "report_path": w.get("report_path"),
-                "report_writable": w.get("report_writable", (active_rnd or {}).get("report_writable") if active_rnd else None),
+                "report_writable": report_writable_view,
+                "report_remote_unreachable": remote_round,
+                "completion_evidence_policy": completion_policy_view,
                 "status": w.get("status") or "running",
                 "phase": sw.get("phase") or ("stopped" if w.get("status") == "stopped" else None),
                 "round": sw.get("accepted_round") or sw.get("round") or w.get("round"),
@@ -6321,18 +7252,8 @@ class FleetManager:
                 "latest_evidence_grade": latest_any.get("evidence_grade") if latest_any else None,
                 "settled": bool(((settlement.get("workers") or {}).get(name) or {}).get("all_settled", False)) if settlement else None,
             })
-        controller = fs.read_controller(paths)
-        controller_view = None
-        if isinstance(controller, dict):
-            lease = controller.get("lease") or {}
-            controller_view = {
-                "coordinator_terminal": controller.get("coordinator_terminal"),
-                "attached_at": controller.get("attached_at"),
-                "lease_fresh": fs.controller_lease_fresh(controller),
-                "lease_expires_at": lease.get("expires_at"),
-                "adopted_from": controller.get("adopted_from"),
-                "state": controller.get("state"),
-            }
+        binding = self._v2_controller_view(paths, manifest)
+        controller_view = binding["controller"]
         return {
             "run_id": rid,
             "backend": manifest.get("backend"),
@@ -6350,9 +7271,21 @@ class FleetManager:
                 "final_evidence": manifest.get("final_evidence"),
                 "close_grace": manifest.get("close_grace"),
                 "warm_lifetime": manifest.get("warm_lifetime"),
+                "dormant_warm": bool(manifest.get("dormant_warm")),
+                "dormant_since": manifest.get("dormant_since"),
             },
             "supervision": self._status_supervision(paths, manifest),
             "controller": controller_view,
+            "warm_lifetime": manifest.get("warm_lifetime"),
+            "dormant_warm": bool(manifest.get("dormant_warm")),
+            "dormant_since": manifest.get("dormant_since"),
+            "orphan": binding["orphan"],
+            "orphan_workers": binding["orphan_workers"],
+            "orphan_worker_count": binding["orphan_worker_count"],
+            "orphan_since": binding["orphan_since"],
+            "orphan_age_seconds": binding["orphan_age_seconds"],
+            "live_workers": binding["live_workers"],
+            "live_worker_count": binding["live_worker_count"],
             "queue_paused_any": any((queue.get("workers") or {}).get(n, {}).get("paused_reason") for n in (queue.get("workers") or {})),
             "settlement": settlement or {"run_id": rid, "workers": {}, "all_settled": None},
             "workers": workers,
@@ -6380,6 +7313,18 @@ class FleetManager:
         for r in sorted(rounds, key=lambda x: (str(x.get("worker") or ""), int(x.get("round") or 0))):
             if worker and r.get("worker") != worker:
                 continue
+            rw = bool(r.get("report_writable", True)) and not bool(r.get("report_remote_unreachable"))
+            rr = bool(r.get("report_remote_unreachable"))
+            prov = r.get("provenance") if isinstance(r.get("provenance"), dict) else None
+            diag = r.get("diagnostic_screen") if isinstance(r.get("diagnostic_screen"), dict) else None
+            capture_paths: List[str] = []
+            for cand in (
+                (prov or {}).get("source_path"),
+                (diag or {}).get("path"),
+                (diag or {}).get("source_path"),
+            ):
+                if cand and str(cand) not in capture_paths:
+                    capture_paths.append(str(cand))
             out_rounds.append({
                 "worker": r.get("worker"),
                 "round": r.get("round"),
@@ -6390,9 +7335,15 @@ class FleetManager:
                 "evidence_label": fe.evidence_grade_label(r.get("evidence_grade") or "none"),
                 "binding": r.get("binding"),
                 "binding_used": r.get("binding_used"),
-                "report_writable": bool(r.get("report_writable", True)),
+                "report_writable": rw,
                 "report_absent": bool(r.get("report_absent")),
-                "report_remote_unreachable": bool(r.get("report_remote_unreachable")),
+                "report_remote_unreachable": rr,
+                "completion_evidence_policy": (
+                    r.get("completion_evidence_policy")
+                    or fs.completion_evidence_policy_for(rw, report_remote_unreachable=rr)
+                ),
+                "capture_paths": capture_paths,
+                "diagnostic_screen": diag,
                 "report_digest": r.get("report_digest"),
                 "canonical_sha256": r.get("canonical_sha256"),
                 "delivery_confirmed_by": r.get("delivery_confirmed_by"),
@@ -6411,6 +7362,16 @@ class FleetManager:
                 warnings.append(
                     f"worker={r['worker']} round={r['round']}: report source is final_message (transcript_final); "
                     "report file is absent/unwritable"
+                )
+            if r["evidence_grade"] == "screen_final":
+                warnings.append(
+                    f"worker={r['worker']} round={r['round']}: report source is final_message (grade=screen_final); "
+                    "no report file; terminal screen capture is degraded evidence"
+                )
+            if r["report_remote_unreachable"] and r["evidence_grade"] == "none":
+                warnings.append(
+                    f"worker={r['worker']} round={r['round']}: remote report unreachable; no final evidence captured "
+                    f"(policy={r['completion_evidence_policy']})"
                 )
             if r["report_absent"] and r["report_writable"]:
                 warnings.append(f"worker={r['worker']} round={r['round']}: report is writable but absent")
@@ -6526,7 +7487,12 @@ class FleetManager:
             manifest = fs.read_json(paths.manifest, None) or manifest0
             store = fs.SidecarStore(paths)
             queue = store.load_queue()
+            had_rec = bool((queue.get("workers") or {}).get(worker))
             removed = fs.clear_queue(queue, worker)
+            if had_rec:
+                # An explicit queue clear discards any stale pause/detail so an
+                # empty queue is not shown as still paused.
+                fs.set_queue_paused(queue, worker, None)
             rounds = store.list_rounds()
             settlement = fs.rebuild_settlement(manifest, rounds, queue)
             store.commit_locked(
@@ -6536,7 +7502,8 @@ class FleetManager:
             )
         self._touch_controller(paths, manifest)
         return {"run_id": rid, "worker": worker, "cleared": len(removed),
-                "removed": removed, "queue_pending": fs.queue_pending_count(queue, worker)}
+                "removed": removed, "queue_pending": fs.queue_pending_count(queue, worker),
+                "paused_reason": None, "queue_paused_reason": None}
 
     def inbox_view(self, project: pathlib.Path, run_id: Optional[str] = None, *, all_episodes: bool = False) -> Dict[str, Any]:
         project, is_git = self._resolve_workspace(project)
@@ -6565,13 +7532,40 @@ class FleetManager:
         paths = self._run_paths(project, rid, is_git)
         inbox = fs.SidecarStore(paths).load_inbox()
         text = fn.digest_text(inbox, limit=20)
-        return {
+        binding: Optional[Dict[str, Any]] = None
+        if self._is_stewarded(manifest):
+            view = self._v2_controller_view(paths, manifest)
+            binding = {
+                "attached": view.get("attached"),
+                "controller": view.get("controller"),
+                "orphan": view.get("orphan"),
+                "orphan_worker_count": view.get("orphan_worker_count"),
+                "orphan_age_seconds": view.get("orphan_age_seconds"),
+                "dormant_warm": view.get("dormant_warm"),
+                "dormant_since": view.get("dormant_since"),
+            }
+            if view.get("orphan"):
+                age = view.get("orphan_age_seconds")
+                age_txt = f" for {age}s" if age is not None else ""
+                text += (
+                    f"ORPHAN: {view.get('orphan_worker_count')} live worker(s){age_txt} with no attached coordinator; "
+                    f"run `baton fleet adopt {rid}` from the new agent session to resume.\n"
+                )
+            elif view.get("dormant_warm"):
+                text += (
+                    f"dormant_warm since {view.get('dormant_since') or '-'}: workers retained; "
+                    f"run `baton fleet adopt {rid}` to continue.\n"
+                )
+        out = {
             "run_id": rid,
             "digest": text,
             "open_episodes": [ep for ep in inbox.get("episodes") or [] if ep.get("state") == "open"],
             "attempts": inbox.get("attempts") or [],
             "supervision": self._status_supervision(paths, manifest),
         }
+        if binding is not None:
+            out.update(binding)
+        return out
 
     def supervise(
         self,
@@ -6611,7 +7605,7 @@ class FleetManager:
         project, is_git = self._resolve_workspace(project)
         manifest = self.load_manifest(project, run_id, is_git=is_git)
         if not self._is_stewarded(manifest):
-            raise ValueError("fleet watch requires a supervised warm-round run (local hc coordinator)")
+            raise ValueError("fleet watch requires a supervised warm-round run (local hc or poll-observed tmux/pty)")
         res = self.wait_v2(project, is_git, manifest, any_worker=any_worker, timeout=timeout, ensure=False)
         res["read_only"] = True
         return res
@@ -6636,6 +7630,14 @@ class FleetManager:
             live_status = (last_obs.get("live_status") if active_rnd else None) or sw.get("phase") or ("stopped" if w.get("status") == "stopped" else "unknown")
             working = bool(last_obs.get("working")) if active_rnd else False
             report_path = w.get("report_path")
+            remote_worker = bool(
+                manifest.get("machine")
+                or w.get("report_remote_unreachable")
+                or any(bool(r.get("report_remote_unreachable")) for r in wrounds)
+            )
+            report_exists_v = False if remote_worker else (
+                pathlib.Path(str(report_path)).is_file() if report_path else False
+            )
             entry = {
                 "name": name, "agent": w.get("agent"), "mode": w.get("mode"),
                 "terminal": w.get("terminal"),
@@ -6644,8 +7646,22 @@ class FleetManager:
                 "hc_state": live_status,
                 "live_status": live_status, "turn": last_obs.get("turn") or sw.get("turn") or 0,
                 "working": working, "settled": worker_settled,
-                "report_exists": pathlib.Path(str(report_path)).is_file() if report_path else False,
+                "observation_mode": last_obs.get("observation_mode") or (
+                    "poll" if fs.is_poll_manifest(manifest) else "events"
+                ),
+                "prompt_ready": last_obs.get("prompt_ready"),
+                "screen_tail": str(last_obs.get("screen_tail") or ""),
+                "report_exists": report_exists_v,
                 "report_path": report_path,
+                "report_remote_unreachable": remote_worker,
+                "report_source": (
+                    "remote_report_unreachable" if remote_worker
+                    else ("report_file" if report_exists_v else None)
+                ),
+                "report_warning": (
+                    f"no report file; remote report unreachable (grade={(latest or {}).get('evidence_grade') or 'none'})"
+                    if remote_worker else None
+                ),
                 "delivery_failed": bool(sw.get("last_delivery_unknown")),
                 "round": sw.get("accepted_round") or sw.get("round"),
                 "active_round": active_rnd.get("round") if active_rnd else None,
@@ -6658,11 +7674,17 @@ class FleetManager:
             }
             workers_out.append(entry)
             if not worker_settled or latest and latest.get("state") in ("needs_confirmation", "attention", "unconfirmed", "failed") or pending_q:
+                att_status = (latest.get("state") if latest else live_status) or live_status
+                if active_rnd and (last_obs.get("blocked_or_error") or last_obs.get("trust_dialog")):
+                    if last_obs.get("trust_dialog"):
+                        att_status = "trust_dialog"
+                    else:
+                        att_status = last_obs.get("live_status") if last_obs.get("live_status") in ("blocked", "error") else "blocked"
                 attention.append({
                     "name": name, "terminal": w.get("terminal"), "attach_cmd": entry["attach_cmd"],
-                    "status": (latest.get("state") if latest else live_status) or live_status,
+                    "status": att_status,
                     "delivery_failed": entry["delivery_failed"],
-                    "screen_tail": "",
+                    "screen_tail": str(last_obs.get("screen_tail") or ""),
                 })
         return workers_out, attention
 
@@ -6688,6 +7710,7 @@ class FleetManager:
             if r.get("state") not in fs.TERMINAL_ROUND_STATES:
                 target_rounds.add((str(r.get("worker") or ""), int(r.get("round") or 0), str(r.get("delivery_id") or "")))
         target_queue = {str(it.get("queue_id")): str(worker) for worker, rec in (queue0.get("workers") or {}).items()
+                        if rec.get("paused_reason") != "paused_coordinator_lost"
                         for it in rec.get("items") or [] if it.get("state") == "queued"}
         queue_map: Dict[str, Tuple[str, int, str]] = {}
         initial_workers = {str(w.get("name") or "") for w in manifest.get("workers", [])}
@@ -6718,6 +7741,8 @@ class FleetManager:
                     return _round_done(queue_map[qid])
                 # check whether it is still queued anywhere
                 for w, rec in (queue.get("workers") or {}).items():
+                    if rec.get("paused_reason") == "paused_coordinator_lost":
+                        continue
                     if any(it.get("queue_id") == qid and it.get("state") == "queued" for it in rec.get("items") or []):
                         return False
                 return True
@@ -6762,6 +7787,8 @@ class FleetManager:
                 "fleet_schema": current_manifest.get("fleet_schema"),
                 "round_protocol": current_manifest.get("round_protocol"),
                 "settle_protocol": current_manifest.get("settle_protocol"),
+                "warm_lifetime": current_manifest.get("warm_lifetime"),
+                "dormant_warm": bool(current_manifest.get("dormant_warm")),
             },
         }
 
@@ -6849,18 +7876,58 @@ class FleetManager:
         manifest: Dict[str, Any],
         *,
         backend: Optional[FleetBackend] = None,
+        poll_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         rt = backend or self._backend_for_manifest(manifest)
+        poll_mode = fs.is_poll_manifest(manifest)
         out: List[Dict[str, Any]] = []
         for w in manifest.get("workers", []):
+            probe_screen = ""
+            remote_flag = _worker_remote_unreachable(manifest, w)
             if w.get("status") == "stopped":
                 insp = {
                     "state": "stopped", "live_status": "stopped", "turn": int(w.get("boot_turn") or 0),
-                    "working": False, "settled": True, "report_exists": pathlib.Path(w["report_path"]).is_file(),
+                    "working": False, "settled": True,
+                    "report_exists": False if remote_flag else pathlib.Path(w["report_path"]).is_file(),
                     "delivery_failed": False,
                 }
+            elif poll_mode:
+                # Poll workers have no hc terminal and no manifest-level done
+                # baseline; probe with the latest sidecar round baseline so a
+                # previous round's done sentinel is not treated as fresh while
+                # a follow-up round is reserved/delivered/running.
+                base = (poll_baselines or {}).get(str(w["name"]))
+                probe = observe.probe_worker(
+                    rt, w, baseline=base, lines=observe.POLL_SCREEN_TAIL_LINES,
+                )
+                probe_screen = str(probe.get("screen") or "")
+                state = str(probe.get("state") or "unknown")
+                live_status_p = "unknown" if probe.get("probe_error") else str(probe.get("live_status") or "unknown")
+                working_p = bool(probe.get("working"))
+                insp = {
+                    "state": state,
+                    "live_status": live_status_p,
+                    "turn": int(probe.get("turn") or 0),
+                    "working": working_p,
+                    "settled": bool(
+                        state in ("exited", "missing")
+                        or (not working_p and live_status_p in ("done", "blocked", "error"))
+                    ),
+                    "report_exists": False if remote_flag else pathlib.Path(w["report_path"]).is_file(),
+                    "delivery_failed": False,
+                }
+                if w.get("last_delivery_unknown"):
+                    insp = dict(insp, settled=False, delivery_failed=True, live_status="delivery_unknown")
             else:
-                insp = rt.inspect_worker(w)
+                inspect_w = w
+                if remote_flag:
+                    # Never stat/read the remote report path locally.
+                    inspect_w = dict(w)
+                    inspect_w["report_path"] = ""
+                    inspect_w["boot_report_mtime_ns"] = None
+                insp = rt.inspect_worker(inspect_w)
+                if remote_flag:
+                    insp = dict(insp, report_exists=False)
                 if w.get("last_delivery_unknown"):
                     insp = dict(insp, settled=False, delivery_failed=True, live_status="delivery_unknown")
             live_status = insp["live_status"]
@@ -6889,11 +7956,20 @@ class FleetManager:
                 "working": insp["working"],
                 "settled": insp["settled"],
                 "report_exists": insp["report_exists"],
+                "report_remote_unreachable": remote_flag,
                 "report_path": w["report_path"],
                 "delivery_failed": delivery_failed,
             }
             if live_status in ("blocked", "error") or delivery_failed:
-                screen = rt.read_screen(w, lines=15)
+                if poll_mode:
+                    screen = probe_screen
+                    if not screen:
+                        try:
+                            screen = rt.read_screen(w, lines=15)
+                        except Exception:
+                            screen = ""
+                else:
+                    screen = rt.read_screen(w, lines=15)
                 entry["screen_tail"] = "\n".join(screen.splitlines()[-15:])
             out.append(entry)
         return out
@@ -7057,8 +8133,28 @@ class FleetManager:
         merged = copy.deepcopy(manifest)
         fs.overlay_state_onto_manifest(merged, state)
         rt = self._backend_for_manifest(merged)
+        poll_baselines: Dict[str, Dict[str, Any]] = {}
+        if fs.is_poll_manifest(merged):
+            best_round: Dict[str, int] = {}
+            for r in rounds:
+                wname = str(r.get("worker") or "")
+                if not wname:
+                    continue
+                try:
+                    rn = int(r.get("round") or 0)
+                except (TypeError, ValueError):
+                    rn = 0
+                if rn < best_round.get(wname, -1):
+                    continue
+                base = r.get("baseline")
+                if isinstance(base, dict) and "done_mtime_ns" in base:
+                    best_round[wname] = rn
+                    poll_baselines[wname] = dict(base)
         try:
-            live_map = {w["name"]: w for w in self._inspect_workers_live(merged, backend=rt)}
+            live_map = {w["name"]: w for w in self._inspect_workers_live(
+                merged, backend=rt,
+                poll_baselines=(poll_baselines or None),
+            )}
         except Exception:
             live_map = {}
         pre_snapshot = merged.get("pre_snapshot")
@@ -7101,7 +8197,13 @@ class FleetManager:
             chosen = settled[-1] if settled else None
             active_rnd = active[-1] if active else None
             rpath = pathlib.Path(str(w.get("report_path") or ""))
-            report_file_exists = rpath.is_file()
+            remote_worker = bool(
+                manifest.get("machine")
+                or w.get("report_remote_unreachable")
+                or (active_rnd or {}).get("report_remote_unreachable")
+                or any(bool(r.get("report_remote_unreachable")) for r in wrounds)
+            )
+            report_file_exists = False if remote_worker else rpath.is_file()
             raw_report = ""
             source = "report_file"
             evidence_grade = "none"
@@ -7123,25 +8225,33 @@ class FleetManager:
                             end = raw_report.find("\n---\n", 4)
                             if end != -1:
                                 raw_report = raw_report[end + len("\n---\n"):].lstrip("\n")
-                    elif report_file_exists:
+                    elif (not remote_worker) and report_file_exists:
                         raw_report = rpath.read_text(encoding="utf-8", errors="replace")
                         source = "report_file"
-                    warning = "report_source: final_message (report file is absent or structurally unwritable)"
+                    warning = "no report file; captured final message (grade=transcript_final; source=final_message; report file is absent or structurally unwritable)"
                 elif evidence_grade == "screen_final":
                     spath = paths.round_file(name, rn, did, ".screen.txt")
                     source = "screen_final"
                     if spath.is_file():
                         raw_report = spath.read_text(encoding="utf-8", errors="replace")
-                    warning = "report_source: screen_final (degraded evidence; requires explicit confirmation)"
+                        # Strip the provenance frontmatter for display while keeping it in the archive.
+                        if raw_report.startswith("---\n"):
+                            end = raw_report.find("\n---\n", 4)
+                            if end != -1:
+                                raw_report = raw_report[end + len("\n---\n"):].lstrip("\n")
+                    warning = "no report file; captured final message (grade=screen_final; source=screen_final; degraded evidence; requires explicit confirmation)"
                 else:
                     apath = paths.round_file(name, rn, did, ".report.md")
                     source = "report_file"
                     if apath.is_file():
                         raw_report = apath.read_text(encoding="utf-8", errors="replace")
-                    elif report_file_exists:
+                    elif (not remote_worker) and report_file_exists:
                         raw_report = rpath.read_text(encoding="utf-8", errors="replace")
             else:
-                if report_file_exists:
+                if remote_worker:
+                    source = "remote_report_unreachable"
+                    raw_report = ""
+                elif report_file_exists:
                     raw_report = rpath.read_text(encoding="utf-8", errors="replace")
                     if active_rnd is not None:
                         base_sha = str((active_rnd.get("report") or {}).get("baseline_sha256") or "")
@@ -7164,13 +8274,47 @@ class FleetManager:
                         except Exception:
                             raw_report = ""
                 evidence_grade = str((chosen or active_rnd or (wrounds[-1] if wrounds else {})).get("evidence_grade") or "none")
+                if remote_worker:
+                    warning = f"no report file; remote report unreachable (grade={evidence_grade})"
+            diag_src = None
+            latest_any_rnd = wrounds[-1] if wrounds else None
+            for cand_rnd in (chosen, active_rnd, latest_any_rnd):
+                if isinstance(cand_rnd, dict) and isinstance(cand_rnd.get("diagnostic_screen"), dict):
+                    diag_src = cand_rnd.get("diagnostic_screen")
+                    break
+            diagnostic_screen_meta: Dict[str, Any] = {}
+            if isinstance(diag_src, dict):
+                for dk in ("available", "path", "source_path", "sha256", "bytes", "complete",
+                           "how", "lines", "truncated", "captured_at", "reason",
+                           "diagnostic_only", "degraded", "redacted", "error"):
+                    if dk in diag_src:
+                        diagnostic_screen_meta[dk] = diag_src[dk]
+            policy_rnd = chosen or active_rnd or (wrounds[-1] if wrounds else {})
+            report_remote_unreachable = bool(
+                remote_worker or (policy_rnd or {}).get("report_remote_unreachable")
+            )
+            rw = bool((policy_rnd or {}).get("report_writable", w.get("report_writable", True))) and not report_remote_unreachable
+            completion_policy = str(
+                (policy_rnd or {}).get("completion_evidence_policy")
+                or w.get("completion_evidence_policy")
+                or fs.completion_evidence_policy_for(rw, report_remote_unreachable=report_remote_unreachable)
+            )
+            capture_paths: List[str] = []
+            for cand in (
+                (provenance or {}).get("source_path") if isinstance(provenance, dict) else None,
+                diagnostic_screen_meta.get("path"),
+                diagnostic_screen_meta.get("source_path"),
+            ):
+                if cand and str(cand) not in capture_paths:
+                    capture_paths.append(str(cand))
+            ref_path = capture_paths[0] if capture_paths else str(rpath)
             display_text = fs_settle_strip(raw_report) if raw_report else ""
             want_full = (full_worker in ("*", "all", name))
             if want_full or len(display_text) <= SUMMARY_CHAR_CAP:
                 excerpt = display_text
                 truncated = False
             else:
-                excerpt = display_text[:SUMMARY_CHAR_CAP].rstrip() + f"\n... [truncated {len(display_text) - SUMMARY_CHAR_CAP} chars; full report at {rpath}]"
+                excerpt = display_text[:SUMMARY_CHAR_CAP].rstrip() + f"\n... [truncated {len(display_text) - SUMMARY_CHAR_CAP} chars; full report at {ref_path}]"
                 truncated = True
             delivery_failed = bool(sw.get("last_delivery_unknown") or w.get("last_delivery_unknown")
                                    or (active_rnd is not None and active_rnd.get("state") == "delivery_unknown"))
@@ -7223,7 +8367,12 @@ class FleetManager:
                 "active_state": active_rnd.get("state") if active_rnd else None,
                 "queue_pending": fs.queue_pending_count(store.load_queue(), name),
                 "report_exists": report_file_exists,
-                "report_fresh": (not report_stale) and bool(chosen is not None or not delivery_failed),
+                "report_fresh": False if report_remote_unreachable else ((not report_stale) and bool(chosen is not None or not delivery_failed)),
+                "report_writable": rw,
+                "report_remote_unreachable": report_remote_unreachable,
+                "completion_evidence_policy": completion_policy,
+                "diagnostic_screen": diagnostic_screen_meta,
+                "capture_paths": capture_paths,
                 "stale_report": report_stale,
                 "report_path": str(rpath),
                 "truncated": truncated,
@@ -7304,24 +8453,32 @@ class FleetManager:
             name = w["name"]
             live = live_map.get(name, {})
             rpath = pathlib.Path(w["report_path"])
-            report_exists, report_fresh, _ = _report_fresh(w)
-            stale_report = report_exists and not report_fresh
-            worker_round = int(w.get("round") or 1)
-            raw_report = ""
-            source = "report_file"
-            if report_exists:
-                raw_report = rpath.read_text(encoding="utf-8", errors="replace").strip()
+            remote_worker = _worker_remote_unreachable(manifest, w)
+            if remote_worker:
+                # Degraded remote v2 run: the report lives on the remote machine.
+                # Never read a stale local file or fall back to a 60-line screen.
+                report_exists, report_fresh, stale_report = False, False, False
+                raw_report = ""
+                source = "remote_report_unreachable"
             else:
-                # Preserve partial evidence even after explicit stop removes a terminal.
-                stop_screen = pathlib.Path(w["stop_screen_path"]) if w.get("stop_screen_path") else None
-                if w.get("status") == "stopped" and stop_screen and stop_screen.is_file():
-                    source = "stopped_terminal_snapshot"
-                    raw_report = stop_screen.read_text(encoding="utf-8", errors="replace").strip()
-                elif w.get("status") == "stopped":
-                    source = "terminal_screen_fallback"
+                report_exists, report_fresh, _ = _report_fresh(w)
+                stale_report = report_exists and not report_fresh
+                raw_report = ""
+                source = "report_file"
+                if report_exists:
+                    raw_report = rpath.read_text(encoding="utf-8", errors="replace").strip()
                 else:
-                    source = "terminal_screen_fallback"
-                    raw_report = rt.read_screen(w, lines=60).strip()
+                    # Preserve partial evidence even after explicit stop removes a terminal.
+                    stop_screen = pathlib.Path(w["stop_screen_path"]) if w.get("stop_screen_path") else None
+                    if w.get("status") == "stopped" and stop_screen and stop_screen.is_file():
+                        source = "stopped_terminal_snapshot"
+                        raw_report = stop_screen.read_text(encoding="utf-8", errors="replace").strip()
+                    elif w.get("status") == "stopped":
+                        source = "terminal_screen_fallback"
+                    else:
+                        source = "terminal_screen_fallback"
+                        raw_report = rt.read_screen(w, lines=60).strip()
+            worker_round = int(w.get("round") or 1)
 
             want_full = (full_worker in ("*", "all", name))
             if want_full or len(raw_report) <= SUMMARY_CHAR_CAP:
@@ -7334,6 +8491,10 @@ class FleetManager:
                 excerpt = f"[UNVERIFIED: delivery unknown; inspect before retrying]\n{excerpt}"
             elif stale_report:
                 excerpt = f"[STALE: report predates round {worker_round}; not a current-round result]\n{excerpt}"
+            remote_warning = None
+            if remote_worker:
+                remote_warning = "no report file; remote report unreachable (grade=none)"
+                excerpt = f"[{remote_warning}]\n{excerpt}" if excerpt else f"[{remote_warning}]"
 
             diff_stat = ""
             full_patch = None
@@ -7343,7 +8504,7 @@ class FleetManager:
                 if diff_worker in ("*", "all", name):
                     full_patch = self._sandbox_diff(sbox, w["baseline_sha"], stat_only=False)
 
-            collected_workers.append({
+            entry: Dict[str, Any] = {
                 "name": name,
                 "agent": w["agent"],
                 "mode": w["mode"],
@@ -7367,7 +8528,18 @@ class FleetManager:
                 "summary": excerpt,
                 "diff_stat": diff_stat,
                 "patch": full_patch,
-            })
+            }
+            if remote_worker:
+                entry.update({
+                    "report_source": "remote_report_unreachable",
+                    "report_warning": remote_warning,
+                    "report_remote_unreachable": True,
+                    "report_writable": False,
+                    "completion_evidence_policy": (
+                        w.get("completion_evidence_policy") or "report_or_final"
+                    ),
+                })
+            collected_workers.append(entry)
 
         guidance = str(manifest.get("scene_after") or DEFAULT_COLLECT_GUIDANCE)
         return {
@@ -7428,6 +8600,8 @@ class FleetManager:
             except OSError:
                 tail_text = ""
         view: Dict[str, Any] = dict(entry)
+        show_paths = self._run_paths(project, str(manifest["run_id"]), is_git)
+        binding = self._v2_controller_view(show_paths, manifest)
         view.update({
             "run_id": collected["run_id"],
             "backend": collected["backend"],
@@ -7441,9 +8615,15 @@ class FleetManager:
             "diff_stat": entry.get("diff_stat", ""),
             "patch": entry.get("patch") if diff else None,
             "ro_workspace_clean": collected.get("ro_workspace_clean"),
-            "supervision": self._status_supervision(
-                self._run_paths(project, str(manifest["run_id"]), is_git), manifest
-            ),
+            "supervision": self._status_supervision(show_paths, manifest),
+            "warm_lifetime": manifest.get("warm_lifetime"),
+            "dormant_warm": bool(manifest.get("dormant_warm")),
+            "controller": binding["controller"],
+            "orphan": binding["orphan"],
+            "orphan_worker_count": binding["orphan_worker_count"],
+            "orphan_age_seconds": binding["orphan_age_seconds"],
+            "live_workers": binding["live_workers"],
+            "live_worker_count": binding["live_worker_count"],
         })
         if log_tail is not None:
             view["log_tail"] = tail_text
@@ -7474,9 +8654,9 @@ class FleetManager:
                 force=force, steer=steer, require_supervision=require_supervision,
             )
         if steer:
-            raise ValueError("--steer requires a supervised warm-round run (local hc coordinator)")
+            raise ValueError("--steer requires a supervised warm-round run (local hc or poll-observed tmux/pty)")
         if require_supervision:
-            raise ValueError("--require-supervision requires a supervised warm-round run (local hc coordinator)")
+            raise ValueError("--require-supervision requires a supervised warm-round run (local hc or poll-observed tmux/pty)")
         with self._run_transaction(project, run_id, is_git) as manifest:
             rt = self._backend_for_manifest(manifest)
             target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
@@ -7663,7 +8843,7 @@ class FleetManager:
                         audit.append({"event": "fleet_round_session_closed", "worker": worker_name,
                                       "round": r.get("round"), "delivery_id": r.get("delivery_id"),
                                       "reason": "worker_stopped"})
-                if mark_queue_items_session_closed(queue, worker_name):
+                if fs.mark_queue_items_session_closed(queue, worker_name):
                     audit.append({"event": "fleet_queue_session_closed", "worker": worker_name})
                 sw.update({
                     "status": "stopped", "stopped_at": target["stopped_at"],
@@ -7788,7 +8968,18 @@ class FleetManager:
             rnd = max(rounds, key=lambda r: int(r.get("round") or 0))
             rn = int(rnd.get("round") or 0)
             did = str(rnd.get("delivery_id") or "")
+            remote_round = bool(rnd.get("report_remote_unreachable") or manifest.get("machine"))
             if rnd.get("state") in ("settled", "settled_on_close"):
+                # A settled round can never still have an unresolved delivery;
+                # clear any stale raw-manifest projection so downstream gates
+                # and poll probes stop treating this worker as delivery-unknown.
+                if target.get("last_delivery_unknown") or sw.get("last_delivery_unknown"):
+                    target["last_delivery_unknown"] = False
+                    sw["last_delivery_unknown"] = False
+                    store.commit_locked(
+                        manifest, state=state,
+                        expected_epoch=(fs.read_control(paths) or {}).get("epoch"),
+                    )
                 return {
                     "run_id": rid, "worker": worker_name, "terminal": target.get("terminal"),
                     "acknowledged": False, "already_acknowledged": True,
@@ -7808,7 +8999,10 @@ class FleetManager:
             if rnd.get("natural_completion_observed"):
                 evidence.append("natural_completion_observed")
             report_path = pathlib.Path(str((rnd.get("report") or {}).get("path") or target.get("report_path") or ""))
-            fresh = fe.read_report(report_path) if str(report_path) else {"exists": False, "non_empty": False, "text": None}
+            if remote_round:
+                fresh = {"exists": False, "non_empty": False, "text": None}
+            else:
+                fresh = fe.read_report(report_path) if str(report_path) else {"exists": False, "non_empty": False, "text": None}
             base_sha = (rnd.get("report") or {}).get("baseline_sha256")
             base_exists = bool((rnd.get("report") or {}).get("baseline_exists"))
             if fresh.get("exists") and fresh.get("non_empty"):
@@ -7857,6 +9051,17 @@ class FleetManager:
                 sw["pending_round"] = None
                 sw.pop("pending_round", None)
                 resumed = True
+            resolved_attention = False
+            if rnd.get("state") == "attention":
+                # Explicit coordinator acknowledgement resolves a terminal
+                # advisory/Tier-1 attention round and releases the queue pause.
+                rnd["attention_resolved"] = True
+                rnd["attention_resolved_at"] = now_utc()
+                rnd["attention_resolved_by"] = f"fleet acknowledge ({tool})"
+                sw["phase"] = "idle"
+                sw["delivery_phase"] = "attention_resolved"
+                sw.pop("pending_round", None)
+                resolved_attention = True
             rnd["delivery_acknowledged"] = True
             rnd["delivery_resolution"] = "manual_ack"
             rnd["ack"] = ack
@@ -7882,6 +9087,14 @@ class FleetManager:
                 "delivery_id": did, "automatic": False, "actor": "fleet acknowledge",
                 "resolution": "manual_ack", "evidence": list(evidence), "reason": reason,
             }]
+            if resolved_attention:
+                qrec_ack = (queue.get("workers") or {}).get(worker_name)
+                if qrec_ack and qrec_ack.get("paused_reason") == "paused_attention":
+                    fs.set_queue_paused(queue, worker_name, None)
+                audit.append({
+                    "event": "fleet_attention_resolved", "worker": worker_name, "round": rn,
+                    "delivery_id": did, "actor": "fleet acknowledge", "reason": reason,
+                })
             settled_now = False
             if rnd.get("state") == "delivered" and lo:
                 # If the canonical settlement predicate is already satisfied in
@@ -7889,11 +9102,19 @@ class FleetManager:
                 try:
                     from baton_fleet_settle import evaluate_round_settlement
                     from baton_fleet_steward import quiet_seconds as _steward_quiet_seconds
-                    report_writable = bool(rnd.get("report_writable", True))
+                    report_writable = bool(rnd.get("report_writable", True)) and not remote_round
                     binding = str(rnd.get("binding") or "report_token")
                     final_ev = str(manifest.get("final_evidence") or rnd.get("final_evidence") or "auto")
+                    completion_policy = str(
+                        rnd.get("completion_evidence_policy")
+                        or fs.completion_evidence_policy_for(
+                            report_writable, report_remote_unreachable=remote_round
+                        )
+                    )
                     token_pol = str(manifest.get("token_policy") or rnd.get("token_policy") or "preferred")
-                    reported = bool(fs.capabilities_for(str(target.get("agent") or ""), report_writable=True).get("reported_status"))
+                    static_reported = bool(fs.capabilities_for(str(target.get("agent") or ""), report_writable=True).get("reported_status"))
+                    reported = bool(lo.get("reported")) if isinstance(lo.get("reported"), bool) else static_reported
+                    prompt_ready_obs = bool(lo.get("prompt_ready", True))
                     live_status = str(lo.get("live_status") or "unknown")
                     close_stored = rnd.get("close") if isinstance(rnd.get("close"), dict) else {}
                     close_closed = bool(close_stored.get("closed")) or bool(lo.get("closed")) or live_status in ("exited", "missing", "dead")
@@ -7924,8 +9145,10 @@ class FleetManager:
                         "live_status": live_status, "reported": reported,
                         "working": bool(lo.get("working")),
                         "blocked_or_error": bool(lo.get("blocked_or_error")),
-                        "prompt_ready": True, "report": report_obs, "quiet": quiet_doc,
+                        "prompt_ready": prompt_ready_obs, "report": report_obs, "quiet": quiet_doc,
                         "transcript_final": {}, "screen_final": {},
+                        "report_remote_unreachable": remote_round,
+                        "completion_evidence_policy": completion_policy,
                         "close": close_obs,
                     }
                     prior = sorted([r for r in rounds if int(r.get("round") or 0) < rn
@@ -7934,6 +9157,8 @@ class FleetManager:
                     pol = {
                         "report_writable": report_writable, "binding": binding,
                         "final_evidence": final_ev, "token_policy": token_pol,
+                        "report_remote_unreachable": remote_round,
+                        "completion_evidence_policy": completion_policy,
                         "quiet_seconds": qsec, "reported_status": reported,
                         "auto_ack_capable": False,
                         "close_grace": dict(manifest.get("close_grace") or {"enabled": True, "seconds": DEFAULT_CLOSE_GRACE_SECONDS}),
@@ -7971,6 +9196,11 @@ class FleetManager:
             rounds_all = [rnd if (r.get("worker") == worker_name and int(r.get("round") or 0) == rn and r.get("delivery_id") == did) else r for r in rounds_all]
             settlement = fs.rebuild_settlement(manifest, rounds_all, queue)
             manifest_dirty = False
+            if target.get("last_delivery_unknown"):
+                # Keep the raw manifest projection in sync with authoritative
+                # sidecar state; poll observation and verify/apply gates read it.
+                target["last_delivery_unknown"] = False
+                manifest_dirty = True
             if settlement.get("all_settled") and manifest.get("status") == "running":
                 manifest["status"] = "settled"
                 manifest_dirty = True
@@ -7998,20 +9228,25 @@ class FleetManager:
         self._touch_controller(paths, manifest_probe)
         outcome_msg = (
             f"round {rn} settled (manual acknowledge)" if settled_now
-            else "delivery acknowledged; round not settled yet"
+            else ("attention acknowledged and resolved; queue may advance" if resolved_attention
+                  else "delivery acknowledged; round not settled yet")
         )
         return {
             "run_id": rid, "backend": manifest_probe.get("backend"), "worker": worker_name,
             "terminal": target.get("terminal"), "acknowledged": True, "already_acknowledged": False,
             "delivery_acknowledged": True, "round_settled": bool(settled_now),
+            "attention_resolved": bool(resolved_attention),
             "delivery_resolution": "manual_ack",
             "evidence": evidence, "reason": reason, "round": rn, "delivery_id": did,
             "round_state": rnd.get("state"),
             "queue_paused_reason": ((queue.get("workers") or {}).get(worker_name) or {}).get("paused_reason"),
             "next_step": (
                 "round settled; queue may advance automatically"
-                if settled_now else
-                "delivery acknowledged only; round remains open/settled by the steward after evidence stabilizes; queued messages stay paused until the round settles"
+                if settled_now else (
+                    "attention resolved; queue pause cleared and queued messages may advance automatically; round remains terminal attention"
+                    if resolved_attention else
+                    "delivery acknowledged only; round remains open/settled by the steward after evidence stabilizes; queued messages stay paused until the round settles"
+                )
             ),
             "message": outcome_msg,
         }
@@ -8330,7 +9565,13 @@ class FleetManager:
         pending_q = fs.queue_pending_count(queue, worker_name)
         if pending_q:
             return (f"{pending_q} queued message(s) pending for worker {worker_name!r}", None)
-        if sw.get("last_delivery_unknown") or target.get("last_delivery_unknown"):
+        # Sidecar state is authoritative for v2 runs.  Only fall back to the
+        # raw manifest projection when the sidecar has no record for the key;
+        # stale raw flags must not permanently block verify/apply after an ACK
+        # or --force retry cleared sidecar state.
+        if sw.get("last_delivery_unknown") or (
+            "last_delivery_unknown" not in sw and target.get("last_delivery_unknown")
+        ):
             return ("delivery unknown; inspect/acknowledge before verify/apply", None)
         if not wrounds:
             return ("worker has no round records yet", None)
@@ -9047,7 +10288,7 @@ class FleetManager:
                                   "round": r.get("round"), "reason": "run_cleaned"})
             for w in manifest.get("workers", []):
                 wn = str(w.get("name") or "")
-                if mark_queue_items_session_closed(queue, wn):
+                if fs.mark_queue_items_session_closed(queue, wn):
                     audit.append({"event": "fleet_queue_session_closed", "worker": wn})
                 sw = store.state_worker(state, wn)
                 sw["phase"] = "cleaning"
@@ -9057,10 +10298,14 @@ class FleetManager:
             if epoch is None:
                 ctl = fs.read_control(paths)
                 if ctl is None:
-                    ctl = fs.write_control(paths, {
+                    ctl_doc: Dict[str, Any] = {
                         "schema": fs.SIDECAR_SCHEMA, "run_id": rid, "state": "open",
                         "generation": 1, "epoch": 1, "created_at": now_utc(),
-                    }, create_parent=True)
+                    }
+                    if fs.is_poll_manifest(manifest):
+                        ctl_doc["backend"] = str(manifest.get("backend") or "")
+                        ctl_doc["observation_mode"] = "poll"
+                    ctl = fs.write_control(paths, ctl_doc, create_parent=True)
                 epoch = int(ctl.get("epoch") or 1)
             manifest["status"] = "cleaning"
             settlement = fs.rebuild_settlement(manifest, rounds, queue)
@@ -9205,6 +10450,15 @@ class FleetManager:
         for mpath in sorted(fdir.glob("*/manifest.json"), key=self._manifest_sort_key, reverse=True):
             try:
                 m = json.loads(mpath.read_text(encoding="utf-8"))
+                rid = str(m.get("run_id") or "")
+                try:
+                    binding = self._v2_controller_view(fs.RunPaths(fdir, rid), m)
+                except Exception:
+                    binding = {
+                        "controller": None, "orphan": False, "orphan_workers": 0,
+                        "orphan_worker_count": 0, "orphan_age_seconds": None,
+                        "live_workers": [], "live_worker_count": 0,
+                    }
                 runs.append({
                     "run_id": m.get("run_id"),
                     "backend": m.get("backend") or "hc",
@@ -9216,6 +10470,16 @@ class FleetManager:
                     "applied_workers": m.get("applied_workers") or (
                         [m["applied_worker"]] if m.get("applied_worker") else []
                     ),
+                    "warm_lifetime": m.get("warm_lifetime"),
+                    "dormant_warm": bool(m.get("dormant_warm")),
+                    "dormant_since": m.get("dormant_since"),
+                    "controller": binding.get("controller"),
+                    "orphan": bool(binding.get("orphan")),
+                    "orphan_workers": int(binding.get("orphan_workers") or 0),
+                    "orphan_worker_count": int(binding.get("orphan_worker_count") or 0),
+                    "orphan_age_seconds": binding.get("orphan_age_seconds"),
+                    "live_workers": binding.get("live_workers") or [],
+                    "live_worker_count": int(binding.get("live_worker_count") or 0),
                 })
             except Exception:
                 continue

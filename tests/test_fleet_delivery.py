@@ -738,10 +738,27 @@ class FleetTransactionTests(_DeliveryTestBase):
     def test_tmux_status_identifies_exact_pane_and_rejects_unconfirmed_results(self):
         rt = bf.TmuxBackend()
         worker = {"terminal": "audit", "tmux_pane": "%3"}
-        for output, expected in (("||\n", ("missing", None)), ("%3|0|\n", ("live", None)),
-                                 ("%3|1|2\n", ("exited", 2))):
+        cases = (
+            ("||\n", ("missing", None)),
+            ("|||\n", ("missing", None)),
+            ("%3|0|\n", ("live", None)),
+            ("%3|0||\n", ("live", None)),
+            ("%3|1|2\n", ("exited", 2)),
+            ("%3|1|2|\n", ("exited", 2)),
+            ("%3|1||TERM\n", ("exited", -15)),
+            ("%3|1||kill\n", ("exited", -9)),
+            ("%3|1||\n", ("exited", None)),
+        )
+        for output, expected in cases:
             with self.subTest(output=output), mock.patch.object(rt, "_tmux", return_value=subprocess.CompletedProcess([], 0, output, "")):
                 self.assertEqual(rt._pane_status(worker), expected)
+        # tmux reports a vanished socket with a parenthesized errno suffix.
+        enoent = subprocess.CompletedProcess(
+            [], 1, "",
+            "error connecting to /private/tmp/tmux-501/bt (No such file or directory)",
+        )
+        with mock.patch.object(rt, "_tmux", return_value=enoent):
+            self.assertEqual(rt._pane_status(worker), ("missing", None))
         for reply in (subprocess.CompletedProcess([], 0, "%4|0|", ""), subprocess.CompletedProcess([], 1, "", "connection failed")):
             with self.subTest(reply=reply), mock.patch.object(rt, "_tmux", return_value=reply), self.assertRaises(RuntimeError):
                 rt._pane_status(worker)
