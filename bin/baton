@@ -994,17 +994,36 @@ def main(argv: List[str] = None) -> int:
                         git_dir / "config.worktree",
                     }
                     is_local_hp = bool(hp_val) and origin_path in local_cfg_paths
-                    warned_global = bool(hp_val) and not is_local_hp
+                    effective_hp = None
+                    hp_expanded = False
+                    if hp_val:
+                        try:
+                            p_hp = pathlib.Path(hp_val).expanduser()
+                            hp_expanded = True
+                        except (RuntimeError, KeyError):
+                            # An unresolvable ~user path must not abort hook
+                            # installation, especially with explicit --hooks-dir.
+                            p_hp = pathlib.Path(hp_val)
+                        effective_hp = p_hp if p_hp.is_absolute() else (proj / p_hp)
                     hooks_dir = None
                     if args.hooks_dir:
                         hd = pathlib.Path(args.hooks_dir).expanduser()
                         hooks_dir = hd / "hooks" if ((hd / "HEAD").is_file() and (hd / "hooks").is_dir()) else hd
-                    elif is_local_hp:
-                        p_hp = pathlib.Path(hp_val).expanduser()
-                        hooks_dir = p_hp if p_hp.is_absolute() else (proj / p_hp)
+                    elif is_local_hp and effective_hp is not None:
+                        hooks_dir = effective_hp
                     if hooks_dir is None:
                         hooks_dir = common_dir / "hooks"
                     hooks_dir.mkdir(parents=True, exist_ok=True)
+                    # An explicit --hooks-dir that resolves to the configured
+                    # global hooksPath takes over the directory Git actually
+                    # reads, so it must not warn that the hooks will not apply.
+                    warned_global = bool(hp_val) and not is_local_hp
+                    if warned_global and effective_hp is not None and hp_expanded:
+                        try:
+                            same_hooks_dir = os.path.samefile(hooks_dir, effective_hp)
+                        except OSError:
+                            same_hooks_dir = hooks_dir.resolve() == effective_hp.resolve()
+                        warned_global = not same_hooks_dir
                     src_hooks = baton_root / "hooks"
                     for hname, req_exec in Store.GIT_HOOK_SPECS:
                         src = src_hooks / hname

@@ -246,18 +246,18 @@ class InstallHooksTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-iq-test-")
         self.home = pathlib.Path(self.tmp.name).resolve()
-        self.repo = self.home / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q")
-        git(self.repo, "config", "user.email", "t@example.com")
-        git(self.repo, "config", "user.name", "T")
-        (self.repo / "a").write_text("x\n")
-        git(self.repo, "add", "a")
-        git(self.repo, "commit", "-qm", "init")
         (self.home / "fakehome").mkdir()
         self.env = dict(os.environ, AGENT_BATON_HOME=str(self.home / ".agent-baton"),
                         HOME=str(self.home / "fakehome"), GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_CONFIG_SYSTEM=os.devnull)
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", env=self.env)
+        git(self.repo, "config", "user.email", "t@example.com", env=self.env)
+        git(self.repo, "config", "user.name", "T", env=self.env)
+        (self.repo / "a").write_text("x\n")
+        git(self.repo, "add", "a", env=self.env)
+        git(self.repo, "commit", "-qm", "init", env=self.env)
         self.cli = str(pathlib.Path(__file__).resolve().parents[1] / "bin" / "baton")
 
     def tearDown(self):
@@ -266,6 +266,13 @@ class InstallHooksTests(unittest.TestCase):
     def run_hooks_install(self, *extra):
         return subprocess.run([sys.executable, self.cli, "install-hooks", "--project", str(self.repo), "--git", *extra],
                               env=self.env, capture_output=True, text=True, cwd=self.repo)
+
+    def env_with_global_hookspath(self, gdir):
+        gitcfg = self.home / "fakehome" / ".gitconfig"
+        gitcfg.write_text("[core]\n\thooksPath = " + str(gdir) + "\n")
+        env = dict(self.env)
+        env["GIT_CONFIG_GLOBAL"] = str(gitcfg)
+        return env
 
     def test_installs_into_common_dir_by_default(self):
         r = self.run_hooks_install()
@@ -285,11 +292,7 @@ class InstallHooksTests(unittest.TestCase):
         gdir = self.home / "fakehome" / "githooks"
         gdir.mkdir()
         (gdir / "commit-msg").write_text("#!/bin/sh\nexit 0\n")
-        gitcfg = self.home / "fakehome" / ".gitconfig"
-        gitcfg.write_text("[core]\n\thooksPath = " + str(gdir) + "\n")
-        env = dict(self.env)
-        env["GIT_CONFIG_GLOBAL"] = str(gitcfg)
-        del env["GIT_CONFIG_SYSTEM"]
+        env = self.env_with_global_hookspath(gdir)
         r = subprocess.run([sys.executable, self.cli, "install-hooks", "--project", str(self.repo), "--git"],
                            env=env, capture_output=True, text=True, cwd=self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -297,6 +300,100 @@ class InstallHooksTests(unittest.TestCase):
         self.assertEqual((gdir / "commit-msg").read_text(), "#!/bin/sh\nexit 0\n")
         self.assertFalse((gdir / "pre-push").exists())
         self.assertTrue((self.repo / ".git" / "hooks" / "pre-push").exists())
+
+    def test_explicit_hooks_dir_matching_global_hookspath_does_not_warn(self):
+        """显式接管 core.hooksPath 指向的全局目录时,钩子确实生效,不应误报。"""
+        gdir = self.home / "fakehome" / "githooks"
+        gdir.mkdir()
+        (gdir / "commit-msg").write_text("#!/bin/sh\nexit 0\n")
+        env = self.env_with_global_hookspath(gdir)
+        r = subprocess.run(
+            [sys.executable, self.cli, "install-hooks", "--project", str(self.repo),
+             "--git", "--hooks-dir", str(gdir)],
+            env=env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("WARNING", r.stderr)
+        self.assertNotIn("不会生效", r.stderr)
+        self.assertTrue((gdir / "pre-push").exists())
+        self.assertEqual((gdir / "commit-msg.pre-baton.bak").read_text(), "#!/bin/sh\nexit 0\n")
+        canonical_hook = pathlib.Path(__file__).resolve().parents[1] / "hooks" / "commit-msg"
+        self.assertEqual((gdir / "commit-msg").read_text(), canonical_hook.read_text())
+
+    def test_explicit_hooks_dir_different_from_global_hookspath_still_warns(self):
+        gdir = self.home / "fakehome" / "githooks"
+        gdir.mkdir()
+        (gdir / "commit-msg").write_text("#!/bin/sh\nexit 0\n")
+        other = self.home / "other-hooks"
+        other.mkdir()
+        env = self.env_with_global_hookspath(gdir)
+        r = subprocess.run(
+            [sys.executable, self.cli, "install-hooks", "--project", str(self.repo),
+             "--git", "--hooks-dir", str(other)],
+            env=env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("不会生效", r.stderr)
+        self.assertTrue((other / "pre-push").exists())
+        self.assertFalse((gdir / "pre-push").exists())
+        self.assertEqual((gdir / "commit-msg").read_text(), "#!/bin/sh\nexit 0\n")
+
+    def test_explicit_hooks_dir_symlink_alias_does_not_warn(self):
+        real = self.home / "real-hooks"
+        real.mkdir()
+        alias = self.home / "alias-hooks"
+        try:
+            alias.symlink_to(real, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        env = self.env_with_global_hookspath(alias)
+        r = subprocess.run(
+            [sys.executable, self.cli, "install-hooks", "--project", str(self.repo),
+             "--git", "--hooks-dir", str(real)],
+            env=env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("不会生效", r.stderr)
+        self.assertTrue((real / "pre-push").exists())
+
+    def test_explicit_hooks_dir_case_alias_does_not_warn_on_case_insensitive_fs(self):
+        gdir = self.home / "GitHooks"
+        gdir.mkdir()
+        alias = self.home / "githooks"
+        if not alias.is_dir() or not os.path.samefile(gdir, alias):
+            self.skipTest("filesystem is case-sensitive")
+        env = self.env_with_global_hookspath(gdir)
+        r = subprocess.run(
+            [sys.executable, self.cli, "install-hooks", "--project", str(self.repo),
+             "--git", "--hooks-dir", str(alias)],
+            env=env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("不会生效", r.stderr)
+        self.assertTrue((gdir / "pre-push").exists())
+
+    def test_unresolvable_global_hooks_path_does_not_abort_explicit_install(self):
+        env = self.env_with_global_hookspath("~baton-nosuchuser7f3a/.githooks")
+        other = self.home / "explicit-hooks"
+        other.mkdir()
+        r = subprocess.run(
+            [sys.executable, self.cli, "install-hooks", "--project", str(self.repo),
+             "--git", "--hooks-dir", str(other)],
+            env=env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((other / "pre-push").exists())
+        self.assertIn("不会生效", r.stderr)
+
+    def test_unresolvable_global_hooks_path_default_install_still_warns(self):
+        env = self.env_with_global_hookspath("~baton-nosuchuser7f3a/.githooks")
+        r = subprocess.run(
+            [sys.executable, self.cli, "install-hooks", "--project", str(self.repo), "--git"],
+            env=env, capture_output=True, text=True, cwd=self.repo,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.repo / ".git" / "hooks" / "pre-push").exists())
+        self.assertIn("不会生效", r.stderr)
 
     def test_existing_foreign_hook_is_backed_up(self):
         (self.repo / ".git" / "hooks" / "pre-push").write_text("#!/bin/sh\n# mine\n")
