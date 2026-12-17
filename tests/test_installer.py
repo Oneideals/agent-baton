@@ -47,6 +47,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(pathlib.Path(payload["changes"][0]["path"]), self.home / ".local" / "bin" / "baton")
         self.assertEqual(payload["changes"][0]["action"], "linked")
         self.assertTrue((self.home / ".local" / "bin" / "baton").is_symlink())
+        self.assertTrue((self.home / ".agent-baton" / "scripts" / "baton_agent_context.py").is_symlink())
         hooks_dir = self.home / ".agent-baton" / "hooks" / "codex"
         for name in ("_common.py", "pre_tool_use.sh", "post_tool_use.sh", "stop.sh"):
             self.assertTrue((hooks_dir / name).exists(), name)

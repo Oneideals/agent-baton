@@ -4560,25 +4560,34 @@ class FleetManager:
         )
 
         memories: List[Dict[str, Any]] = []
+        query = " ".join((goal or "").split())[:500]
+
+        def recall_for_brief(project_arg):
+            if query:
+                try:
+                    found = self.store.recall(query, project=project_arg, limit=5)
+                except Exception:
+                    found = []
+                if found:
+                    return found
+            try:
+                return self.store.recall(project=project_arg, limit=5)
+            except Exception:
+                return []
+
         if all_lookup_no_scene:
             header_lines = [
                 f"- **Workspace**: `{project}`" + ("" if is_git else " (non-git, read-only)"),
             ]
         elif is_git:
             facts = self.store.git_facts(project)
-            try:
-                memories = self.store.recall(project=project, limit=5)
-            except Exception:
-                memories = []
+            memories = recall_for_brief(project)
             header_lines = [
                 f"- **Project Root**: `{project}`",
                 f"- **Git Branch / HEAD**: `{facts.get('branch') or 'HEAD'}` @ `{(facts.get('head') or '')[:10]}` (`{facts.get('state', 'unknown')}`)",
             ]
         else:
-            try:
-                memories = self.store.recall(project=None, limit=5)
-            except Exception:
-                memories = []
+            memories = recall_for_brief(None)
             header_lines = [
                 f"- **Workspace**: `{project}` (non-git, read-only)",
             ]
@@ -5093,11 +5102,17 @@ class FleetManager:
         self,
         backend: FleetBackend,
         items: Sequence[Tuple[Dict[str, Any], str]],
-        boot_timeout: float = 25.0,
+        boot_timeout: float = 60.0,
         *,
         v2_ctx: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Concurrently clear controlled sandbox folder-trust prompts and deliver initial prompts once ready."""
+        """Concurrently clear controlled sandbox folder-trust prompts and deliver initial prompts once ready.
+
+        The boot budget leaves room for slow CLI cold starts (notably Codex with
+        plugin loading) plus a hook-review/folder-trust dialog: a 25s deadline
+        could expire just as the dialog was answered, leaving the worker idle
+        with its initial prompt never delivered.
+        """
         if not items:
             return
         pending = {rec["terminal"]: (rec, prompt) for rec, prompt in items}

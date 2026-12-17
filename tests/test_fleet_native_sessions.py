@@ -1732,3 +1732,35 @@ def test_dispatch_clears_sequential_trust_and_hooks_review_dialogs(tmp_path: pat
     ]
     backend.send_message.assert_called_once()
     assert rec["first_message"] == {"sent": True}
+
+
+def test_dispatch_boot_budget_survives_slow_codex_hook_review(tmp_path: pathlib.Path) -> None:
+    clock = [1000.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    backend = mock.Mock()
+    hooks_review = {
+        "known": True, "proc_state": "live", "ready": False, "check_trust": True,
+        "screen": "⚠ 10 hooks need review before they can run.\n  t trust all · enter review · esc close\n",
+    }
+    ready = {"known": True, "proc_state": "live", "ready": True, "turn": 0, "screen": "› ready"}
+
+    def inspect_boot(_rec: Dict[str, Any]) -> Dict[str, Any]:
+        # Codex cold start can take ~30s before its hook-review prompt is ready.
+        return ready if clock[0] >= 1030.0 else hooks_review
+
+    backend.inspect_boot.side_effect = inspect_boot
+    backend.send_message.return_value = {"ok": True}
+    rec = {"name": "codex", "terminal": "test-terminal", "permissions": {"policy": "native"}}
+    manager = bf.FleetManager(baton_core.Store(tmp_path / "store"))
+    with mock.patch.object(bf, "TRUST_CLEAR_INTERVAL", 0.0), \
+         mock.patch.object(bf.time, "monotonic", side_effect=fake_monotonic), \
+         mock.patch.object(bf.time, "sleep", side_effect=fake_sleep):
+        manager._bootstrap_and_deliver(backend, [(rec, "authorized task")])
+    backend.send_message.assert_called_once()
+    assert rec["first_message"] == {"sent": True}

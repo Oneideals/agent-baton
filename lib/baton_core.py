@@ -5692,6 +5692,13 @@ class Store:
             "path": str(link_target),
             "action": self._install_link(source_root / "bin" / "baton", link_target, force),
         })
+        context_src = source_root / "scripts" / "baton_agent_context.py"
+        context_dst = self.root / "scripts" / "baton_agent_context.py"
+        if context_src.is_file():
+            changes.append({
+                "path": str(context_dst),
+                "action": self._install_link(context_src, context_dst, force),
+            })
         hooks_dir = self.root / "hooks" / "codex"
         for hook in self._codex_hook_sources(source_root):
             dst = hooks_dir / hook.name
@@ -5909,8 +5916,11 @@ class Store:
                 project=root, include_private=include_private, strict=False,
             )
             # Match the old project timeline scope: only events belonging to
-            # this project, not unrelated scopes.
-            memories = [e for e in memories if e.get("project") == str(root)]
+            # this project, not unrelated scopes. Linked worktrees share the
+            # main repository's memory scope identity.
+            from baton_memory_migration import repository_root
+            scope_root = repository_root(root)
+            memories = [e for e in memories if e.get("project") == str(scope_root)]
             events = business + memories
         ordered = sorted(
             events,
@@ -6437,6 +6447,25 @@ class Store:
         notes: List[str] = []
         for project in self.registered_projects():
             notes.extend(memory_scope_warnings(self, project.resolve()))
+        try:
+            from baton_agent_context import claude_hook_status
+            claude_dir = pathlib.Path.home() / ".claude"
+            if claude_dir.is_dir():
+                settings_path = claude_dir / "settings.json"
+                status = claude_hook_status(settings_path)
+                if status["status"] == "missing":
+                    notes.append(
+                        "Claude SessionStart memory context hook is not configured in "
+                        f"{settings_path}; preview with `python3 -I scripts/install_claude_context.py --dry-run` "
+                        "and apply only after user confirmation"
+                    )
+                elif status["status"] == "invalid":
+                    notes.append(
+                        f"Claude SessionStart memory context hook cannot be verified in "
+                        f"{settings_path}: {status.get('error', 'invalid settings')}"
+                    )
+        except Exception:
+            pass
         return notes
 
     def doctor(self) -> List[str]:

@@ -381,6 +381,7 @@ baton rollback --file src/auth.py                  # 仅回滚单个文件，保
 ### 生命周期 Hooks、全机诊断与自动化自检
 
 - **生命周期 Hooks**：[`hooks/session-context.sh`](hooks/session-context.sh) 在 `SessionStart` 注入状态、待认领交接、自动排除当前 `session_id` 的 24h 离线救援提示与高频记忆；[`hooks/codex/*.sh`](hooks/codex/) 覆盖 Codex 6 阶段生命周期并由 `WRITE_TOOLS` 精确门控 `PostToolUse`；[`hooks/antigravity-baton-hook.py`](hooks/antigravity-baton-hook.py) 提供 Antigravity `PreInvocation` 注入与 `Stop` 锚点落盘。
+- **只读启动记忆接入**：[`docs/runbooks/agent-startup-context.md`](docs/runbooks/agent-startup-context.md) 说明 Claude / PI / OMP 的只读 `SessionStart` 快照、无查询项目优先选择、链接 worktree 的主仓库记忆 scope，以及供用户本人执行并带备份 / 去重的受保护 Claude settings 合并步骤。
 - **全机诊断与自检**：
   - `baton doctor --hooks`：全机检查所有已注册仓库生效钩子哈希，区分 `ok` / `drift` / `missing` / `shadowed(stale)`；
   - `baton doctor --security`：审计事件与交接目录权限、软链安全性、未忽略敏感文件与潜在凭据；

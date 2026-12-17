@@ -9,11 +9,125 @@ import os
 import pathlib
 import re
 import stat
+import subprocess
 import uuid
 
 NAME = "memory-scopes.json"
 MAX_METADATA = 256 * 1024
 SCOPE_ID_RE = re.compile(r"proj_[0-9a-f]{24}\Z")
+
+
+def _git_output(path, args, env):
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True, text=True, timeout=2, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _git_path(path, option, env):
+    out = _git_output(path, ["rev-parse", "--path-format=absolute", option], env)
+    if out is None:
+        out = _git_output(path, ["rev-parse", option], env)
+    if out is None:
+        return None
+    value = out.strip()
+    if not value:
+        return None
+    candidate = pathlib.Path(value).expanduser()
+    if not candidate.is_absolute():
+        candidate = path / candidate
+    try:
+        return candidate.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _valid_worktree(candidate, env):
+    top = _git_output(candidate, ["rev-parse", "--show-toplevel"], env)
+    if top is None:
+        return None
+    try:
+        root = pathlib.Path(top.strip()).resolve()
+    except (OSError, RuntimeError):
+        return None
+    return candidate if root == candidate else None
+
+
+def _main_worktree(path, env):
+    out = _git_output(path, ["worktree", "list", "--porcelain"], env)
+    if out is None:
+        return None
+    first = []
+    for line in out.splitlines():
+        if not line:
+            break
+        first.append(line)
+    if "bare" in first:
+        return None
+    prefix = "worktree "
+    for line in first:
+        if not line.startswith(prefix):
+            continue
+        try:
+            candidate = pathlib.Path(line[len(prefix):]).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return None
+        resolved = _valid_worktree(candidate, env) if candidate.is_dir() else None
+        if resolved is not None:
+            return resolved if resolved != path else None
+        # A submodule's main git dir records its working tree as core.worktree.
+        config = candidate / "config"
+        if config.is_file():
+            configured = _git_output(
+                candidate, ["config", "--file", str(config), "--get", "core.worktree"], env)
+            if configured and configured.strip():
+                worktree = pathlib.Path(configured.strip()).expanduser()
+                if not worktree.is_absolute():
+                    worktree = candidate / worktree
+                try:
+                    worktree = worktree.resolve()
+                except (OSError, RuntimeError):
+                    continue
+                valid = _valid_worktree(worktree, env) if worktree.is_dir() else None
+                if valid is not None:
+                    return valid if valid != path else None
+        return None
+    return None
+
+
+def repository_root(project):
+    """Return the main repository root for memory scope identity.
+
+    Linked worktrees (including herdr/Orca worktrees) have their own working
+    tree and a ``.git`` file pointing back to the shared repository.  Their
+    git dir differs from their git common dir; the main working tree is the
+    first ``git worktree list --porcelain`` entry (or its configured
+    ``core.worktree`` for submodules).  Submodules keep their own identity
+    because their git dir equals their common dir.  A plain forged ``.git``
+    file pointing at another repository also has equal git and common dirs
+    and resolves to its own working tree, never to the target repository.
+    A ``--separate-git-dir`` main checkout resolves to its working tree, while
+    its linked worktrees fall back to themselves because Git does not record
+    that main working tree in their metadata; bare-repository worktrees keep
+    their own working tree root rather than the bare storage path.
+    """
+    path = pathlib.Path(project).expanduser().resolve()
+    dotgit = path / ".git"
+    if dotgit.is_dir() or not dotgit.is_file():
+        return path
+    env = dict(os.environ)
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(name, None)
+    git_dir = _git_path(path, "--git-dir", env)
+    common = _git_path(path, "--git-common-dir", env)
+    if git_dir is None or common is None or git_dir == common:
+        return path
+    main = _main_worktree(path, env)
+    return main if main is not None else path
 
 
 def _scope(value):
@@ -335,7 +449,7 @@ def project_aliases(project):
 def migrate(store, project, old, apply=False):
     from baton_core import atomic_write, fcntl, locked, now_utc
     from baton_memory_port import service_mode
-    project = store.project_root(project)
+    project = repository_root(store.project_root(project))
     old = _scope(old)
     if old == str(project) or _source_conflicts(old, project):
         raise ValueError("memory scope source still exists or equals target; refusing merge")

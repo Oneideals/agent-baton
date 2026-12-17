@@ -135,7 +135,7 @@ Long-term memories are deliberately separate from lease and status events:
 - `baton remember` stores a small, keyed fact in the global workbench or the project's event stream;
 - reusing the same `--key` in the same scope replaces the previous fact in recall;
 - `--status superseded` invalidates a fact without deleting the append-only event;
-- `baton recall --project <root>` returns global memories plus that project's active memories;
+- `baton recall --project <root>` returns global memories plus that project's active memories; no-query results (and startup snapshots) prioritize project scope memories over global recency (up to 2 project : 1 global, then drain the remaining bucket). Linked worktrees resolve memory scope to the main repository root;
 - `baton review` writes a dated public event digest and the active memory index into Obsidian.
 
 An optional, explicitly installed local daily renderer,

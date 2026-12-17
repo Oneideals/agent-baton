@@ -19,7 +19,7 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, Iterable, List, Optional
 
-from baton_memory_migration import bind_project_scope_id, project_scope_id
+from baton_memory_migration import bind_project_scope_id, project_scope_id, repository_root
 
 # Explicit recall searches use semantic candidates plus lexical scoring.  The
 # service degrades to lexical automatically when the engine is unavailable.
@@ -169,10 +169,14 @@ class MemoryPort:
     def global_scope(self) -> dict:
         return {"tenant_id": self.tenant_id, "scope_id": self.global_scope_id, "scope_type": "global"}
 
-    def project_scope(self, project: pathlib.Path, *, create: bool = False) -> dict:
+    def _resolve_project_root(self, project: pathlib.Path) -> pathlib.Path:
         path = pathlib.Path(project).expanduser().resolve()
         if self.store is not None:
             path = self.store.project_root(path)
+        return repository_root(path)
+
+    def project_scope(self, project: pathlib.Path, *, create: bool = False) -> dict:
+        path = self._resolve_project_root(project)
         scope_id = project_scope_id(path)
         if create:
             bind_project_scope_id(path, scope_id)
@@ -202,7 +206,7 @@ class MemoryPort:
             return mapping
         for project in self._live_projects():
             try:
-                resolved = pathlib.Path(project).resolve()
+                resolved = self._resolve_project_root(pathlib.Path(project))
                 mapping[str(resolved)] = project_scope_id(resolved)
             except Exception:
                 continue
@@ -401,15 +405,17 @@ class MemoryPort:
         return out
 
     # -- scopes helpers ----------------------------------------------------
-    def _scopes_for_project(self, project: Optional[pathlib.Path]) -> List[dict]:
-        if project is None:
-            return [self.global_scope()]
-        scopes = [self.global_scope(), self.project_scope(project)]
+    def _project_scopes(self, root: pathlib.Path) -> List[dict]:
+        scopes = [self.global_scope(), {
+            "tenant_id": self.tenant_id,
+            "scope_id": project_scope_id(root),
+            "scope_type": "project",
+        }]
         # Explicit, host-bound migration aliases keep their identity: the
         # project's old scopes are read alongside its current one. Unsafe or
         # wrong-host metadata raises rather than silently widening the read.
         from baton_memory_migration import project_aliases
-        for alias in project_aliases(project):
+        for alias in project_aliases(root):
             scope = {"tenant_id": self.tenant_id,
                      "scope_id": project_scope_id(pathlib.Path(alias)),
                      "scope_type": "project"}
@@ -423,6 +429,11 @@ class MemoryPort:
             if self._scope_allowed(scope):
                 scopes.append(scope)
         return scopes
+
+    def _scopes_for_project(self, project: Optional[pathlib.Path]) -> List[dict]:
+        if project is None:
+            return [self.global_scope()]
+        return self._project_scopes(self._resolve_project_root(project))
 
     def _all_candidate_scopes(self) -> List[dict]:
         scopes = [self.global_scope()]
@@ -451,14 +462,41 @@ class MemoryPort:
                 return str(value or "")
         return sorted(events, key=lambda e: (ts_key(e.get("ts", "")), e.get("memory_key", "")), reverse=True)
 
+    @staticmethod
+    def _prioritize_project_events(events: List[dict]) -> List[dict]:
+        """Interleave project memories with global ones instead of pure recency.
+
+        A no-query startup snapshot used to be sorted only by timestamp across
+        global + project scopes, so recent unrelated global memories could fill
+        every slot and hide the current project's facts. Keep newest-first
+        within each bucket and pick up to two project items per global item,
+        draining whichever bucket runs out.
+        """
+        project_items = [e for e in events if e.get("project")]
+        global_items = [e for e in events if not e.get("project")]
+        if not project_items or not global_items:
+            return list(events)
+        ordered: List[dict] = []
+        p_idx = g_idx = 0
+        while p_idx < len(project_items) or g_idx < len(global_items):
+            for _ in range(2):
+                if p_idx < len(project_items):
+                    ordered.append(project_items[p_idx])
+                    p_idx += 1
+            if g_idx < len(global_items):
+                ordered.append(global_items[g_idx])
+                g_idx += 1
+        return ordered
+
     def list_active(self, project: Optional[pathlib.Path] = None, category: Optional[str] = None,
                     all_scopes: bool = False, include_private: bool = False, *, strict: bool = False) -> List[dict]:
         if category is not None and category not in ("preference", "decision", "plan", "project", "progress", "lesson"):
             raise ValueError(f"invalid memory category: {category}")
         if project is not None:
-            scopes = self._scopes_for_project(project)
+            root = self._resolve_project_root(project)
+            scopes = self._project_scopes(root)
             self._require_authorized(scopes)
-            hint = str(pathlib.Path(project).expanduser().resolve())
+            hint = str(root)
             events = self._snapshot_raw(scopes, category=category, include_private=include_private,
                                         project_hint=hint)
         elif all_scopes:
@@ -487,15 +525,16 @@ class MemoryPort:
 
     def snapshot(self, project: Optional[pathlib.Path] = None, *, all_scopes: bool = False,
                  category: Optional[str] = None, include_private: bool = False) -> dict:
-        if project is not None:
-            scopes = self._require_authorized(self._scopes_for_project(project))
+        root = self._resolve_project_root(project) if project is not None else None
+        if root is not None:
+            scopes = self._require_authorized(self._project_scopes(root))
         elif all_scopes:
             scopes = [s for s in self._all_candidate_scopes() if self._scope_allowed(s)]
             if not scopes:
                 raise MemoryPortForbidden("no authorized memory scopes", code="forbidden", status_code=403)
         else:
             scopes = self._require_authorized([self.global_scope()])
-        hint = str(pathlib.Path(project).expanduser().resolve()) if project is not None else None
+        hint = str(root) if root is not None else None
         data = self._snapshot_payload(scopes, category=category, include_private=include_private,
                                       project_hint=hint)
         return data
@@ -561,6 +600,8 @@ class MemoryPort:
         if not query.strip():
             events = self.list_active(project=project, category=category,
                                       include_private=include_private, strict=strict)
+            if project is not None:
+                events = self._prioritize_project_events(events)
             return events[:effective_limit]
         payload: Dict[str, Any] = {
             "query": query,
@@ -582,7 +623,7 @@ class MemoryPort:
                                             code="unavailable", status_code=503, body=body)
             return []
         items = body.get("items") if isinstance(body.get("items"), list) else []
-        hint = str(pathlib.Path(project).expanduser().resolve()) if project is not None else None
+        hint = str(self._resolve_project_root(project)) if project is not None else None
         events = self._enrich(items, scopes, include_private=include_private, cache={},
                               project_hint=hint)
         if category is not None:
@@ -596,8 +637,9 @@ class MemoryPort:
             raise ValueError("limit must be an integer between 1 and 20")
         if not isinstance(max_chars, int) or isinstance(max_chars, bool) or not 1 <= max_chars <= 16000:
             raise ValueError("max_chars must be an integer between 1 and 16000")
-        if project is not None:
-            scopes = self._require_authorized(self._scopes_for_project(project))
+        root = self._resolve_project_root(project) if project is not None else None
+        if root is not None:
+            scopes = self._require_authorized(self._project_scopes(root))
         elif all_scopes:
             scopes = [s for s in self._all_candidate_scopes() if self._scope_allowed(s)]
             if not scopes:
@@ -624,11 +666,11 @@ class MemoryPort:
             raw_items = body.get("items") if status in ("ok", "degraded") and isinstance(body.get("items"), list) else []
         else:
             raw_items = None
-            if project is not None:
-                hint = str(pathlib.Path(project).expanduser().resolve())
+            if root is not None:
+                hint = str(root)
                 enriched = self._snapshot_raw(scopes, category=category, include_private=include_private,
                                               project_hint=hint)
-                enriched = self._sort_events(enriched)
+                enriched = self._prioritize_project_events(self._sort_events(enriched))
             elif scopes == [self.global_scope()]:
                 enriched = self.list_active(category=category, include_private=include_private)
             else:
@@ -640,7 +682,7 @@ class MemoryPort:
                         continue
                 enriched = self._sort_events(active)
         if raw_items is not None:
-            hint = str(pathlib.Path(project).expanduser().resolve()) if project is not None else None
+            hint = str(root) if root is not None else None
             enriched = self._enrich(raw_items, scopes, include_private=include_private, cache={},
                                     project_hint=hint)
         if category is not None:
@@ -694,6 +736,7 @@ class MemoryPort:
         key = key.strip()
         if not key:
             raise ValueError("memory key must not be empty")
+        project = self._resolve_project_root(project) if project is not None else None
         scopes = self._require_authorized(self._scopes_for_project(project))
         # Find the current memory id through the read path; historical revisions
         # are only returned by the explicitly authorized history endpoint.
@@ -751,7 +794,7 @@ class MemoryPort:
                 "verified": False,
                 "private": revision_private,
                 "files": [],
-                "project": str(project.resolve()) if project is not None else None,
+                "project": str(project) if project is not None else None,
                 "source_id": revision.get("source_id"),
             })
         return {"key": key, "chain": chain, "count": len(chain)}
@@ -788,6 +831,8 @@ class MemoryPort:
                 + "; remove these fields (they are recorded as an explicit compatibility error)",
                 code="unsupported_field", status_code=422,
             )
+        if project is not None:
+            project = self._resolve_project_root(project)
         operation = self._new_operation_id()
         scope_dict = self.global_scope() if project is None else self.project_scope(project)
         self._require_authorized([scope_dict])

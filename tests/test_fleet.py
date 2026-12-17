@@ -3731,6 +3731,38 @@ class FleetTaskTypeTests(unittest.TestCase):
         self.assertIn("`type=lookup`", brief_mixed)
         self.assertIn("`type=review`", brief_mixed)
 
+    def test_brief_queries_memories_with_goal_and_falls_back_to_active(self) -> None:
+        from unittest import mock
+
+        store = bf.Store(self.home / ".agent-baton")
+        store.remember("claude", "auth-rule", "decision", "Never drop token_v2 field", project=self.repo)
+        fm = bf.FleetManager(store)
+        calls = []
+        original = store.recall
+
+        def spy(query="", project=None, **kwargs):
+            calls.append((query, project, kwargs))
+            return original(query, project=project, **kwargs)
+
+        workers = [{"name": "rev", "agent": "claude", "mode": "ro",
+                    "task": "Review token_v2 migration", "task_type": "review"}]
+        with mock.patch.object(store, "recall", side_effect=spy):
+            brief = fm._build_brief_markdown(
+                self.repo, "fl-query", "Review token_v2 migration", [], [], workers,
+                is_git=True, scene_spec=None,
+            )
+        self.assertEqual(calls[0][0], "Review token_v2 migration")
+        self.assertIn("Never drop token_v2 field", brief)
+
+        calls.clear()
+        with mock.patch.object(store, "recall", side_effect=spy):
+            fallback = fm._build_brief_markdown(
+                self.repo, "fl-query-2", "Check today's weather", [], [], workers,
+                is_git=True, scene_spec=None,
+            )
+        self.assertEqual([c[0] for c in calls], ["Check today's weather", ""])
+        self.assertIn("Never drop token_v2 field", fallback)
+
     def test_fakehc_cli_dispatch_mixed_weather_lookup_and_code_review(self) -> None:
         r_mem = self._cli(
             "remember", "--project", str(self.repo), "--tool", "claude",

@@ -66,3 +66,38 @@ def test_why_and_remember_key_lookups_stay_lexical(tmp_path, monkeypatch):
     store.remember("codex", "global-fact", "preference", "hybrid recall sentinel v2")
     assert calls and calls[-1]["mode"] == "lexical"
     assert store.recall("hybrid recall sentinel")[0]["summary"].endswith("v2")
+
+
+def test_no_query_project_recall_and_context_prioritize_project_over_global_recency(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    store = Store(tmp_path / "state")
+    # Seed old project facts first, then many newer global facts. Pure recency
+    # would fill every startup slot with unrelated global memory.
+    for i in range(10):
+        store.remember("codex", f"project-{i:02d}", "project", f"project fact {i}", project=repo)
+    for i in range(12):
+        store.remember("codex", f"global-{i:02d}", "preference", f"global fact {i}")
+
+    recalled = store.recall("", project=repo, limit=8)
+    keys = [event["memory_key"] for event in recalled]
+    assert len(keys) == 8
+    assert sum(key.startswith("project-") for key in keys) == 6
+    assert sum(key.startswith("global-") for key in keys) == 2
+    assert keys[0].startswith("project-") and keys[1].startswith("project-")
+    assert keys[2].startswith("global-")
+
+    result = make_port(store).context(project=repo, limit=8, max_chars=16000)
+    context_keys = [item["key"] for item in result["items"]]
+    assert len(context_keys) == 8
+    assert sum(key.startswith("project-") for key in context_keys) == 6
+    assert sum(key.startswith("global-") for key in context_keys) == 2
+    assert context_keys[0].startswith("project-")
+    assert result["truncated"] is True
+
+    # A smaller limit still keeps project facts ahead of global recency.
+    small = [event["memory_key"] for event in store.recall("", project=repo, limit=5)]
+    assert [k.split("-")[0] for k in small] == ["project", "project", "global", "project", "project"]

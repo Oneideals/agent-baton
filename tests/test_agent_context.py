@@ -19,10 +19,20 @@ spec = importlib.util.spec_from_file_location("context_installer", ROOT / "scrip
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
+claude_spec = importlib.util.spec_from_file_location(
+    "claude_context_installer", ROOT / "scripts" / "install_claude_context.py")
+claude_installer = importlib.util.module_from_spec(claude_spec)
+claude_spec.loader.exec_module(claude_installer)
+
 
 class AgentContextTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="baton-context-")
+        env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for name in ("AGENT_BATON_HOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+            os.environ.pop(name, None)
         self.home = Path(self.tmp.name).resolve()
         self.root = self.home / "store"
         self.repo = self.home / "repo with spaces"
@@ -115,6 +125,45 @@ class AgentContextTests(unittest.TestCase):
         result = context.build_context(self.root, str(nested), "claude")
         self.assertEqual(result["project"], str(self.repo))
         self.assertIn("PROJECT_FACT", result["context"])
+
+    def test_startup_context_keeps_project_memory_when_global_memories_are_newer(self):
+        for i in range(12):
+            self.store.remember("codex", f"global-new-{i:02d}", "preference", f"NEW_GLOBAL_{i}")
+        result = self.snapshot()
+        self.assertLessEqual(result["count"], 8)
+        records = [json.loads(line) for line in result["context"].splitlines()
+                   if line.startswith("{") and '"key"' in line]
+        self.assertTrue(records)
+        self.assertEqual(records[0]["key"], "project-fact")
+        self.assertIn("PROJECT_FACT", result["context"])
+
+    def test_linked_worktree_uses_main_repo_scope_without_writes(self):
+        git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.email=test@example.com",
+             "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+             "commit", "--allow-empty", "-qm", "init"],
+            check=True, capture_output=True, timeout=10, env=git_env,
+        )
+        worktree = self.home / "linked worktree"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-q", "-b", "wt-branch", str(worktree)],
+            check=True, capture_output=True, timeout=10, env=git_env,
+        )
+        self.assertFalse((worktree / ".agent-baton").exists())
+        before = self.files()
+        result = context.build_context(self.root, str(worktree), "claude")
+        self.assertEqual(result["status"], "ready")
+        # The workspace root remains the worktree so lease/checkpoint commands
+        # match; memory scope still resolves to the main repository.
+        self.assertEqual(result["project"], str(worktree))
+        self.assertIn("PROJECT_FACT", result["context"])
+        records = [json.loads(line) for line in result["context"].splitlines()
+                   if line.startswith("{") and '"key"' in line]
+        record = next(r for r in records if r.get("key") == "project-fact")
+        self.assertEqual(record["project"], str(self.repo))
+        self.assertFalse((worktree / ".agent-baton").exists())
+        self.assertEqual(before, self.files())
 
     def test_private_latest_revision_does_not_expose_previous_public_value(self):
         self.store.remember("codex", "project-fact", "project", "NEW_PRIVATE", project=self.repo, private=True)
@@ -257,6 +306,245 @@ class AgentContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             installer.install("pi", self.home, sys.executable)
         self.assertEqual(before, self.files())
+
+    def _prepare_claude_settings(self):
+        claude_dir = self.home / ".claude"
+        claude_dir.mkdir(exist_ok=True)
+        settings = claude_dir / "settings.json"
+        settings.write_text(json.dumps({
+            "model": "claude-test",
+            "hooks": {
+                "SessionStart": [{
+                    "matcher": "startup",
+                    "hooks": [{"type": "command", "command": "/usr/local/bin/keep-hook", "timeout": 5}],
+                }],
+                "PreToolUse": [{
+                    "hooks": [{"type": "command", "command": "/usr/local/bin/gate", "timeout": 10}],
+                }],
+            },
+        }), encoding="utf-8")
+        wrapper = self.home / ".config" / "memory-service" / "bin" / "client-exec"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        link = self.home / ".agent-baton" / "scripts" / "baton_agent_context.py"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(ROOT / "scripts" / "baton_agent_context.py")
+        return settings, wrapper
+
+    def test_claude_installer_plans_preserves_backs_up_and_is_idempotent(self):
+        settings, wrapper = self._prepare_claude_settings()
+        original = settings.read_bytes()
+        planned = claude_installer.plan(self.home)
+        self.assertEqual(planned["status"], "missing")
+        self.assertEqual(planned["entry"]["matcher"], "startup|resume|clear|compact")
+        entry_hook = planned["entry"]["hooks"][0]
+        self.assertEqual(entry_hook["timeout"], 8)
+        self.assertIn(str(wrapper), entry_hook["command"])
+        self.assertIn("baton_agent_context.py", entry_hook["command"])
+        self.assertEqual(planned["warnings"], [])
+        self.assertEqual(settings.read_bytes(), original)
+
+        dry_run = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "scripts" / "install_claude_context.py"),
+             "--home", str(self.home), "--dry-run"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
+        self.assertEqual(json.loads(dry_run.stdout)["status"], "missing")
+        self.assertEqual(settings.read_bytes(), original)
+
+        applied = claude_installer.apply(self.home)
+        self.assertEqual(applied["status"], "applied")
+        self.assertTrue(applied["applied"])
+        self.assertTrue(applied["backup"] and Path(applied["backup"]).is_file())
+        self.assertEqual(Path(applied["backup"]).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["model"], "claude-test")
+        self.assertEqual(data["hooks"]["PreToolUse"], json.loads(original)["hooks"]["PreToolUse"])
+        session = data["hooks"]["SessionStart"]
+        self.assertEqual(len(session), 2)
+        self.assertEqual(session[0]["hooks"][0]["command"], "/usr/local/bin/keep-hook")
+        self.assertEqual(session[1], planned["entry"])
+
+        # The merged command itself runs through the wrapper and expands $HOME.
+        env = dict(os.environ, HOME=str(self.home))
+        env.pop("AGENT_BATON_HOME", None)
+        result = subprocess.run(
+            ["sh", "-c", entry_hook["command"]], cwd=self.repo, env=env,
+            input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(self.repo),
+                              "session_id": "claude-wired"}),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hook = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(hook["hookEventName"], "SessionStart")
+        self.assertIn("PROJECT_FACT", hook["additionalContext"])
+        self.assertIn("remember --tool claude", hook["additionalContext"])
+
+        backups = set((self.home / ".claude").glob("baton-context-backup.*"))
+        after_apply = settings.read_bytes()
+        second = claude_installer.apply(self.home)
+        self.assertEqual(second["status"], "up-to-date")
+        self.assertFalse(second["applied"])
+        self.assertEqual(backups, set((self.home / ".claude").glob("baton-context-backup.*")))
+        self.assertEqual(settings.read_bytes(), after_apply)
+
+    def test_claude_installer_refuses_conflicts_invalid_settings_and_missing_runtime(self):
+        settings, _ = self._prepare_claude_settings()
+        conflict = self.home / "conflict-settings.json"
+        conflict.write_text(json.dumps({"hooks": {"SessionStart": [{
+            "matcher": "startup",
+            "hooks": [{"type": "command", "command": "python3 -I old/session-context.sh claude", "timeout": 8}],
+        }]}}), encoding="utf-8")
+        before = conflict.read_bytes()
+        self.assertEqual(claude_installer.plan(self.home, settings=conflict)["status"], "existing")
+        with self.assertRaises(ValueError):
+            claude_installer.apply(self.home, settings=conflict)
+        self.assertEqual(conflict.read_bytes(), before)
+
+        bad = self.home / "bad-settings.json"
+        bad.write_text("{not-json", encoding="utf-8")
+        for path in (bad,):
+            with self.assertRaises(ValueError):
+                claude_installer.plan(self.home, settings=path)
+        disabled = self.home / "disabled-settings.json"
+        disabled.write_text(json.dumps({
+            "disableAllHooks": True,
+            "hooks": {"SessionStart": []},
+        }), encoding="utf-8")
+        disabled_before = disabled.read_bytes()
+        for action in (claude_installer.plan, claude_installer.apply):
+            with self.assertRaises(ValueError):
+                action(self.home, settings=disabled)
+        self.assertEqual(disabled.read_bytes(), disabled_before)
+        symlink = self.home / "symlink-settings.json"
+        symlink.symlink_to(settings)
+        with self.assertRaises(ValueError):
+            claude_installer.plan(self.home, settings=symlink)
+
+        empty_home = self.home / "empty-home"
+        empty_home.mkdir()
+        missing = claude_installer.plan(empty_home)
+        self.assertTrue(any("context script is missing" in w for w in missing["warnings"]))
+        self.assertTrue(any("client-exec wrapper" in w for w in missing["warnings"]))
+        with self.assertRaises(ValueError):
+            claude_installer.apply(empty_home)
+
+    def test_claude_installer_honors_agent_baton_home_for_custom_script_location(self):
+        custom = self.home / "custom baton"
+        scripts = custom / "scripts"
+        scripts.mkdir(parents=True)
+        link = scripts / "baton_agent_context.py"
+        link.symlink_to(ROOT / "scripts" / "baton_agent_context.py")
+        with mock.patch.dict(os.environ, {"AGENT_BATON_HOME": str(custom)}):
+            planned = claude_installer.plan(self.home, no_wrapper=True)
+        self.assertEqual(planned["script"], str(link.absolute()))
+        self.assertFalse(any("context script is missing" in w for w in planned["warnings"]))
+        self.assertIn(str(link.absolute()), planned["entry"]["hooks"][0]["command"])
+
+    def test_claude_installer_concurrent_edit_and_apply_are_safe(self):
+        settings, _ = self._prepare_claude_settings()
+        real_load = claude_installer._load_settings_raw
+        calls = []
+
+        def racing_load(path):
+            data, exists, raw = real_load(path)
+            calls.append(1)
+            if len(calls) == 2 and raw is not None:
+                settings.write_bytes(raw + b"\n")
+            return data, exists, raw
+
+        with mock.patch.object(claude_installer, "_load_settings_raw", side_effect=racing_load):
+            with self.assertRaises(RuntimeError):
+                claude_installer.apply(self.home)
+        self.assertNotIn(b"baton_agent_context.py", settings.read_bytes())
+        self.assertFalse(list((self.home / ".claude").glob("baton-context-backup.*")))
+
+        # A second apply that began from a stale "missing" plan must notice the
+        # hook written by the first apply and not append a duplicate.
+        stale = claude_installer.plan(self.home)
+        self.assertEqual(stale["status"], "missing")
+        first = claude_installer.apply(self.home)
+        self.assertEqual(first["status"], "applied")
+        with mock.patch.object(claude_installer, "plan", return_value=stale):
+            second = claude_installer.apply(self.home)
+        self.assertEqual(second["status"], "up-to-date")
+        self.assertFalse(second["applied"])
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        session = data["hooks"]["SessionStart"]
+        self.assertEqual(len(session), 2)
+        self.assertEqual(sum(
+            1 for entry in session for hook in entry.get("hooks", [])
+            if "baton_agent_context.py" in str(hook.get("command", ""))
+        ), 1)
+
+    def test_doctor_warns_about_missing_claude_sessionstart_memory_hook(self):
+        claude_dir = self.home / ".claude"
+        claude_dir.mkdir()
+        settings = claude_dir / "settings.json"
+        settings.write_text(json.dumps({"hooks": {"SessionStart": []}}), encoding="utf-8")
+        store = Store(self.root)
+        with mock.patch.object(Path, "home", return_value=self.home):
+            notes = store.doctor_warnings()
+        self.assertTrue(any("Claude SessionStart memory context hook is not configured" in n
+                            for n in notes), notes)
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        data["hooks"]["SessionStart"].append({
+            "matcher": "startup|resume|clear|compact",
+            "hooks": [{"type": "command",
+                       "command": "python3 -I \"$HOME/.agent-baton/scripts/baton_agent_context.py\" --tool claude --format claude",
+                       "timeout": 8}],
+        })
+        settings.write_text(json.dumps(data), encoding="utf-8")
+        with mock.patch.object(Path, "home", return_value=self.home):
+            notes = store.doctor_warnings()
+        self.assertFalse(any("Claude SessionStart memory context hook" in n for n in notes), notes)
+
+    def test_claude_hook_status_handles_disabled_malformed_and_non_regular_settings(self):
+        claude_dir = self.home / ".claude"
+        claude_dir.mkdir()
+        settings = claude_dir / "settings.json"
+        entry = {
+            "matcher": "startup|resume|clear|compact",
+            "hooks": [{"type": "command",
+                       "command": "python3 -I baton_agent_context.py --tool claude --format claude",
+                       "timeout": 8}],
+        }
+        cases = [
+            ({"disableAllHooks": True, "hooks": {"SessionStart": [entry]}}, "disableAllHooks"),
+            ({"hooks": []}, "hooks"),
+            ({"hooks": {"SessionStart": "startup"}}, "SessionStart"),
+            ({"hooks": {"SessionStart": {}}}, "SessionStart"),
+        ]
+        for payload, needle in cases:
+            settings.write_text(json.dumps(payload), encoding="utf-8")
+            status = context.claude_hook_status(settings)
+            self.assertEqual(status["status"], "invalid", payload)
+            self.assertIn(needle, status.get("error", ""))
+        settings.write_text(json.dumps({
+            "disableAllHooks": True,
+            "hooks": {"SessionStart": [entry]},
+        }), encoding="utf-8")
+        store = Store(self.root)
+        with mock.patch.object(Path, "home", return_value=self.home):
+            notes = store.doctor_warnings()
+        self.assertTrue(any("disableAllHooks" in n for n in notes), notes)
+
+        if hasattr(os, "mkfifo"):
+            settings.unlink()
+            os.mkfifo(settings)
+            code = (
+                "import sys; sys.path.insert(0, %r); "
+                "from baton_agent_context import claude_hook_status; "
+                "print(claude_hook_status(%r)['status'])"
+            ) % (str(ROOT / "lib"), str(settings))
+            result = subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "invalid")
 
     @unittest.skipUnless(shutil.which("node"), "Node required only for native extension contract tests")
     def test_native_extension_contracts_and_failures(self):
