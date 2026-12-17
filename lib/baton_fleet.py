@@ -64,6 +64,11 @@ from baton_core import (
     text_contains_secret,
 )
 
+import baton_fleet_state as fs
+import baton_fleet_evidence as fe
+import baton_fleet_notify as fn
+import baton_fleet_prompt as fp
+
 SUPPORTED_AGENTS: Dict[str, Dict[str, str]] = {
     "claude": {
         "template": "fleet-claude",
@@ -3098,6 +3103,7 @@ class HcBackend:
         project: Optional[pathlib.Path] = None,
         ui_ctx: Optional[Dict[str, Any]] = None,
         worker_index: int = 0,
+        suppress_notify: bool = False,
     ) -> Dict[str, Any]:
         hc_term_name = sanitize_slug(f"bf-{short_tok}-{worker['name']}", max_len=30)
         run_cmd = [
@@ -3108,7 +3114,7 @@ class HcBackend:
             "--label", f"baton_mode={worker['mode']}",
         ]
         run_cmd.extend(["--cwd", str(work_cwd)])
-        if owned_coord:
+        if owned_coord or suppress_notify:
             run_cmd.append("--no-notify")
         hc_scrub = [sk for sk in ENV_SCRUB_KEYS if sk != "HC_TERMINAL_ID"]
         if machine:
@@ -3279,8 +3285,9 @@ class HcBackend:
         _record_turn_baseline(worker, baseline)
         # A combined `hc send --wait` cannot tell us whether a timeout happened
         # before or after submission. Acknowledge first and wait independently.
+        req_timeout = max(30, min(int(timeout or 30), 90))
         try:
-            res = self._hc_json(["send", worker["terminal"], message], timeout=30, check=False)
+            res = self._hc_json(["send", worker["terminal"], message], timeout=req_timeout, check=False)
         except Exception as exc:
             return _send_result(
                 {"error": str(exc), "delivery_unknown": True}, delivered=None,
@@ -3288,7 +3295,16 @@ class HcBackend:
             )
         if isinstance(res, dict) and (res.get("returncode", 0) != 0 or res.get("ok") is False):
             return _send_result(res, delivered=False)
-        if not isinstance(res, dict) or "raw" in res or not (res.get("ok") is True or res.get("terminal")):
+        # Real hc 0.1.23 returns SendResult {status, turn, started, wait}
+        # (snake_case fields, no ok/terminal); older hc/fakes return ok/terminal.
+        accepted = isinstance(res, dict) and "raw" not in res and (
+            res.get("ok") is True
+            or bool(res.get("terminal"))
+            or "status" in res
+            or "turn" in res
+            or ("started" in res and "ok" not in res)
+        )
+        if not accepted:
             return _send_result(res, delivered=None)
         if not wait_turn:
             return _send_result(res, delivered=True)
@@ -4046,6 +4062,15 @@ def get_backend(name: str) -> FleetBackend:
     raise ValueError(f"unsupported fleet backend: {name!r}")
 
 
+def fs_settle_strip(text: str) -> str:
+    from baton_fleet_settle import strip_round_markers
+    return strip_round_markers(text)
+
+
+def set_queue_paused_placeholder(queue: Dict[str, Any], worker: Any, reason: Optional[str]) -> bool:
+    return fs.set_queue_paused(queue, str(worker or ""), reason)
+
+
 class FleetManager:
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -4538,6 +4563,7 @@ class FleetManager:
         scene_spec: Optional[Dict[str, Any]] = None,
         report_writable: bool = True,
         task_type: Optional[str] = None,
+        v2_round: Optional[Dict[str, Any]] = None,
     ) -> str:
         raw_type = task_type if task_type is not None else worker.get("task_type")
         if raw_type is not None:
@@ -4650,6 +4676,31 @@ class FleetManager:
             else "      (This sandbox cannot write files. Do not attempt a report write; print the full result in your final message instead — never disable sandboxes or bypass permissions.)\n"
         )
 
+        v2_deliverable = ""
+        if v2_round is not None:
+            from baton_fleet_prompt import completion_step_v2, round_delivery_block
+            rn = int(v2_round.get("round") or 1)
+            did = str(v2_round.get("delivery_id") or "")
+            binding = str(v2_round.get("binding") or ("report_token" if report_writable else "final_message_token"))
+            if report_writable:
+                a_line = (
+                    f"   a) Write the result report to: `{report_path}` "
+                    "(overwrite this round only; never append an old report)\n"
+                )
+            else:
+                a_line = (
+                    "   a) Report file writes are unavailable in this workspace; deliver the complete result in your final reply.\n"
+                )
+            v2_deliverable = (
+                "3. Deliverable contract:\n"
+                f"{a_line}"
+                + round_delivery_block(
+                    round_num=rn, delivery_id=did, report_path=report_path,
+                    report_writable=report_writable, binding=binding,
+                )
+                + completion_step_v2(binding=binding, report_writable=report_writable)
+            )
+
         if (inherited or native) and backend_name == "hc":
             notify_step = (
                 "   b) Completion: keep the full final response and the assigned report. The coordinator collects completion from the terminal and report; do NOT invoke hc send from the worker.\n"
@@ -4667,6 +4718,18 @@ class FleetManager:
                 "      Always keep your written report and full final response; never bypass sandboxes or permissions.\n"
             )
 
+        if v2_round is not None:
+            deliverable_section = v2_deliverable
+        else:
+            deliverable_section = (
+                f"3. Deliverable contract:\n"
+                f"   a) Write the result report to: `{report_path}`\n"
+                f"{writable_fallback}"
+                "      If the assignment forbids file access or a report write is denied, do not force it; "
+                "present the full result in your final reply and note that no report file was written.\n"
+                f"      Also present the complete business result in your final reply.\n"
+                f"{notify_step}"
+            )
         return (
             f"[Baton Fleet Run {run_id} | Worker: {worker['name']} ({worker['agent']}) | Mode: {worker['mode'].upper()} | Task Type: {resolved_type}]\n"
             f"Assignment:\n{worker['task']}\n\n"
@@ -4677,22 +4740,226 @@ class FleetManager:
             f"Collaboration & Delivery Protocol (MANDATORY):\n"
             f"{brief_step}\n"
             f"2. Mode constraint: {mode_rule}\n"
-            f"3. Deliverable contract:\n"
-            f"   a) Write the result report to: `{report_path}`\n"
-            f"{writable_fallback}"
-            "      If the assignment forbids file access or a report write is denied, do not force it; "
-            "present the full result in your final reply and note that no report file was written.\n"
-            f"      Also present the complete business result in your final reply.\n"
-            f"{notify_step}"
+            f"{deliverable_section}"
         )
 
     _detect_folder_trust_keys = staticmethod(detect_folder_trust_keys)
+
+    @staticmethod
+    def _is_stewarded(manifest: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(manifest, dict) or not fs.is_protocol_v2(manifest):
+            return False
+        sup = manifest.get("supervision")
+        return isinstance(sup, dict) and sup.get("mode") == "stewarded"
+
+    def _init_v2_sidecar(
+        self,
+        *,
+        paths: fs.RunPaths,
+        epoch: int,
+        manifest_seed: Dict[str, Any],
+        launched: Sequence[Dict[str, Any]],
+        parent_addr: str,
+    ) -> None:
+        """Write initial provisional sidecar (round 1 reservations + empty queue/inbox)."""
+        final_evidence = str(manifest_seed.get("final_evidence") or "auto")
+        token_policy = str(manifest_seed.get("token_policy") or "preferred")
+        with fs.run_lock(paths):
+            ctl = fs.read_control(paths)
+            if ctl is None or int(ctl.get("epoch") or 0) != int(epoch) or str(ctl.get("state") or "") not in ("provisional", "open"):
+                raise RuntimeError("supervision control changed before sidecar initialization")
+            paths.rounds_dir.mkdir(parents=True, exist_ok=True)
+            store = fs.SidecarStore(paths)
+            state = store.load_state()
+            state.setdefault("schema", fs.SIDECAR_SCHEMA)
+            state.setdefault("run_id", paths.run_id)
+            state.setdefault("created_at", now_utc())
+            state.setdefault("workers", {})
+            state.setdefault("operation_lease", None)
+            queue = store.load_queue()
+            queue.setdefault("schema", fs.SIDECAR_SCHEMA)
+            queue.setdefault("run_id", paths.run_id)
+            queue.setdefault("created_at", now_utc())
+            queue.setdefault("workers", {})
+            inbox = store.load_inbox()
+            inbox.setdefault("schema", fs.SIDECAR_SCHEMA)
+            inbox.setdefault("run_id", paths.run_id)
+            inbox.setdefault("episodes", [])
+            inbox.setdefault("attempts", [])
+            inbox.setdefault("episode_index", {})
+            inbox.setdefault("settled_wake_sent", False)
+            rounds: List[Dict[str, Any]] = []
+            hb = fs.read_heartbeat(paths)
+            event_floor = int(hb.get("events_seq") or hb.get("snapshot_seq") or 0)
+            for rec in launched:
+                name = str(rec["name"])
+                did = str(rec.get("delivery_id") or fs.new_delivery_id())
+                rec["delivery_id"] = did
+                report_path = pathlib.Path(str(rec.get("report_path") or ""))
+                report_writable = bool(rec.get("report_writable", True))
+                if report_writable:
+                    binding = "report_token"
+                elif final_evidence == "auto":
+                    binding = "transcript_binding"
+                else:
+                    binding = "final_message_token"
+                rec["binding"] = binding
+                rec["pending_round"] = 1
+                rec["delivery_phase"] = "reserved"
+                sample = fe.sample_report(report_path)
+                baseline = {
+                    "report_exists": bool(sample.get("exists")),
+                    "report_size": sample.get("size"),
+                    "report_mtime_ns": sample.get("mtime_ns"),
+                    "report_sha256": sample.get("sha256"),
+                    "turn": int(rec.get("boot_turn") or 0),
+                }
+                rnd = fs.new_round_doc(
+                    run_id=paths.run_id, worker=name, round_num=1, delivery_id=did,
+                    prompt_sha256=str(rec.get("prompt_sha256") or ""),
+                    baseline=baseline, report_path=str(report_path),
+                    report_writable=report_writable, binding=binding,
+                    token_policy=token_policy, final_evidence=final_evidence,
+                    round_state="reserved",
+                )
+                rnd["delivery_owner"] = "dispatch"
+                rnd["event_floor_seq"] = event_floor
+                rnd["delivery_attempt_epoch"] = fs.now_epoch()
+                rounds.append(rnd)
+                state["workers"][name] = {
+                    "round": 1, "pending_round": 1, "delivery_id": did,
+                    "delivery_epoch": 0, "delivery_phase": "reserved",
+                    "phase": "reserved", "first_message": {"sent": False, "reason": "booting"},
+                    "last_delivery_unknown": False, "last_delivery_attempt_at": now_utc(),
+                    "report_path": str(report_path), "report_writable": report_writable,
+                    "binding": binding,
+                }
+            settlement = fs.rebuild_settlement(manifest_seed, rounds, queue)
+            store.commit_locked(
+                None,
+                state=state, queue=queue, settlement=settlement, inbox=inbox,
+                rounds=rounds,
+                audit_events=[{"event": "fleet_sidecar_initialized", "workers": [r["name"] for r in launched],
+                               "round": 1}],
+                expected_epoch=epoch,
+            )
+            fs.write_controller(paths, coordinator_terminal=parent_addr)
+
+    def _v2_prepare_initial_send(self, ctx: Dict[str, Any], rec: Dict[str, Any], did: str, cur_turn: int) -> None:
+        paths: fs.RunPaths = ctx["paths"]
+        epoch = int(ctx["epoch"])
+        name = str(rec["name"])
+        report_path = pathlib.Path(str(rec.get("report_path") or ""))
+        with fs.run_lock(paths):
+            store = fs.SidecarStore(paths)
+            rnd = store.load_round(name, 1, did)
+            if rnd is None:
+                return
+            sample = fe.sample_report(report_path)
+            hb = fs.read_heartbeat(paths)
+            floor = int(hb.get("events_seq") or hb.get("snapshot_seq") or 0)
+            rnd["baseline"] = {
+                "report_exists": bool(sample.get("exists")),
+                "report_size": sample.get("size"),
+                "report_mtime_ns": sample.get("mtime_ns"),
+                "report_sha256": sample.get("sha256"),
+                "turn": int(cur_turn),
+            }
+            rnd["report"]["baseline_exists"] = bool(sample.get("exists"))
+            rnd["report"]["baseline_size"] = sample.get("size")
+            rnd["report"]["baseline_mtime_ns"] = sample.get("mtime_ns")
+            rnd["report"]["baseline_sha256"] = sample.get("sha256")
+            rnd["event_floor_seq"] = floor
+            rnd["delivery_attempt_at"] = now_utc()
+            rnd["delivery_attempt_epoch"] = fs.now_epoch()
+            rnd["updated_at"] = now_utc()
+            state = store.load_state()
+            sw = store.state_worker(state, name)
+            sw["last_delivery_attempt_at"] = now_utc()
+            sw["delivery_phase"] = "sending"
+            sw["phase"] = "reserved"
+            store.commit_locked(
+                None, state=state, rounds=[rnd],
+                audit_events=[{"event": "fleet_initial_send_attempt", "worker": name, "round": 1,
+                               "delivery_id": did, "turn_baseline": int(cur_turn), "event_floor_seq": floor}],
+                expected_epoch=epoch,
+            )
+
+    def _v2_record_initial_result(self, ctx: Dict[str, Any], rec: Dict[str, Any], did: str, sres: Dict[str, Any], outcome: str) -> None:
+        paths: fs.RunPaths = ctx["paths"]
+        epoch = int(ctx["epoch"])
+        name = str(rec["name"])
+        now = fs.now_epoch()
+        with fs.run_lock(paths):
+            store = fs.SidecarStore(paths)
+            rnd = store.load_round(name, 1, did)
+            if rnd is None:
+                return
+            state = store.load_state()
+            sw = store.state_worker(state, name)
+            audit: List[Dict[str, Any]] = []
+            if outcome == "delivered":
+                rnd["state"] = "delivered"
+                rnd["delivery_confirmed_by"] = "backend_ack"
+                rnd["delivered_at"] = now_utc()
+                rnd["delivered_epoch"] = now
+                parsed = sres.get("result") if isinstance(sres, dict) else None
+                rnd["send_result"] = {k: parsed.get(k) for k in ("ok", "terminal", "status", "turn", "started") if isinstance(parsed, dict) and k in parsed}
+                sw.update({
+                    "round": 1, "accepted_round": 1, "pending_round": None,
+                    "delivery_confirmed_by": "backend_ack", "delivery_id": did,
+                    "delivery_phase": "delivered", "phase": "running",
+                    "last_delivery_unknown": False, "first_message": {"sent": True},
+                    "last_delivered_at": now_utc(), "last_wait_timeout": False, "last_wait_error": False,
+                })
+                sw.pop("pending_round", None)
+                audit.append({"event": "fleet_round_delivered", "worker": name, "round": 1,
+                              "delivery_id": did, "confirmed_by": "backend_ack"})
+            elif outcome == "unknown":
+                rnd["state"] = "delivery_unknown"
+                rnd["delivery_unknown"] = True
+                rnd["delivery_unknown_at"] = now_utc()
+                rnd["send_result"] = {"error": "submission acknowledgement lost"}
+                sw.update({
+                    "pending_round": 1, "delivery_id": did, "last_delivery_unknown": True,
+                    "delivery_phase": "unknown", "phase": "delivery_unknown",
+                    "first_message": {"sent": False, "delivery_unknown": True,
+                                      "reason": f"submission acknowledgement lost for {name}; inspect before retrying"},
+                })
+                audit.append({"event": "fleet_round_delivery_unknown", "worker": name, "round": 1,
+                              "delivery_id": did})
+            else:
+                err_detail = sres.get("result") if isinstance(sres, dict) else sres
+                rnd["state"] = "failed"
+                rnd["outcome"] = "delivery_failed"
+                rnd["final_reason"] = f"initial delivery failed: {err_detail}"
+                rnd["settled_at"] = now_utc()
+                sw.update({
+                    "delivery_phase": "failed", "phase": "failed", "last_delivery_unknown": False,
+                    "first_message": {"sent": False, "reason": f"failed to deliver initial prompt to {name}: {err_detail}"},
+                })
+                sw.pop("pending_round", None)
+                audit.append({"event": "fleet_round_delivery_failed", "worker": name, "round": 1,
+                              "delivery_id": did, "error": str(err_detail)})
+            rnd["updated_at"] = now_utc()
+            rounds = store.list_rounds()
+            # replace in-memory list copy for settlement rebuild
+            rounds = [rnd if (r.get("worker") == name and int(r.get("round") or 0) == 1 and r.get("delivery_id") == did) else r for r in rounds]
+            # Build settlement against the full worker roster known at dispatch time.
+            roster = ctx.get("worker_names") or [name]
+            settlement = fs.rebuild_settlement({"workers": [{"name": n} for n in roster]}, rounds, store.load_queue())
+            store.commit_locked(
+                None, state=state, settlement=settlement, rounds=[rnd], audit_events=audit,
+                expected_epoch=epoch,
+            )
 
     def _bootstrap_and_deliver(
         self,
         backend: FleetBackend,
         items: Sequence[Tuple[Dict[str, Any], str]],
         boot_timeout: float = 25.0,
+        *,
+        v2_ctx: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Concurrently clear controlled sandbox folder-trust prompts and deliver initial prompts once ready."""
         if not items:
@@ -4793,7 +5060,10 @@ class FleetManager:
                     _record_turn_baseline(rec, _snapshot_turn_baseline(rec, osc_turn=cur_turn))
                     rec["pending_round"] = 1
                     rec["last_delivery_attempt_at"] = now_utc()
-                    rec["delivery_id"] = secrets.token_hex(12)
+                    did = str(rec.get("delivery_id") or secrets.token_hex(12))
+                    rec["delivery_id"] = did
+                    if v2_ctx is not None:
+                        self._v2_prepare_initial_send(v2_ctx, rec, did, cur_turn)
                     try:
                         sres = backend.send_message(rec, prompt, wait_turn=False, timeout=20)
                     except Exception as exc:
@@ -4805,6 +5075,13 @@ class FleetManager:
                         rec["last_delivered_at"] = now_utc()
                         rec["last_delivery_unknown"] = False
                         rec["first_message"] = {"sent": True}
+                        if v2_ctx is not None:
+                            rec["delivery_confirmed_by"] = "backend_ack"
+                            rec["delivery_phase"] = "delivered"
+                            rec["round"] = 1
+                            rec["accepted_round"] = 1
+                            rec["phase"] = "running"
+                            self._v2_record_initial_result(v2_ctx, rec, did, sres, "delivered")
                         del pending[addr]
                         continue
                     if "delivered" in sres and sres["delivered"] is None:
@@ -4813,6 +5090,10 @@ class FleetManager:
                             "sent": False, "delivery_unknown": True,
                             "reason": f"submission acknowledgement lost for {rec['name']}; inspect before retrying",
                         }
+                        if v2_ctx is not None:
+                            rec["delivery_phase"] = "unknown"
+                            rec["phase"] = "delivery_unknown"
+                            self._v2_record_initial_result(v2_ctx, rec, did, sres, "unknown")
                         del pending[addr]
                         continue
                     send_failures[addr] = send_failures.get(addr, 0) + 1
@@ -4822,6 +5103,10 @@ class FleetManager:
                             "sent": False,
                             "reason": f"failed to deliver prompt to {rec['name']} ({addr}) after {send_failures[addr]} attempts: {err_detail}",
                         }
+                        if v2_ctx is not None:
+                            rec["delivery_phase"] = "failed"
+                            rec["phase"] = "failed"
+                            self._v2_record_initial_result(v2_ctx, rec, did, sres, "failed")
                         del pending[addr]
                         continue
 
@@ -4858,6 +5143,12 @@ class FleetManager:
         permission_policy: Optional[str] = None,
         parent_context: Optional[str] = None,
         stage: Optional[str] = None,
+        watch_notify: Optional[str] = None,
+        close_grace_seconds: Optional[int] = None,
+        no_close_grace: bool = False,
+        final_evidence: str = "auto",
+        token_policy: str = "preferred",
+        require_supervision: bool = False,
     ) -> Dict[str, Any]:
         from baton_fleet_permissions import load_parent_context, public_launch_command, public_permission_record
         from baton_fleet_web import validate_domains
@@ -4897,6 +5188,21 @@ class FleetManager:
             from baton_cast import load_scene
             scene_spec = load_scene(scene)
 
+        notify_policy = fs.validate_notify_policy(
+            watch_notify if watch_notify is not None
+            else ((scene_spec or {}).get("notify_policy") or fs.DEFAULT_NOTIFY_POLICY)
+        )
+        final_evidence = fs.validate_final_evidence(final_evidence)
+        token_policy = fs.validate_token_policy(token_policy)
+        if no_close_grace and close_grace_seconds is not None:
+            raise ValueError("--no-close-grace cannot be combined with --close-grace-seconds")
+        if no_close_grace:
+            close_grace = {"enabled": False, "seconds": 0}
+        elif close_grace_seconds is not None:
+            close_grace = {"enabled": True, "seconds": fs.validate_close_grace_seconds(close_grace_seconds)}
+        else:
+            close_grace = fs.default_close_grace()
+
         visible = (not bg) and (not floating) and (split is not False)
 
         raw_backend = (backend or os.environ.get("BATON_FLEET_BACKEND") or "auto").strip().lower()
@@ -4912,6 +5218,10 @@ class FleetManager:
                 raise ValueError("parent context does not match the selected backend's caller terminal")
         if floating and backend_name != "hc":
             raise ValueError(f"--float is only supported with the 'hc' backend (resolved backend: {backend_name!r})")
+        if require_supervision and (backend_name != "hc" or machine is not None or not caller_terminal):
+            raise ValueError(
+                "--require-supervision requires a local hc backend with a live coordinator terminal (HC_TERMINAL_ID) and events support"
+            )
         if visible and (machine or backend_name == "pty" or (backend_name == "tmux" and not _in_target_tmux())):
             if split is True:
                 raise ValueError("--split requires a local active Herdr UI or the caller's tmux session; no background fallback")
@@ -4963,6 +5273,14 @@ class FleetManager:
         ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
         run_id = f"fl-{ts_slug}-{short_tok}"
 
+        candidate_local_hc = (backend_name == "hc" and machine is None and bool(caller_terminal))
+        events_supported = False
+        if candidate_local_hc:
+            from baton_fleet_steward import probe_events_support
+            events_supported = probe_events_support(run_id)
+        if require_supervision and not events_supported:
+            raise RuntimeError("--require-supervision: local hc events stream handshake is unavailable")
+
         ui_ctx: Dict[str, Any] = (
             rt.prepare_ui(project, short_tok, machine=machine, visible=visible or floating)
             if hasattr(rt, "prepare_ui") else {}
@@ -4978,6 +5296,23 @@ class FleetManager:
         workers_dir = rdir / "workers"
         sandboxes_dir = rdir / "sandboxes"
         workers_dir.mkdir(parents=True, exist_ok=True)
+        v2_paths = fs.RunPaths(rdir.parent, run_id)
+        supervision_mode = "unsupported"
+        supervision_reason = "local_hc_coordinator"
+        supervision_degraded_reason: Optional[str] = None
+        supervision_epoch: Optional[int] = None
+        handshake_ready = False
+        if backend_name != "hc":
+            supervision_reason = f"backend_{backend_name}"
+        elif machine is not None:
+            supervision_reason = "remote_machine"
+        elif not caller_terminal:
+            supervision_reason = "owned_coordinator"
+        elif not events_supported:
+            supervision_mode = "degraded"
+            supervision_degraded_reason = "events_unsupported"
+        else:
+            supervision_mode = "pending_handshake"
 
         # One verification per dispatch for all codex :ro: workers (same binary, same report dir).
         # A remote `--on` machine runs a different codex than the one probed here, so it stays legacy.
@@ -4997,6 +5332,38 @@ class FleetManager:
         peek_terminal: Optional[str] = None
         try:
             parent_addr, owned_coord = rt.prepare_parent(project, run_id, short_tok, ts_slug)
+            if supervision_mode == "pending_handshake":
+                if owned_coord:
+                    supervision_mode = "unsupported"
+                    supervision_reason = "owned_coordinator"
+                else:
+                    from baton_fleet_steward import start_sentinel, stop_supervisor
+                    epoch_candidate = secrets.randbelow(2**31 - 1) + 1
+                    fs.create_provisional_control(
+                        v2_paths,
+                        owner_pid=os.getpid(),
+                        owner_lstart=fs.pid_start(os.getpid()),
+                        boot_id=fs.host_boot_id(),
+                        workers=[w["name"] for w in parsed_workers],
+                        epoch=epoch_candidate,
+                    )
+                    hs = start_sentinel(v2_paths, project, epoch=epoch_candidate, wait_ready=True)
+                    if hs.get("ok") and hs.get("ready"):
+                        supervision_epoch = epoch_candidate
+                        supervision_mode = "stewarded"
+                        supervision_reason = "local_hc_coordinator"
+                        handshake_ready = True
+                    else:
+                        supervision_mode = "degraded"
+                        supervision_reason = "local_hc_coordinator"
+                        supervision_degraded_reason = str(hs.get("reason") or "handshake_failed")
+                        try:
+                            stop_supervisor(v2_paths, timeout=2.0)
+                        except Exception:
+                            pass
+                        fs.clear_stale_control_files(v2_paths)
+                        if require_supervision:
+                            raise RuntimeError(f"--require-supervision: events handshake failed ({supervision_degraded_reason})")
 
             diff_block = ""
             review_diff_path: Optional[pathlib.Path] = None
@@ -5049,6 +5416,21 @@ class FleetManager:
                 report_writable = not (
                     policy == "restricted" and w["mode"] == "ro" and w["agent"] == "codex" and codex_profile_token is None
                 )
+                planned_delivery_id: Optional[str] = None
+                planned_binding: Optional[str] = None
+                v2_round_spec: Optional[Dict[str, Any]] = None
+                if supervision_mode == "stewarded":
+                    planned_delivery_id = fs.new_delivery_id()
+                    if report_writable:
+                        planned_binding = "report_token"
+                    elif final_evidence == "auto":
+                        planned_binding = "transcript_binding"
+                    else:
+                        planned_binding = "final_message_token"
+                    v2_round_spec = {
+                        "round": 1, "delivery_id": planned_delivery_id,
+                        "binding": planned_binding,
+                    }
                 prompt = self._build_worker_prompt(
                     run_id=run_id,
                     worker=w,
@@ -5061,9 +5443,10 @@ class FleetManager:
                     scene_spec=scene_spec,
                     report_writable=report_writable,
                     task_type=w["task_type"],
+                    v2_round=v2_round_spec,
                 )
 
-                spawn_meta = rt.spawn_worker(
+                spawn_kwargs: Dict[str, Any] = dict(
                     run_id=run_id,
                     worker=w,
                     work_cwd=work_cwd,
@@ -5081,6 +5464,17 @@ class FleetManager:
                     ui_ctx=ui_ctx,
                     worker_index=w_idx,
                 )
+                if supervision_mode == "stewarded" or (
+                    backend_name == "hc" and machine is None and notify_policy == "none"
+                ):
+                    spawn_kwargs["suppress_notify"] = True
+                try:
+                    spawn_meta = rt.spawn_worker(**spawn_kwargs)
+                except TypeError as exc:
+                    if "suppress_notify" not in str(exc):
+                        raise
+                    spawn_kwargs.pop("suppress_notify", None)
+                    spawn_meta = rt.spawn_worker(**spawn_kwargs)
 
                 rec: Dict[str, Any] = {
                     "name": w_name,
@@ -5102,6 +5496,12 @@ class FleetManager:
                     "boot_turn": 0,
                     "first_message": {"sent": False, "reason": "booting"},
                 }
+                if planned_delivery_id is not None:
+                    rec["delivery_id"] = planned_delivery_id
+                    rec["binding"] = planned_binding
+                    rec["pending_round"] = 1
+                    rec["delivery_phase"] = "reserved"
+                    rec["prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
                 rec.update(spawn_meta)
                 launched.append(rec)
                 pending_deliveries.append((rec, prompt))
@@ -5109,7 +5509,29 @@ class FleetManager:
             if visible and hasattr(rt, "arrange_ui"):
                 rt.arrange_ui(ui_ctx, launched, short_tok)
 
-            self._bootstrap_and_deliver(rt, pending_deliveries)
+            v2_ctx: Optional[Dict[str, Any]] = None
+            if supervision_mode == "stewarded":
+                if supervision_epoch is None:
+                    raise RuntimeError("stewarded dispatch missing supervision epoch")
+                manifest_seed = {
+                    "run_id": run_id, "backend": backend_name, "is_git": is_git,
+                    "project": str(project), "status": "running",
+                    "parent_terminal": parent_addr, "owned_coordinator": owned_coord,
+                    "workers": [{"name": rec["name"]} for rec in launched],
+                    "final_evidence": final_evidence, "token_policy": token_policy,
+                }
+                self._init_v2_sidecar(
+                    paths=v2_paths, epoch=supervision_epoch,
+                    manifest_seed=manifest_seed, launched=launched, parent_addr=parent_addr,
+                )
+                v2_ctx = {
+                    "paths": v2_paths, "epoch": supervision_epoch,
+                    "worker_names": [rec["name"] for rec in launched],
+                }
+            if v2_ctx is not None:
+                self._bootstrap_and_deliver(rt, pending_deliveries, v2_ctx=v2_ctx)
+            else:
+                self._bootstrap_and_deliver(rt, pending_deliveries)
 
             if floating:
                 failed = [rec for rec in launched if not rec.get("first_message", {}).get("sent")]
@@ -5120,9 +5542,105 @@ class FleetManager:
                     )
                     raise RuntimeError(f"--float requires initial delivery to every worker: {details}")
                 peek_terminal = rt.peek_ui(ui_ctx, launched)
+            manifest: Dict[str, Any] = {
+                "run_id": run_id,
+                "backend": backend_name,
+                "project": str(project),
+                "is_git": is_git,
+                "visible": visible,
+                "display_mode": display_mode,
+                "permissions": public_permission_record(policy, inherited_context),
+                "goal": goal.strip(),
+                "task_type": req_task_type,
+                "scene": scene_spec["id"] if scene_spec else None,
+                "scene_after": scene_spec["after"] if scene_spec else None,
+                "scene_max_rounds": scene_spec["max_rounds"] if scene_spec else None,
+                "review_diff_path": str(review_diff_path) if review_diff_path else None,
+                "created_at": now_utc(),
+                "status": "running",
+                "parent_terminal": parent_addr,
+                "owned_coordinator": owned_coord,
+                "machine": machine,
+                "brief_path": str(brief_path),
+                "pre_porcelain": pre_porcelain,
+                "pre_dirty_stats": pre_dirty_stats,
+                "pre_snapshot": pre_snapshot,
+                "codex_ro_profile": "enabled" if codex_profile_token else ("fallback" if codex_profile_fallback else None),
+                "context_files": list(context_files),
+                "notes": list(notes),
+                "workers": launched,
+            }
+            if supervision_mode == "stewarded":
+                supervision_doc = fs.make_supervision(
+                    "stewarded", "local_hc_coordinator",
+                    capabilities=fs.event_capabilities(True, True),
+                )
+            elif supervision_mode == "degraded":
+                supervision_doc = fs.make_supervision(
+                    "degraded", "local_hc_coordinator",
+                    capabilities=fs.event_capabilities(events_supported, True),
+                    degraded_reason=supervision_degraded_reason,
+                )
+            else:
+                mode_label = "unsupported" if supervision_mode in ("unsupported", "pending_handshake") else supervision_mode
+                supervision_doc = fs.make_supervision(
+                    "unsupported" if mode_label != "stewarded" else "stewarded",
+                    supervision_reason,
+                    capabilities=fs.event_capabilities(False, False),
+                )
+            manifest["supervision"] = supervision_doc
+            if supervision_mode in ("stewarded", "degraded"):
+                manifest.update({
+                    "fleet_schema": fs.FLEET_SCHEMA,
+                    "round_protocol": fs.ROUND_PROTOCOL,
+                    "settle_protocol": fs.SETTLE_PROTOCOL,
+                    "notify_policy": notify_policy,
+                    "close_grace": close_grace,
+                    "token_policy": token_policy,
+                    "final_evidence": final_evidence,
+                    "warm_lifetime": "follow_coordinator",
+                })
+            if ui_ctx.get("actual_tab_id"):
+                manifest["herdr_tab"] = ui_ctx["actual_tab_id"]
+            if ui_ctx.get("actual_tab_id") or ui_ctx.get("stage_window"):
+                manifest["stage_tab"] = ui_ctx.get("actual_tab_id") or ui_ctx["stage_window"]
+                manifest["stage_name"] = ui_ctx["stage_name"]
+                manifest["stage_in_main_tab"] = bool(ui_ctx.get("stage_in_main_tab"))
+            if floating and peek_terminal:
+                manifest["peek_terminal"] = peek_terminal
+            if supervision_mode == "stewarded":
+                if supervision_epoch is None:
+                    raise RuntimeError("stewarded dispatch missing supervision epoch")
+                with fs.run_lock(v2_paths):
+                    ctl = fs.read_control(v2_paths)
+                    if ctl is None or int(ctl.get("epoch") or 0) != int(supervision_epoch) or str(ctl.get("state") or "") != "provisional":
+                        raise RuntimeError("supervision control changed before manifest publication")
+                    self.save_manifest(project, manifest, is_git=is_git)
+                    fs.transition_control(
+                        v2_paths, expected_epoch=supervision_epoch, state="open",
+                        extra={"opened_at": now_utc(), "manifest_published": True},
+                    )
+                    try:
+                        fs.write_controller(v2_paths, coordinator_terminal=parent_addr)
+                    except Exception:
+                        pass
+            else:
+                self.save_manifest(project, manifest, is_git=is_git)
+            atomic_write(self._fleets_dir(project, is_git=is_git) / "latest", run_id + "\n", mode=0o644)
         except Exception:
             # Never remove a potentially live worker's cwd. Keep a recoverable
             # manifest even if dispatch failed before publishing latest.
+            if supervision_mode == "stewarded" or supervision_epoch is not None:
+                try:
+                    fs.transition_control(v2_paths, expected_epoch=supervision_epoch, state="closing",
+                                          extra={"reason": "dispatch_rollback"})
+                except Exception:
+                    pass
+                try:
+                    from baton_fleet_steward import stop_supervisor
+                    stop_supervisor(v2_paths, timeout=3.0)
+                except Exception:
+                    pass
             errors = self._terminate_batch(rt, launched, owned_coord, parent_addr)
             parent_cleaned = owned_coord and not errors
             boxes = [(str(path), kind) for path, kind in created_sandboxes]
@@ -5133,6 +5651,19 @@ class FleetManager:
                     shutil.rmtree(rdir)
                 except OSError as exc:
                     errors.append(f"run directory: {exc}")
+            if not errors and supervision_epoch is not None:
+                try:
+                    fs.clear_stale_control_files(v2_paths)
+                except Exception:
+                    pass
+                for leftover in (
+                    v2_paths.fleets_dir / f".{run_id}.sentinel.log",
+                    v2_paths.fleets_dir / f".{run_id}.steward.log",
+                ):
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
             if errors:
                 self.save_manifest(project, {
                     "run_id": run_id, "backend": backend_name, "is_git": is_git,
@@ -5156,44 +5687,6 @@ class FleetManager:
             if need_os_open:
                 _open_macos_terminal_commands([str(w.get("attach_cmd") or "") for w in launched], title=f"fleet:{short_tok}")
 
-        manifest: Dict[str, Any] = {
-            "run_id": run_id,
-            "backend": backend_name,
-            "project": str(project),
-            "is_git": is_git,
-            "visible": visible,
-            "display_mode": display_mode,
-            "permissions": public_permission_record(policy, inherited_context),
-            "goal": goal.strip(),
-            "task_type": req_task_type,
-            "scene": scene_spec["id"] if scene_spec else None,
-            "scene_after": scene_spec["after"] if scene_spec else None,
-            "scene_max_rounds": scene_spec["max_rounds"] if scene_spec else None,
-            "review_diff_path": str(review_diff_path) if review_diff_path else None,
-            "created_at": now_utc(),
-            "status": "running",
-            "parent_terminal": parent_addr,
-            "owned_coordinator": owned_coord,
-            "machine": machine,
-            "brief_path": str(brief_path),
-            "pre_porcelain": pre_porcelain,
-            "pre_dirty_stats": pre_dirty_stats,
-            "pre_snapshot": pre_snapshot,
-            "codex_ro_profile": "enabled" if codex_profile_token else ("fallback" if codex_profile_fallback else None),
-            "context_files": list(context_files),
-            "notes": list(notes),
-            "workers": launched,
-        }
-        if ui_ctx.get("actual_tab_id"):
-            manifest["herdr_tab"] = ui_ctx["actual_tab_id"]
-        if ui_ctx.get("actual_tab_id") or ui_ctx.get("stage_window"):
-            manifest["stage_tab"] = ui_ctx.get("actual_tab_id") or ui_ctx["stage_window"]
-            manifest["stage_name"] = ui_ctx["stage_name"]
-            manifest["stage_in_main_tab"] = bool(ui_ctx.get("stage_in_main_tab"))
-        if floating and peek_terminal:
-            manifest["peek_terminal"] = peek_terminal
-        self.save_manifest(project, manifest, is_git=is_git)
-        atomic_write(self._fleets_dir(project, is_git=is_git) / "latest", run_id + "\n", mode=0o644)
 
         summary_txt = (
             f"Dispatched fleet {run_id} ({backend_name}, {len(launched)} workers: "
@@ -5217,6 +5710,1061 @@ class FleetManager:
             })
         return manifest
 
+    # ------------------------------------------------------------------
+    # Warm-round-v1 sidecar helpers / Steward integration (Phase 1)
+    # ------------------------------------------------------------------
+
+    def _run_paths(self, project: pathlib.Path, run_id: str, is_git: bool) -> fs.RunPaths:
+        fdir = self._fleets_dir(project, is_git=is_git).resolve()
+        return fs.RunPaths(fdir, run_id)
+
+    def _v2_owned(self, paths: fs.RunPaths, manifest: Dict[str, Any]) -> bool:
+        controller = fs.read_controller(paths)
+        if not isinstance(controller, dict) or not fs.controller_lease_fresh(controller):
+            return False
+        ct = str(controller.get("coordinator_terminal") or "")
+        parent = str(manifest.get("parent_terminal") or "")
+        if parent and ct != parent:
+            return False
+        env_term = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+        if env_term and env_term != ct:
+            return False
+        return True
+
+    def _touch_controller(self, paths: fs.RunPaths, manifest: Dict[str, Any]) -> None:
+        env_term = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+        parent = str(manifest.get("parent_terminal") or "")
+        if env_term and parent and env_term == parent:
+            try:
+                fs.refresh_controller_lease(paths, terminal=env_term)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _v2_supervisable(manifest: Dict[str, Any]) -> bool:
+        if manifest.get("status") not in ("running", "settled"):
+            return False
+        if not manifest.get("workers"):
+            return False
+        return any(w.get("status") != "stopped" for w in manifest.get("workers", []))
+
+    @staticmethod
+    def _v2_has_live_warm_worker(manifest: Dict[str, Any]) -> bool:
+        """Probe the manifest's warm workers; true only while one is live."""
+        from baton_fleet_steward import hc_json_call
+        for w in manifest.get("workers") or []:
+            if w.get("status") == "stopped":
+                continue
+            addr = str(w.get("terminal") or "")
+            if not addr:
+                continue
+            try:
+                call = hc_json_call(["get", addr], timeout=3.0)
+            except Exception:
+                continue
+            parsed = call.get("parsed") if isinstance(call, dict) else None
+            if isinstance(parsed, dict) and str(parsed.get("state") or "") == "live":
+                return True
+        return False
+
+    @staticmethod
+    def _v2_invalidate_verification(manifest: Dict[str, Any], worker_name: str, reason: str) -> bool:
+        verifications = manifest.get("verifications")
+        if isinstance(verifications, dict) and worker_name in verifications:
+            prev = verifications[worker_name]
+            verifications[worker_name] = {
+                **(prev if isinstance(prev, dict) else {}),
+                "passed": False, "stale": True, "stale_reason": reason,
+            }
+            return True
+        return False
+
+    def _v2_ensure(
+        self,
+        paths: fs.RunPaths,
+        project: pathlib.Path,
+        manifest: Dict[str, Any],
+        *,
+        allow_start: bool = True,
+        refresh_controller: bool = False,
+    ) -> Dict[str, Any]:
+        from baton_fleet_steward import ensure_supervisor, sentinel_alive
+        if fs.is_tombstoned(paths):
+            return {"ok": False, "started": False, "reason": "tombstoned"}
+        ctl = fs.read_control(paths)
+        if ctl is not None and str(ctl.get("state") or "") in ("closing", "closed"):
+            return {"ok": False, "started": False, "reason": f"control_{ctl.get('state')}"}
+        with fs.run_lock(paths):
+            if refresh_controller:
+                self._touch_controller(paths, manifest)
+            if sentinel_alive(paths):
+                return {"ok": True, "started": False, "already_running": True}
+            latest = fs.read_json(paths.manifest, None)
+            if isinstance(latest, dict):
+                manifest = latest
+            owned = self._v2_owned(paths, manifest)
+            if not owned:
+                return {"ok": False, "started": False, "reason": "coordinator_not_attached"}
+            if not allow_start:
+                return {"ok": False, "started": False, "reason": "supervisor_not_running"}
+            if not self._v2_supervisable(manifest):
+                return {"ok": False, "started": False, "reason": "not_supervisable"}
+            if not self._v2_has_live_warm_worker(manifest):
+                return {"ok": False, "started": False, "reason": "no_live_worker"}
+            return ensure_supervisor(paths, project, manifest, owned=True, supervisable=True)
+
+    def _v2_mark_supervision_degraded(self, paths: fs.RunPaths, manifest: Dict[str, Any], worker: Optional[str], reason: str) -> List[Dict[str, Any]]:
+        """Degrade supervision under run lock and pause affected queue workers."""
+        planned: List[Dict[str, Any]] = []
+        epoch = (fs.read_control(paths) or {}).get("epoch")
+        with fs.run_lock(paths):
+            latest = read_json_safe(paths.manifest) or manifest
+            if fs.is_tombstoned(paths):
+                return []
+            sup = fs.make_supervision("degraded", (latest.get("supervision") or {}).get("reason") or "local_hc_coordinator",
+                                      capabilities=fs.event_capabilities(False, True),
+                                      degraded_reason="supervisor_unavailable",
+                                      extra={"degraded_detail": reason})
+            latest["supervision"] = sup
+            store = fs.SidecarStore(paths)
+            state = store.load_state()
+            queue = store.load_queue()
+            inbox = store.load_inbox()
+            names = [worker] if worker else [str(w.get("name") or "") for w in latest.get("workers", [])]
+            for wn in names:
+                if not wn:
+                    continue
+                fs.set_queue_paused(queue, wn, "paused_no_supervisor", reason)
+            ev = fn.make_pending_event(kind="steward_degraded", worker=worker, wake=True, detail=reason)
+            fn.record_episode(inbox, run_id=paths.run_id, worker=worker, round_num=None,
+                              kind="steward_degraded", detail=reason, tier=2, wake=True)
+            planned = fn.plan_tier2_wakes(inbox, latest, pending_events=[ev])
+            store.commit_locked(
+                latest, state=state, queue=queue, inbox=inbox,
+                audit_events=[{"event": "fleet_supervision_degraded", "worker": worker, "reason": "supervisor_unavailable", "detail": reason}],
+                expected_epoch=epoch,
+            )
+        if planned:
+            try:
+                from baton_fleet_steward import execute_tier2_attempts
+                execute_tier2_attempts(paths, latest, planned)
+            except Exception:
+                pass
+        return planned
+
+    def _send_v2(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest: Dict[str, Any],
+        worker_name: str,
+        message: str,
+        *,
+        wait_turn: bool,
+        timeout: int,
+        followup: bool,
+        force: bool,
+        steer: bool,
+        require_supervision: bool,
+    ) -> Dict[str, Any]:
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        target0 = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
+        if target0 is None:
+            known = ", ".join(w["name"] for w in manifest.get("workers", []))
+            raise ValueError(f"unknown worker {worker_name!r} in {rid}; available: {known}")
+        if target0.get("status") == "stopped" or manifest.get("status") in ("cleaned", "cleanup_failed", "cleaning"):
+            raise ValueError(f"worker {worker_name!r} is stopped or cleaned; dispatch a new worker instead")
+        if fs.is_tombstoned(paths):
+            raise ValueError(f"fleet run {rid} is cleaning or cleaned")
+
+        ensure_res = self._v2_ensure(paths, project, manifest, allow_start=True, refresh_controller=True)
+        if not ensure_res.get("ok"):
+            reason = str(ensure_res.get("reason") or "supervisor_unavailable")
+            if reason == "no_live_worker":
+                raise ValueError(f"worker {worker_name!r} terminal is no longer live; dispatch a new worker instead")
+            if reason == "not_supervisable":
+                raise ValueError(f"fleet run {rid} is not supervisable in its current state")
+            if not self._v2_owned(paths, manifest):
+                raise RuntimeError(f"coordinator lease not attached for {rid}: {reason}; run from the owning coordinator or re-attach")
+            if require_supervision:
+                raise RuntimeError(f"supervision required for send to {worker_name!r} in {rid}: {reason}")
+            # Enqueue the message but mark it clearly paused until a steward is available.
+            epoch = (fs.read_control(paths) or {}).get("epoch")
+            with fs.run_lock(paths):
+                latest = fs.read_json(paths.manifest, None) or manifest
+                store = fs.SidecarStore(paths)
+                state = store.load_state()
+                queue = store.load_queue()
+                inbox = store.load_inbox()
+                sw = store.state_worker(state, worker_name)
+                item = fs.enqueue_item(queue, worker_name, message, followup=followup,
+                                       scene_id=latest.get("scene"), source="fleet send")
+                sw["delivery_epoch"] = int(sw.get("delivery_epoch") or 0) + 1
+                self._v2_invalidate_verification(latest, worker_name, f"invalidated by queued send ({item['queue_id']})")
+                fs.set_queue_paused(queue, worker_name, "paused_no_supervisor", reason)
+                settlement = fs.rebuild_settlement(latest, store.list_rounds(), queue)
+                if latest.get("status") == "settled":
+                    latest["status"] = "running"
+                latest["supervision"] = fs.make_supervision(
+                    "degraded", (latest.get("supervision") or {}).get("reason") or "local_hc_coordinator",
+                    capabilities=fs.event_capabilities(False, True), degraded_reason="supervisor_unavailable",
+                    extra={"degraded_detail": reason},
+                )
+                store.commit_locked(
+                    latest, state=state, queue=queue, settlement=settlement, inbox=inbox,
+                    audit_events=[{"event": "fleet_send_queued_no_supervisor", "worker": worker_name,
+                                   "queue_id": item["queue_id"], "reason": reason}],
+                    expected_epoch=epoch,
+                )
+            self._touch_controller(paths, manifest)
+            return {
+                "ok": False, "accepted": True, "queued": True, "delivered": None, "settled": False,
+                "timed_out": False, "supervision_degraded": True,
+                "result": {"queue_id": item["queue_id"], "state": "queued", "paused_reason": "paused_no_supervisor"},
+                "run_id": rid, "backend": manifest.get("backend") or "hc", "worker": worker_name,
+                "round": None, "terminal": target0.get("terminal"), "queue_id": item["queue_id"],
+                "paused_reason": "paused_no_supervisor",
+                "message": f"queued but supervision degraded ({reason}); pending delivery until a steward is available; do not assume delivery",
+            }
+
+        epoch = (fs.read_control(paths) or {}).get("epoch")
+        steer_result: Optional[Dict[str, Any]] = None
+        queued_item: Optional[Dict[str, Any]] = None
+        steer_round: Optional[Dict[str, Any]] = None
+        terminal = str(target0.get("terminal") or "")
+        cur_round = int((target0.get("round") or 1))
+        with fs.run_lock(paths):
+            ctl = fs.read_control(paths)
+            if fs.is_tombstoned(paths) or (ctl is not None and str(ctl.get("state") or "") in ("closing", "closed")):
+                raise ValueError(f"fleet run {rid} is closing or cleaned")
+            latest = fs.read_json(paths.manifest, None)
+            if not isinstance(latest, dict):
+                raise FileNotFoundError(f"fleet manifest not found for {rid}")
+            target = next((w for w in latest.get("workers", []) if w["name"] == worker_name), None)
+            if target is None:
+                raise ValueError(f"unknown worker {worker_name!r} in {rid}")
+            if target.get("status") == "stopped" or latest.get("status") in ("cleaned", "cleanup_failed", "cleaning"):
+                raise ValueError(f"worker {worker_name!r} is stopped or cleaned; dispatch a new worker instead")
+            from baton_fleet_steward import hc_get_terminal
+            probe = hc_get_terminal(str(target.get("terminal") or ""))
+            if probe.get("ok"):
+                info = probe.get("info") if isinstance(probe.get("info"), dict) else {}
+                if str(info.get("state") or "live") != "live":
+                    raise ValueError(f"worker {worker_name!r} terminal is no longer live ({info.get('state') or 'finished'}); dispatch a new worker instead")
+            elif probe.get("missing"):
+                raise ValueError(f"worker {worker_name!r} terminal is missing; dispatch a new worker instead")
+            store = fs.SidecarStore(paths)
+            state = store.load_state()
+            queue = store.load_queue()
+            inbox = store.load_inbox()
+            rounds = store.list_rounds()
+            sw = store.state_worker(state, worker_name)
+            active = [r for r in rounds if r.get("worker") == worker_name and r.get("state") not in fs.TERMINAL_ROUND_STATES]
+            active.sort(key=lambda r: int(r.get("round") or 0))
+            active_rnd = active[-1] if active else None
+            if sw.get("phase") in ("session_closed",):
+                raise ValueError(f"worker {worker_name!r} session is closed; dispatch a new worker instead")
+            if (sw.get("last_delivery_unknown") or (active_rnd and active_rnd.get("state") == "delivery_unknown")) and not force:
+                raise ValueError("delivery unknown; inspect with fleet attach before explicitly retrying with --force")
+            # scene max rounds precheck at enqueue uses current accepted round count; actual allocation re-checks.
+            cur_round = int(sw.get("accepted_round") or sw.get("round") or target.get("round") or 1)
+            if active_rnd is not None and steer:
+                # Explicit mid-turn steer: deliver immediately and require confirmation; never settle/ACK/advance queue.
+                if active_rnd.get("state") in ("delivery_unknown",):
+                    raise ValueError("delivery unknown; steer requires a known active round")
+                steer_id = "s-" + secrets.token_hex(6)
+                active_rnd["steer"] = {
+                    "steer_id": steer_id, "state": "requested",
+                    "message_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
+                    "requested_at": now_utc(), "requested_by": os.environ.get("HC_TERMINAL_ID") or "",
+                }
+                active_rnd["updated_at"] = now_utc()
+                sw["delivery_phase"] = "steer_requested"
+                sw["delivery_epoch"] = int(sw.get("delivery_epoch") or 0) + 1
+                self._v2_invalidate_verification(
+                    latest, worker_name,
+                    f"invalidated by steer send on round {active_rnd.get('round')} ({steer_id})",
+                )
+                store.commit_locked(
+                    latest, state=state, rounds=[active_rnd],
+                    audit_events=[{"event": "fleet_steer_requested", "worker": worker_name,
+                                   "round": active_rnd.get("round"), "steer_id": steer_id,
+                                   "delivery_epoch": sw["delivery_epoch"]}],
+                    expected_epoch=epoch,
+                )
+                steer_round = active_rnd
+            else:
+                # force retry of an unknown delivery supersedes the unresolved reservation.
+                if force and active_rnd is not None and (
+                    sw.get("last_delivery_unknown") or active_rnd.get("state") == "delivery_unknown"
+                ):
+                    active_rnd["state"] = "cancelled"
+                    active_rnd["outcome"] = "superseded_by_force_retry"
+                    active_rnd["final_reason"] = "force retry of unknown delivery"
+                    active_rnd["settled_at"] = now_utc()
+                    active_rnd["updated_at"] = now_utc()
+                    sw["last_delivery_unknown"] = False
+                    sw["delivery_phase"] = "superseded"
+                    sw["phase"] = "idle"
+                    sw.pop("pending_round", None)
+                    store.commit_locked(
+                        latest, state=state, rounds=[active_rnd],
+                        audit_events=[{"event": "fleet_delivery_unknown_superseded", "worker": worker_name,
+                                       "round": active_rnd.get("round")}],
+                        expected_epoch=epoch,
+                    )
+                    active_rnd = None
+                # enqueue message; steward allocates round/delivery_id when it dequeues.
+                qrec = store.queue_worker(queue, worker_name)
+                item = fs.enqueue_item(queue, worker_name, message, followup=followup,
+                                       scene_id=latest.get("scene"), source="fleet send")
+                queued_item = item
+                phase = str(sw.get("phase") or "")
+                if sw.get("last_delivery_unknown") or phase in ("delivery_unknown", "needs_confirmation", "attention", "unconfirmed", "failed"):
+                    fs.set_queue_paused(queue, worker_name, "paused_attention",
+                                        f"previous state {phase or 'delivery_unknown'} unresolved; inspect/acknowledge before delivery")
+                elif qrec.get("paused_reason") in ("paused_worker_blocked", "paused_send_failed", "paused_attention"):
+                    # user explicitly queued another message; attention pause remains only for unresolved states handled above
+                    fs.set_queue_paused(queue, worker_name, None)
+                sw["delivery_epoch"] = int(sw.get("delivery_epoch") or 0) + 1
+                manifest_dirty = self._v2_invalidate_verification(
+                    latest, worker_name, f"invalidated by queued send ({item['queue_id']})"
+                )
+                if latest.get("status") == "settled":
+                    latest["status"] = "running"
+                    manifest_dirty = True
+                settlement = fs.rebuild_settlement(latest, rounds, queue)
+                store.commit_locked(
+                    latest if manifest_dirty else None,
+                    state=state, queue=queue, settlement=settlement,
+                    audit_events=[{"event": "fleet_send_enqueued", "worker": worker_name,
+                                   "queue_id": item["queue_id"], "followup": bool(followup),
+                                   "position": len(qrec.get("items") or []),
+                                   "delivery_epoch": sw["delivery_epoch"]}],
+                    expected_epoch=epoch,
+                )
+        if steer_round is not None:
+            # Perform the actual mid-turn send outside the lock.
+            from baton_fleet_steward import Steward, hc_bin
+            st = Steward(paths, project, int(epoch or 0))
+            sres = st._send_round_attempt(terminal, message, if_idle=False)
+            outcome = sres.get("outcome")
+            with fs.run_lock(paths):
+                store = fs.SidecarStore(paths)
+                rounds = store.list_rounds()
+                rnd = next((r for r in rounds if r.get("worker") == worker_name and int(r.get("round") or 0) == int(steer_round.get("round") or 0) and r.get("delivery_id") == steer_round.get("delivery_id")), None)
+                state = store.load_state()
+                sw = store.state_worker(state, worker_name)
+                if rnd is None:
+                    raise RuntimeError("steer round disappeared")
+                steer_doc = rnd.get("steer") if isinstance(rnd.get("steer"), dict) else {}
+                steer_doc["send_result"] = {k: sres.get(k) for k in ("outcome", "error", "returncode")}
+                steer_doc["completed_at"] = now_utc()
+                if outcome == "delivered":
+                    steer_doc["state"] = "ambiguous"
+                    sw["delivery_phase"] = "steer_ambiguous"
+                elif outcome == "unknown":
+                    steer_doc["state"] = "unknown"
+                    sw["delivery_phase"] = "steer_unknown"
+                    sw["last_delivery_unknown"] = True
+                else:
+                    # Nothing typed (or rejected before submission): roll back the steer marker
+                    # so the active round keeps its normal settlement path.
+                    steer_doc["state"] = "failed"
+                    steer_doc["reason"] = sres.get("error") or outcome
+                    rnd["steer_failure"] = dict(steer_doc)
+                    rnd.pop("steer", None)
+                    sw["delivery_phase"] = "delivered" if rnd.get("delivery_confirmed_by") else "running"
+                rnd["updated_at"] = now_utc()
+                store.commit_locked(
+                    None, state=state, rounds=[rnd],
+                    audit_events=[{"event": "fleet_steer_result", "worker": worker_name,
+                                   "round": rnd.get("round"), "steer_id": steer_doc.get("steer_id"),
+                                   "outcome": outcome}],
+                    expected_epoch=epoch,
+                )
+            self._touch_controller(paths, manifest)
+            delivered_flag = outcome == "delivered"
+            return {
+                "ok": delivered_flag, "accepted": True, "queued": False, "steer": True,
+                "steer_ambiguous": delivered_flag or outcome == "unknown",
+                "delivered": delivered_flag if outcome in ("delivered",) else (None if outcome == "unknown" else False),
+                "settled": False, "timed_out": False,
+                "result": sres,
+                "run_id": rid, "backend": "hc", "worker": worker_name,
+                "round": int(steer_round.get("round") or 0), "terminal": terminal,
+                "queue_id": None,
+                "message": ("steer delivered mid-turn; round requires confirmation (no auto ACK/settle/queue advance)"
+                            if outcome == "delivered" else
+                            ("steer submission acknowledgement unknown; inspect before retrying"
+                             if outcome == "unknown" else
+                             f"steer rejected before submission: {sres.get('error') or outcome}")),
+            }
+        self._touch_controller(paths, manifest)
+        qrec = fs.read_json(paths.queue, {}) or {}
+        # position is read after enqueue outside the lock; fall back to 1.
+        position = 1
+        try:
+            rec = (qrec.get("workers") or {}).get(worker_name) or {}
+            for idx, it in enumerate(rec.get("items") or [], 1):
+                if it.get("queue_id") == queued_item.get("queue_id"):
+                    position = idx
+                    break
+        except Exception:
+            pass
+        response: Dict[str, Any] = {
+            "ok": True, "accepted": True, "queued": True, "delivered": None, "settled": False,
+            "timed_out": False, "result": {"queue_id": queued_item["queue_id"], "position": position, "state": "queued"},
+            "run_id": rid, "backend": manifest.get("backend") or "hc", "worker": worker_name,
+            "round": None, "terminal": terminal, "queue_id": queued_item["queue_id"],
+            "message": f"queued for {worker_name} (position {position}); steward will deliver when the worker is idle",
+        }
+        if wait_turn:
+            waited = self._wait_v2_queue_item(paths, worker_name, str(queued_item["queue_id"]), float(timeout))
+            response.update(waited)
+            response["result"] = {**response.get("result", {}), **waited.get("result", {})}
+            if waited.get("round") is not None:
+                response["round"] = waited["round"]
+            response["delivered"] = waited.get("delivered", False)
+            response["settled"] = waited.get("settled", False)
+            response["ok"] = bool(waited.get("ok"))
+            if waited.get("timed_out"):
+                response["message"] = "timed out waiting for queued round to settle; delivery may still be pending or running"
+            elif waited.get("settled"):
+                response["message"] = "queued round settled"
+            else:
+                response["message"] = waited.get("message") or "queued item ended"
+            self._touch_controller(paths, manifest)
+        return response
+
+    def _wait_v2_queue_item(self, paths: fs.RunPaths, worker: str, queue_id: str, timeout: float) -> Dict[str, Any]:
+        deadline = time.monotonic() + max(0.1, timeout)
+        interval = 0.05 if _truthy_env_bf("BATON_TEST") else 0.2
+        while True:
+            try:
+                store = fs.SidecarStore(paths)
+                rounds = store.list_rounds(worker)
+                rnd = next((r for r in rounds if r.get("queue_id") == queue_id), None)
+                if rnd is not None:
+                    rn = int(rnd.get("round") or 0)
+                    did = str(rnd.get("delivery_id") or "")
+                    state = str(rnd.get("state") or "")
+                    if state in fs.TERMINAL_ROUND_STATES:
+                        settled = state in ("settled", "settled_on_close")
+                        return {
+                            "ok": state != "needs_confirmation" and state not in ("attention", "unconfirmed", "failed") or settled,
+                            "delivered": rnd.get("delivery_confirmed_by") in ("backend_ack", "manual_ack") or bool(rnd.get("start_evidence")),
+                            "settled": settled, "timed_out": False,
+                            "round": rn, "delivery_id": did,
+                            "outcome": rnd.get("outcome"), "state": state,
+                            "evidence_grade": rnd.get("evidence_grade"),
+                            "result": {"round": rn, "delivery_id": did, "state": state,
+                                       "outcome": rnd.get("outcome"), "evidence_grade": rnd.get("evidence_grade")},
+                            "message": f"round {rn} ended with {state}",
+                        }
+                    if time.monotonic() >= deadline:
+                        return {
+                            "ok": False, "delivered": bool(rnd.get("delivery_confirmed_by")), "settled": False,
+                            "timed_out": True, "round": rn, "delivery_id": did, "state": state,
+                            "result": {"round": rn, "delivery_id": did, "state": state},
+                            "message": f"round {rn} still {state}",
+                        }
+                else:
+                    queue = store.load_queue()
+                    rec = (queue.get("workers") or {}).get(worker) or {}
+                    item = next((it for it in rec.get("items") or [] if it.get("queue_id") == queue_id), None)
+                    if item is None:
+                        return {
+                            "ok": True, "delivered": False, "settled": False, "timed_out": False,
+                            "round": None, "state": "session_closed",
+                            "result": {"queue_id": queue_id, "state": "session_closed"},
+                            "message": "queued item is no longer pending (cancelled or session closed)",
+                        }
+                    if time.monotonic() >= deadline:
+                        return {
+                            "ok": False, "delivered": False, "settled": False, "timed_out": True,
+                            "round": None, "state": "queued", "queue_id": queue_id,
+                            "result": {"queue_id": queue_id, "state": "queued"},
+                            "message": "queued item still waiting for delivery",
+                        }
+            except Exception as exc:
+                if time.monotonic() >= deadline:
+                    return {"ok": False, "delivered": None, "settled": False, "timed_out": True,
+                            "result": {"error": str(exc)}, "message": f"wait failed: {exc}"}
+            time.sleep(interval)
+
+    def _v2_rounds_view(self, rounds: List[Dict[str, Any]]) -> Dict[str, Any]:
+        latest: Dict[str, Dict[str, Any]] = {}
+        for r in sorted(rounds, key=lambda x: int(x.get("round") or 0)):
+            latest[str(r.get("worker") or "")] = r
+        return latest
+
+    def _status_supervision(self, paths: fs.RunPaths, manifest: Dict[str, Any]) -> Dict[str, Any]:
+        from baton_fleet_steward import supervisor_status
+        sup = manifest.get("supervision") if isinstance(manifest.get("supervision"), dict) else None
+        if not sup:
+            eligibility = fs.resolve_supervision_eligibility(manifest)
+            sup = fs.make_supervision(
+                "unsupported",
+                eligibility.get("reason") if not eligibility.get("eligible") else "legacy_manifest",
+                capabilities=fs.event_capabilities(False, False),
+            )
+            if eligibility.get("eligible"):
+                sup["mode"] = "unsupported"
+                sup["reason"] = "legacy_manifest"
+        out = dict(sup)
+        try:
+            live = supervisor_status(paths, manifest)
+        except Exception as exc:
+            live = {"sentinel_alive": False, "error": str(exc)}
+        out["supervisor"] = live
+        out["sentinel_alive"] = bool(live.get("sentinel_alive"))
+        if live.get("last_heartbeat"):
+            out["last_heartbeat"] = live.get("last_heartbeat")
+        if live.get("last_reconcile"):
+            out["last_reconcile"] = live.get("last_reconcile")
+        if live.get("degraded_reason") or sup.get("degraded_reason"):
+            out["degraded_reason"] = live.get("degraded_reason") or sup.get("degraded_reason")
+        if live.get("last_error"):
+            out["last_error"] = live.get("last_error")
+        if live.get("affected_worker"):
+            out["affected_worker"] = live.get("affected_worker")
+        if live.get("affected_round"):
+            out["affected_round"] = live.get("affected_round")
+        return out
+
+    def status(
+        self,
+        project: pathlib.Path,
+        run_id: Optional[str] = None,
+        *,
+        worker: Optional[str] = None,
+        ensure: bool = False,
+    ) -> Dict[str, Any]:
+        """Read-only merged status view; `ensure=True` may start an owned steward."""
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        ensure_res: Optional[Dict[str, Any]] = None
+        if ensure:
+            if self._is_stewarded(manifest):
+                ensure_res = self._v2_ensure(paths, project, manifest, allow_start=True, refresh_controller=True)
+                if ensure_res.get("started") or ensure_res.get("ok"):
+                    manifest = self.load_manifest(project, rid, is_git=is_git)
+            else:
+                ensure_res = {"ok": False, "started": False, "reason": "supervision_not_enabled"}
+        store = fs.SidecarStore(paths)
+        state = store.load_state()
+        queue = store.load_queue()
+        settlement = store.load_settlement()
+        rounds = store.list_rounds()
+        merged = copy.deepcopy(manifest)
+        if state.get("workers"):
+            fs.overlay_state_onto_manifest(merged, state)
+        workers = []
+        for w in merged.get("workers", []):
+            name = str(w.get("name") or "")
+            if worker and name != worker:
+                continue
+            sw = (state.get("workers") or {}).get(name) or {}
+            wrounds = [r for r in rounds if r.get("worker") == name]
+            active = [r for r in wrounds if r.get("state") not in fs.TERMINAL_ROUND_STATES]
+            active.sort(key=lambda r: int(r.get("round") or 0))
+            active_rnd = active[-1] if active else None
+            latest_any = max(wrounds, key=lambda r: int(r.get("round") or 0)) if wrounds else None
+            qrec = (queue.get("workers") or {}).get(name) or {}
+            qitems = [it for it in qrec.get("items") or [] if it.get("state") == "queued"]
+            live_status = None
+            working = False
+            if active_rnd:
+                last_obs = active_rnd.get("last_observation") or {}
+                live_status = last_obs.get("live_status")
+                working = bool(last_obs.get("working"))
+            workers.append({
+                "name": name,
+                "agent": w.get("agent"),
+                "mode": w.get("mode"),
+                "terminal": w.get("terminal"),
+                "attach_cmd": w.get("attach_cmd") or (f"hc attach {shlex.quote(str(w.get('terminal')))}" if w.get("terminal") else ""),
+                "cwd": w.get("cwd") or w.get("sandbox"),
+                "report_path": w.get("report_path"),
+                "report_writable": w.get("report_writable", (active_rnd or {}).get("report_writable") if active_rnd else None),
+                "status": w.get("status") or "running",
+                "phase": sw.get("phase") or ("stopped" if w.get("status") == "stopped" else None),
+                "round": sw.get("accepted_round") or sw.get("round") or w.get("round"),
+                "active_round": int(active_rnd.get("round") or 0) if active_rnd else None,
+                "active_state": active_rnd.get("state") if active_rnd else None,
+                "active_delivery_id": active_rnd.get("delivery_id") if active_rnd else None,
+                "delivery_id": sw.get("delivery_id") or w.get("delivery_id"),
+                "delivery_phase": sw.get("delivery_phase"),
+                "delivery_confirmed_by": sw.get("delivery_confirmed_by") or (active_rnd or {}).get("delivery_confirmed_by"),
+                "delivery_acknowledged": bool(sw.get("delivery_acknowledged_at")),
+                "delivery_resolution": sw.get("delivery_resolution"),
+                "last_delivery_unknown": bool(sw.get("last_delivery_unknown") or w.get("last_delivery_unknown")),
+                "pending_round": sw.get("pending_round") or w.get("pending_round"),
+                "last_delivery_attempt_at": sw.get("last_delivery_attempt_at") or w.get("last_delivery_attempt_at"),
+                "last_delivered_at": sw.get("last_delivered_at") or w.get("last_delivered_at"),
+                "live_status": live_status,
+                "working": working,
+                "queue_pending": len(qitems),
+                "queue_items": [
+                    {"queue_id": it.get("queue_id"), "state": it.get("state"), "source": it.get("source"),
+                     "created_at": it.get("created_at"), "followup": bool(it.get("followup"))}
+                    for it in qitems
+                ],
+                "queue_paused_reason": qrec.get("paused_reason"),
+                "queue_paused_detail": qrec.get("paused_detail"),
+                "latest_round_state": latest_any.get("state") if latest_any else None,
+                "latest_outcome": latest_any.get("outcome") if latest_any else None,
+                "latest_evidence_grade": latest_any.get("evidence_grade") if latest_any else None,
+                "settled": bool(((settlement.get("workers") or {}).get(name) or {}).get("all_settled", False)) if settlement else None,
+            })
+        controller = fs.read_controller(paths)
+        controller_view = None
+        if isinstance(controller, dict):
+            lease = controller.get("lease") or {}
+            controller_view = {
+                "coordinator_terminal": controller.get("coordinator_terminal"),
+                "attached_at": controller.get("attached_at"),
+                "lease_fresh": fs.controller_lease_fresh(controller),
+                "lease_expires_at": lease.get("expires_at"),
+                "adopted_from": controller.get("adopted_from"),
+                "state": controller.get("state"),
+            }
+        return {
+            "run_id": rid,
+            "backend": manifest.get("backend"),
+            "is_git": is_git,
+            "status": manifest.get("status"),
+            "goal": manifest.get("goal"),
+            "scene": manifest.get("scene"),
+            "created_at": manifest.get("created_at"),
+            "protocol": {
+                "fleet_schema": manifest.get("fleet_schema"),
+                "round_protocol": manifest.get("round_protocol"),
+                "settle_protocol": manifest.get("settle_protocol"),
+                "notify_policy": manifest.get("notify_policy"),
+                "token_policy": manifest.get("token_policy"),
+                "final_evidence": manifest.get("final_evidence"),
+                "close_grace": manifest.get("close_grace"),
+                "warm_lifetime": manifest.get("warm_lifetime"),
+            },
+            "supervision": self._status_supervision(paths, manifest),
+            "controller": controller_view,
+            "queue_paused_any": any((queue.get("workers") or {}).get(n, {}).get("paused_reason") for n in (queue.get("workers") or {})),
+            "settlement": settlement or {"run_id": rid, "workers": {}, "all_settled": None},
+            "workers": workers,
+            "ensure": ensure_res,
+        }
+
+    def settle_view(
+        self,
+        project: pathlib.Path,
+        run_id: Optional[str] = None,
+        *,
+        worker: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read-only canonical settlement/evidence summary."""
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        store = fs.SidecarStore(paths)
+        state = store.load_state()
+        rounds = store.list_rounds(worker)
+        settlement = store.load_settlement()
+        queue = store.load_queue()
+        out_rounds: List[Dict[str, Any]] = []
+        for r in sorted(rounds, key=lambda x: (str(x.get("worker") or ""), int(x.get("round") or 0))):
+            if worker and r.get("worker") != worker:
+                continue
+            out_rounds.append({
+                "worker": r.get("worker"),
+                "round": r.get("round"),
+                "delivery_id": r.get("delivery_id"),
+                "state": r.get("state"),
+                "outcome": r.get("outcome"),
+                "evidence_grade": r.get("evidence_grade") or "none",
+                "evidence_label": fe.evidence_grade_label(r.get("evidence_grade") or "none"),
+                "binding": r.get("binding"),
+                "binding_used": r.get("binding_used"),
+                "report_writable": bool(r.get("report_writable", True)),
+                "report_absent": bool(r.get("report_absent")),
+                "report_remote_unreachable": bool(r.get("report_remote_unreachable")),
+                "report_digest": r.get("report_digest"),
+                "canonical_sha256": r.get("canonical_sha256"),
+                "delivery_confirmed_by": r.get("delivery_confirmed_by"),
+                "delivery_resolution": r.get("delivery_resolution"),
+                "delivery_acknowledged": bool(r.get("delivery_acknowledged")),
+                "auto_acked": bool(r.get("auto_acked")),
+                "ack": r.get("ack"),
+                "provenance": r.get("provenance"),
+                "reason": r.get("final_reason"),
+                "settled_at": r.get("settled_at"),
+                "start_evidence": r.get("start_evidence") or [],
+            })
+        warnings: List[str] = []
+        for r in out_rounds:
+            if r["evidence_grade"] == "transcript_final":
+                warnings.append(
+                    f"worker={r['worker']} round={r['round']}: report source is final_message (transcript_final); "
+                    "report file is absent/unwritable"
+                )
+            if r["report_absent"] and r["report_writable"]:
+                warnings.append(f"worker={r['worker']} round={r['round']}: report is writable but absent")
+        return {
+            "run_id": rid,
+            "backend": manifest.get("backend"),
+            "is_git": is_git,
+            "protocol": {
+                "fleet_schema": manifest.get("fleet_schema"),
+                "round_protocol": manifest.get("round_protocol"),
+                "settle_protocol": manifest.get("settle_protocol"),
+                "token_policy": manifest.get("token_policy"),
+                "final_evidence": manifest.get("final_evidence"),
+            },
+            "supervision": self._status_supervision(paths, manifest),
+            "settlement": settlement or {"run_id": rid, "workers": {}, "all_settled": None},
+            "rounds": out_rounds,
+            "queue_pending": fs.queue_pending_count(queue, worker),
+            "warnings": warnings,
+        }
+
+    def queue_view(self, project: pathlib.Path, run_id: Optional[str] = None, *, worker: Optional[str] = None) -> Dict[str, Any]:
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        store = fs.SidecarStore(paths)
+        queue = store.load_queue()
+        workers_out: Dict[str, Any] = {}
+        for name, rec in (queue.get("workers") or {}).items():
+            if worker and name != worker:
+                continue
+            workers_out[name] = {
+                "paused_reason": rec.get("paused_reason"),
+                "paused_detail": rec.get("paused_detail"),
+                "paused_at": rec.get("paused_at"),
+                "epoch": rec.get("epoch"),
+                "items": [dict(it) for it in rec.get("items") or []],
+            }
+        return {
+            "run_id": rid,
+            "queue_pending": fs.queue_pending_count(queue, worker),
+            "workers": workers_out,
+            "paused_any": any(v.get("paused_reason") for v in workers_out.values()),
+            "updated_at": queue.get("updated_at"),
+        }
+
+    def cancel_queued(
+        self,
+        project: pathlib.Path,
+        queue_id: str,
+        *,
+        worker: Optional[str] = None,
+        run_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not queue_id:
+            raise ValueError("--cancel requires a queue id")
+        project, is_git = self._resolve_workspace(project)
+        manifest0 = self.load_manifest(project, run_id, is_git=is_git)
+        if not self._is_stewarded(manifest0):
+            raise ValueError("queue cancel is only available for supervised warm-round runs")
+        rid = str(manifest0["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        epoch = (fs.read_control(paths) or {}).get("epoch")
+        with fs.run_lock(paths):
+            if fs.is_tombstoned(paths):
+                raise ValueError("run is cleaning or cleaned")
+            manifest = fs.read_json(paths.manifest, None) or manifest0
+            store = fs.SidecarStore(paths)
+            queue = store.load_queue()
+            names = [worker] if worker else list((queue.get("workers") or {}).keys())
+            found_item = None
+            found_worker = None
+            for name in names:
+                if not name:
+                    continue
+                item = fs.cancel_queue_item(queue, name, queue_id)
+                if item is not None:
+                    found_item = item
+                    found_worker = name
+                    break
+            if found_item is None:
+                raise ValueError(f"queue item {queue_id!r} not found" + (f" for worker {worker!r}" if worker else ""))
+            found_item = dict(found_item)
+            found_item["state"] = "cancelled"
+            found_item["cancelled_at"] = now_utc()
+            rounds = store.list_rounds()
+            settlement = fs.rebuild_settlement(manifest, rounds, queue)
+            store.commit_locked(
+                None, queue=queue, settlement=settlement,
+                audit_events=[{"event": "fleet_queue_cancelled", "worker": found_worker,
+                               "queue_id": queue_id}],
+                expected_epoch=epoch,
+            )
+        self._touch_controller(paths, manifest)
+        return {
+            "run_id": rid, "worker": found_worker, "queue_id": queue_id,
+            "cancelled": True, "item": found_item,
+            "queue_pending": fs.queue_pending_count(queue),
+        }
+
+    def queue_clear(self, project: pathlib.Path, worker: str, *, run_id: Optional[str] = None) -> Dict[str, Any]:
+        project, is_git = self._resolve_workspace(project)
+        manifest0 = self.load_manifest(project, run_id, is_git=is_git)
+        if not self._is_stewarded(manifest0):
+            raise ValueError("queue clear is only available for supervised warm-round runs")
+        rid = str(manifest0["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        epoch = (fs.read_control(paths) or {}).get("epoch")
+        with fs.run_lock(paths):
+            if fs.is_tombstoned(paths):
+                raise ValueError("run is cleaning or cleaned")
+            manifest = fs.read_json(paths.manifest, None) or manifest0
+            store = fs.SidecarStore(paths)
+            queue = store.load_queue()
+            removed = fs.clear_queue(queue, worker)
+            rounds = store.list_rounds()
+            settlement = fs.rebuild_settlement(manifest, rounds, queue)
+            store.commit_locked(
+                None, queue=queue, settlement=settlement,
+                audit_events=[{"event": "fleet_queue_cleared", "worker": worker, "count": len(removed)}],
+                expected_epoch=epoch,
+            )
+        self._touch_controller(paths, manifest)
+        return {"run_id": rid, "worker": worker, "cleared": len(removed),
+                "removed": removed, "queue_pending": fs.queue_pending_count(queue, worker)}
+
+    def inbox_view(self, project: pathlib.Path, run_id: Optional[str] = None, *, all_episodes: bool = False) -> Dict[str, Any]:
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        inbox = fs.SidecarStore(paths).load_inbox()
+        episodes = inbox.get("episodes") or []
+        if not all_episodes:
+            episodes = [ep for ep in episodes if ep.get("state") == "open"]
+        attempts = inbox.get("attempts") or []
+        return {
+            "run_id": rid,
+            "open_episodes": [ep for ep in inbox.get("episodes") or [] if ep.get("state") == "open"],
+            "episodes": episodes,
+            "attempts": attempts,
+            "settled_wake_sent": bool(inbox.get("settled_wake_sent")),
+            "notify_policy": manifest.get("notify_policy"),
+            "supervision": self._status_supervision(paths, manifest),
+        }
+
+    def digest_view(self, project: pathlib.Path, run_id: Optional[str] = None) -> Dict[str, Any]:
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        inbox = fs.SidecarStore(paths).load_inbox()
+        text = fn.digest_text(inbox, limit=20)
+        return {
+            "run_id": rid,
+            "digest": text,
+            "open_episodes": [ep for ep in inbox.get("episodes") or [] if ep.get("state") == "open"],
+            "attempts": inbox.get("attempts") or [],
+            "supervision": self._status_supervision(paths, manifest),
+        }
+
+    def supervise(
+        self,
+        project: pathlib.Path,
+        run_id: Optional[str] = None,
+        *,
+        ensure: bool = False,
+    ) -> Dict[str, Any]:
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        ensure_res: Optional[Dict[str, Any]] = None
+        if ensure:
+            if self._is_stewarded(manifest):
+                ensure_res = self._v2_ensure(paths, project, manifest, allow_start=True, refresh_controller=True)
+                if ensure_res.get("ok"):
+                    manifest = self.load_manifest(project, rid, is_git=is_git)
+            else:
+                ensure_res = {"ok": False, "started": False, "reason": "supervision_not_enabled"}
+        sup = self._status_supervision(paths, manifest)
+        return {
+            "run_id": rid, "backend": manifest.get("backend"),
+            "is_git": is_git, "status": manifest.get("status"),
+            "supervision": sup, "ensure": ensure_res,
+        }
+
+    def watch_run(
+        self,
+        project: pathlib.Path,
+        run_id: Optional[str] = None,
+        *,
+        any_worker: bool = False,
+        timeout: int = 300,
+    ) -> Dict[str, Any]:
+        """Read-only watch: never starts a steward and never writes sidecar files."""
+        project, is_git = self._resolve_workspace(project)
+        manifest = self.load_manifest(project, run_id, is_git=is_git)
+        if not self._is_stewarded(manifest):
+            raise ValueError("fleet watch requires a supervised warm-round run (local hc coordinator)")
+        res = self.wait_v2(project, is_git, manifest, any_worker=any_worker, timeout=timeout, ensure=False)
+        res["read_only"] = True
+        return res
+
+    def _v2_worker_view(self, manifest: Dict[str, Any], state: Dict[str, Any], queue: Dict[str, Any],
+                        rounds: List[Dict[str, Any]], settlement: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        workers_out: List[Dict[str, Any]] = []
+        attention: List[Dict[str, Any]] = []
+        merged = copy.deepcopy(manifest)
+        fs.overlay_state_onto_manifest(merged, state)
+        for w in merged.get("workers", []):
+            name = str(w.get("name") or "")
+            sw = (state.get("workers") or {}).get(name) or {}
+            wrounds = sorted([r for r in rounds if r.get("worker") == name], key=lambda r: int(r.get("round") or 0))
+            active = [r for r in wrounds if r.get("state") not in fs.TERMINAL_ROUND_STATES]
+            active_rnd = active[-1] if active else None
+            latest = wrounds[-1] if wrounds else None
+            qrec = (queue.get("workers") or {}).get(name) or {}
+            pending_q = len([it for it in qrec.get("items") or [] if it.get("state") == "queued"])
+            worker_settled = bool(((settlement.get("workers") or {}).get(name) or {}).get("all_settled", False))
+            last_obs = (active_rnd or {}).get("last_observation") or {}
+            live_status = (last_obs.get("live_status") if active_rnd else None) or sw.get("phase") or ("stopped" if w.get("status") == "stopped" else "unknown")
+            working = bool(last_obs.get("working")) if active_rnd else False
+            report_path = w.get("report_path")
+            entry = {
+                "name": name, "agent": w.get("agent"), "mode": w.get("mode"),
+                "terminal": w.get("terminal"),
+                "attach_cmd": w.get("attach_cmd") or (f"hc attach {shlex.quote(str(w.get('terminal')))}" if w.get("terminal") else ""),
+                "backend_state": "live" if live_status not in ("exited", "missing", "stopped") else live_status,
+                "hc_state": live_status,
+                "live_status": live_status, "turn": last_obs.get("turn") or sw.get("turn") or 0,
+                "working": working, "settled": worker_settled,
+                "report_exists": pathlib.Path(str(report_path)).is_file() if report_path else False,
+                "report_path": report_path,
+                "delivery_failed": bool(sw.get("last_delivery_unknown")),
+                "round": sw.get("accepted_round") or sw.get("round"),
+                "active_round": active_rnd.get("round") if active_rnd else None,
+                "active_state": active_rnd.get("state") if active_rnd else None,
+                "latest_state": latest.get("state") if latest else None,
+                "latest_outcome": latest.get("outcome") if latest else None,
+                "latest_evidence_grade": latest.get("evidence_grade") if latest else None,
+                "queue_pending": pending_q,
+                "queue_paused_reason": qrec.get("paused_reason"),
+            }
+            workers_out.append(entry)
+            if not worker_settled or latest and latest.get("state") in ("needs_confirmation", "attention", "unconfirmed", "failed") or pending_q:
+                attention.append({
+                    "name": name, "terminal": w.get("terminal"), "attach_cmd": entry["attach_cmd"],
+                    "status": (latest.get("state") if latest else live_status) or live_status,
+                    "delivery_failed": entry["delivery_failed"],
+                    "screen_tail": "",
+                })
+        return workers_out, attention
+
+    def wait_v2(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest: Dict[str, Any],
+        *,
+        any_worker: bool = False,
+        timeout: int = 300,
+        ensure: bool = True,
+    ) -> Dict[str, Any]:
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        if ensure and self._is_stewarded(manifest):
+            self._v2_ensure(paths, project, manifest, allow_start=True)
+        store = fs.SidecarStore(paths)
+        queue0 = store.load_queue()
+        rounds0 = store.list_rounds()
+        target_rounds = set()
+        for r in rounds0:
+            if r.get("state") not in fs.TERMINAL_ROUND_STATES:
+                target_rounds.add((str(r.get("worker") or ""), int(r.get("round") or 0), str(r.get("delivery_id") or "")))
+        target_queue = {str(it.get("queue_id")): str(worker) for worker, rec in (queue0.get("workers") or {}).items()
+                        for it in rec.get("items") or [] if it.get("state") == "queued"}
+        queue_map: Dict[str, Tuple[str, int, str]] = {}
+        initial_workers = {str(w.get("name") or "") for w in manifest.get("workers", [])}
+        deadline = time.monotonic() + max(1, timeout)
+        interval = 0.05 if _truthy_env_bf("BATON_TEST") else 0.25
+        wait_meta: Dict[str, Any] = {"snapshot_rounds": sorted(list(target_rounds)), "snapshot_queue": sorted(target_queue.keys())}
+        while True:
+            current_manifest = self.load_manifest(project, rid, is_git=is_git)
+            store = fs.SidecarStore(paths)
+            rounds = store.list_rounds()
+            queue = store.load_queue()
+            by_key = {(str(r.get("worker") or ""), int(r.get("round") or 0), str(r.get("delivery_id") or "")): r for r in rounds}
+            by_qid = {str(r.get("queue_id")): r for r in rounds if r.get("queue_id")}
+            for qid in list(target_queue.keys()):
+                if qid in queue_map:
+                    continue
+                r = by_qid.get(qid)
+                if r is not None:
+                    key = (str(r.get("worker") or ""), int(r.get("round") or 0), str(r.get("delivery_id") or ""))
+                    queue_map[qid] = key
+                    target_rounds.add(key)
+            # determine completion
+            def _round_done(key: Tuple[str, int, str]) -> bool:
+                r = by_key.get(key)
+                return r is None or r.get("state") in fs.TERMINAL_ROUND_STATES
+            def _queue_done(qid: str) -> bool:
+                if qid in queue_map:
+                    return _round_done(queue_map[qid])
+                # check whether it is still queued anywhere
+                for w, rec in (queue.get("workers") or {}).items():
+                    if any(it.get("queue_id") == qid and it.get("state") == "queued" for it in rec.get("items") or []):
+                        return False
+                return True
+            rounds_done = all(_round_done(k) for k in target_rounds)
+            queue_done = all(_queue_done(q) for q in target_queue)
+            settlement = fs.rebuild_settlement(current_manifest, rounds, queue)
+            if any_worker:
+                # done when at least one initially known worker is fully settled
+                done_workers = [w for w in initial_workers
+                                if ((settlement.get("workers") or {}).get(w) or {}).get("all_settled")]
+                if done_workers:
+                    break
+            elif rounds_done and queue_done:
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(interval)
+        current_manifest = self.load_manifest(project, rid, is_git=is_git)
+        store = fs.SidecarStore(paths)
+        state = store.load_state()
+        queue = store.load_queue()
+        rounds = store.list_rounds()
+        settlement = fs.rebuild_settlement(current_manifest, rounds, queue)
+        workers_out, attention = self._v2_worker_view(current_manifest, state, queue, rounds, settlement)
+        all_settled = bool(settlement.get("all_settled"))
+        if any_worker:
+            all_settled = any(((settlement.get("workers") or {}).get(w) or {}).get("all_settled") for w in initial_workers)
+        return {
+            "run_id": rid,
+            "backend": current_manifest.get("backend"),
+            "mode": "any" if any_worker else "all",
+            "wait_meta": wait_meta,
+            "all_settled": all_settled,
+            "still_working": [w["name"] for w in workers_out if not w.get("settled")],
+            "stopped_workers": [w["name"] for w in workers_out if w.get("live_status") == "stopped"],
+            "blocked_or_attention": attention,
+            "workers": workers_out,
+            "settlement": settlement,
+            "supervision": self._status_supervision(paths, current_manifest),
+            "queue_pending": fs.queue_pending_count(queue),
+            "protocol": {
+                "fleet_schema": current_manifest.get("fleet_schema"),
+                "round_protocol": current_manifest.get("round_protocol"),
+                "settle_protocol": current_manifest.get("settle_protocol"),
+            },
+        }
+
     def wait(
         self,
         project: pathlib.Path,
@@ -5227,6 +6775,8 @@ class FleetManager:
     ) -> Dict[str, Any]:
         project, is_git = self._resolve_workspace(project)
         manifest = self.load_manifest(project, run_id, is_git=is_git)
+        if self._is_stewarded(manifest):
+            return self.wait_v2(project, is_git, manifest, any_worker=any_worker, timeout=timeout)
         rt = self._backend_for_manifest(manifest)
         mode = "any" if any_worker else "all"
 
@@ -5490,6 +7040,220 @@ class FleetManager:
             raise RuntimeError("cannot determine paths for fleet apply")
         return [item.split("\t", 2)[2] for item in res.stdout.split("\0") if item]
 
+    def _collect_v2(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest: Dict[str, Any],
+        *,
+        full_worker: Optional[str] = None,
+        diff_worker: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        rid = str(manifest["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        store = fs.SidecarStore(paths)
+        state = store.load_state()
+        rounds = store.list_rounds()
+        merged = copy.deepcopy(manifest)
+        fs.overlay_state_onto_manifest(merged, state)
+        rt = self._backend_for_manifest(merged)
+        try:
+            live_map = {w["name"]: w for w in self._inspect_workers_live(merged, backend=rt)}
+        except Exception:
+            live_map = {}
+        pre_snapshot = merged.get("pre_snapshot")
+        ro_head_changed: Optional[Dict[str, str]] = None
+        ro_reverted_or_deleted: List[str] = []
+        ro_snapshot_truncated = bool(isinstance(pre_snapshot, dict) and pre_snapshot.get("truncated"))
+        if isinstance(pre_snapshot, dict) and "entries" in pre_snapshot:
+            post_snapshot = self._workspace_snapshot(project, is_git=is_git)
+            if post_snapshot.get("truncated"):
+                ro_snapshot_truncated = True
+            snap_diff = _diff_workspace_snapshots(pre_snapshot, post_snapshot)
+            ro_clean = snap_diff["clean"]
+            ro_head_changed = snap_diff["head_changed"]
+            ro_unexpected_edits = snap_diff["unexpected_edits"]
+            ro_further_modified = snap_diff["further_modified"]
+            ro_reverted_or_deleted = snap_diff["reverted_or_deleted"]
+        elif is_git:
+            post_porcelain = self._porcelain_snapshot(project)
+            pre_porcelain = merged.get("pre_porcelain") or []
+            pre_dirty_stats = merged.get("pre_dirty_stats") or {}
+            post_dirty_stats = self._porcelain_dirty_stats(project)
+            ro_unexpected_edits = sorted(set(post_porcelain) - set(pre_porcelain))
+            ro_further_modified = sorted(
+                p for p, (sz, mt) in post_dirty_stats.items()
+                if p in pre_dirty_stats and (sz, mt) != tuple(pre_dirty_stats.get(p))
+            )
+            ro_clean = (len(ro_unexpected_edits) == 0 and len(ro_further_modified) == 0)
+        else:
+            ro_unexpected_edits = []
+            ro_further_modified = []
+            ro_clean = None
+        collected_workers: List[Dict[str, Any]] = []
+        for w in merged.get("workers", []):
+            name = w["name"]
+            live = live_map.get(name, {})
+            sw = (state.get("workers") or {}).get(name) or {}
+            wrounds = sorted([r for r in rounds if r.get("worker") == name], key=lambda r: int(r.get("round") or 0))
+            settled = [r for r in wrounds if r.get("state") in ("settled", "settled_on_close")]
+            active = [r for r in wrounds if r.get("state") not in fs.TERMINAL_ROUND_STATES]
+            chosen = settled[-1] if settled else None
+            active_rnd = active[-1] if active else None
+            rpath = pathlib.Path(str(w.get("report_path") or ""))
+            report_file_exists = rpath.is_file()
+            raw_report = ""
+            source = "report_file"
+            evidence_grade = "none"
+            provenance: Optional[Dict[str, Any]] = None
+            warning: Optional[str] = None
+            report_stale = False
+            if chosen is not None:
+                rn = int(chosen.get("round") or 0)
+                did = str(chosen.get("delivery_id") or "")
+                evidence_grade = str(chosen.get("evidence_grade") or "none")
+                provenance = chosen.get("provenance")
+                if evidence_grade == "transcript_final":
+                    fpath = paths.round_file(name, rn, did, ".final-message.md")
+                    source = "final_message"
+                    if fpath.is_file():
+                        raw_report = fpath.read_text(encoding="utf-8", errors="replace")
+                        # Strip the provenance frontmatter for display while keeping it in the archive.
+                        if raw_report.startswith("---\n"):
+                            end = raw_report.find("\n---\n", 4)
+                            if end != -1:
+                                raw_report = raw_report[end + len("\n---\n"):].lstrip("\n")
+                    elif report_file_exists:
+                        raw_report = rpath.read_text(encoding="utf-8", errors="replace")
+                        source = "report_file"
+                    warning = "report_source: final_message (report file is absent or structurally unwritable)"
+                elif evidence_grade == "screen_final":
+                    spath = paths.round_file(name, rn, did, ".screen.txt")
+                    source = "screen_final"
+                    if spath.is_file():
+                        raw_report = spath.read_text(encoding="utf-8", errors="replace")
+                    warning = "report_source: screen_final (degraded evidence; requires explicit confirmation)"
+                else:
+                    apath = paths.round_file(name, rn, did, ".report.md")
+                    source = "report_file"
+                    if apath.is_file():
+                        raw_report = apath.read_text(encoding="utf-8", errors="replace")
+                    elif report_file_exists:
+                        raw_report = rpath.read_text(encoding="utf-8", errors="replace")
+            else:
+                if report_file_exists:
+                    raw_report = rpath.read_text(encoding="utf-8", errors="replace")
+                    if active_rnd is not None:
+                        base_sha = str((active_rnd.get("report") or {}).get("baseline_sha256") or "")
+                        cur_sha = fe.sha256_text(raw_report)
+                        if base_sha and cur_sha == base_sha:
+                            report_stale = True
+                else:
+                    stop_screen = pathlib.Path(w["stop_screen_path"]) if w.get("stop_screen_path") else None
+                    if w.get("status") == "stopped" and stop_screen and stop_screen.is_file():
+                        source = "stopped_terminal_snapshot"
+                        raw_report = stop_screen.read_text(encoding="utf-8", errors="replace").strip()
+                    elif w.get("status") == "stopped":
+                        source = "terminal_screen_fallback"
+                    elif active_rnd is not None:
+                        source = "no_settled_round"
+                    else:
+                        source = "terminal_screen_fallback"
+                        try:
+                            raw_report = rt.read_screen(w, lines=60).strip()
+                        except Exception:
+                            raw_report = ""
+                evidence_grade = str((chosen or active_rnd or (wrounds[-1] if wrounds else {})).get("evidence_grade") or "none")
+            display_text = fs_settle_strip(raw_report) if raw_report else ""
+            want_full = (full_worker in ("*", "all", name))
+            if want_full or len(display_text) <= SUMMARY_CHAR_CAP:
+                excerpt = display_text
+                truncated = False
+            else:
+                excerpt = display_text[:SUMMARY_CHAR_CAP].rstrip() + f"\n... [truncated {len(display_text) - SUMMARY_CHAR_CAP} chars; full report at {rpath}]"
+                truncated = True
+            delivery_failed = bool(sw.get("last_delivery_unknown") or w.get("last_delivery_unknown")
+                                   or (active_rnd is not None and active_rnd.get("state") == "delivery_unknown"))
+            if delivery_failed:
+                excerpt = f"[UNVERIFIED: delivery unknown; inspect before retrying]\n{excerpt}"
+            elif report_stale:
+                rn = int((active_rnd or chosen or {}).get("round") or w.get("round") or 1)
+                excerpt = f"[STALE: report predates round {rn}; not a current-round result]\n{excerpt}"
+            if warning:
+                excerpt = f"[{warning}]\n{excerpt}"
+            diff_stat = ""
+            full_patch = None
+            if w["mode"] == "rw" and w.get("sandbox") and w.get("baseline_sha"):
+                sbox = pathlib.Path(w["sandbox"])
+                diff_stat = self._sandbox_diff(sbox, w["baseline_sha"], stat_only=True)
+                if diff_worker in ("*", "all", name):
+                    full_patch = self._sandbox_diff(sbox, w["baseline_sha"], stat_only=False)
+            if chosen is not None:
+                display_round = int(chosen.get("round") or 0)
+            elif active_rnd is not None:
+                display_round = int(sw.get("accepted_round") or sw.get("round") or active_rnd.get("round") or w.get("round") or 1)
+            else:
+                display_round = int(w.get("round") or 1)
+            collected_workers.append({
+                "name": name,
+                "agent": w["agent"],
+                "mode": w["mode"],
+                "task": w["task"],
+                "terminal": w["terminal"],
+                "attach_cmd": live.get("attach_cmd") or w.get("attach_cmd", ""),
+                "status": "stopped" if w.get("status") == "stopped" else live.get("live_status", "unknown"),
+                "stopped_at": w.get("stopped_at"),
+                "stop_reason": w.get("stop_reason"),
+                "last_delivered_at": sw.get("last_delivered_at") or w.get("last_delivered_at"),
+                "last_wait_timeout": bool(sw.get("last_wait_timeout") or w.get("last_wait_timeout")),
+                "last_delivery_unknown": delivery_failed,
+                "working": live.get("working", False),
+                "source": source,
+                "report_source": source,
+                "report_warning": warning,
+                "round": display_round,
+                "delivery_id": chosen.get("delivery_id") if chosen else sw.get("delivery_id"),
+                "round_state": chosen.get("state") if chosen else (active_rnd.get("state") if active_rnd else None),
+                "round_outcome": chosen.get("outcome") if chosen else None,
+                "evidence_grade": evidence_grade,
+                "evidence_label": fe.evidence_grade_label(evidence_grade),
+                "binding_used": chosen.get("binding_used") if chosen else None,
+                "provenance": provenance,
+                "active_round": int(active_rnd.get("round") or 0) if active_rnd else None,
+                "active_state": active_rnd.get("state") if active_rnd else None,
+                "queue_pending": fs.queue_pending_count(store.load_queue(), name),
+                "report_exists": report_file_exists,
+                "report_fresh": (not report_stale) and bool(chosen is not None or not delivery_failed),
+                "stale_report": report_stale,
+                "report_path": str(rpath),
+                "truncated": truncated,
+                "summary": excerpt,
+                "diff_stat": diff_stat,
+                "patch": full_patch,
+            })
+        guidance = str(manifest.get("scene_after") or DEFAULT_COLLECT_GUIDANCE)
+        return {
+            "run_id": rid,
+            "backend": rt.name,
+            "is_git": is_git,
+            "goal": manifest["goal"],
+            "scene": manifest.get("scene"),
+            "brief_path": manifest["brief_path"],
+            "ro_workspace_clean": ro_clean,
+            "ro_head_changed": ro_head_changed,
+            "ro_unexpected_edits": ro_unexpected_edits,
+            "ro_further_modified": ro_further_modified,
+            "ro_reverted_or_deleted": ro_reverted_or_deleted,
+            "ro_snapshot_truncated": ro_snapshot_truncated,
+            "verification_guidance": guidance,
+            "workers": collected_workers,
+            "protocol": {
+                "fleet_schema": manifest.get("fleet_schema"),
+                "round_protocol": manifest.get("round_protocol"),
+                "settle_protocol": manifest.get("settle_protocol"),
+            },
+        }
+
     def collect(
         self,
         project: pathlib.Path,
@@ -5500,6 +7264,8 @@ class FleetManager:
     ) -> Dict[str, Any]:
         project, is_git = self._resolve_workspace(project)
         manifest = self.load_manifest(project, run_id, is_git=is_git)
+        if self._is_stewarded(manifest):
+            return self._collect_v2(project, is_git, manifest, full_worker=full_worker, diff_worker=diff_worker)
         rt = self._backend_for_manifest(manifest)
         live_map = {w["name"]: w for w in self._inspect_workers_live(manifest, backend=rt)}
 
@@ -5629,10 +7395,16 @@ class FleetManager:
         run_id: Optional[str] = None,
         diff: bool = False,
         log_tail: Optional[int] = None,
+        ensure: bool = False,
     ) -> Dict[str, Any]:
         """Return one worker's full report, optional patch, verification, and log tail."""
         project, is_git = self._resolve_workspace(project)
         manifest = self.load_manifest(project, run_id, is_git=is_git)
+        if ensure and self._is_stewarded(manifest):
+            rid0 = str(manifest["run_id"])
+            paths0 = self._run_paths(project, rid0, is_git)
+            self._v2_ensure(paths0, project, manifest, allow_start=True, refresh_controller=True)
+            manifest = self.load_manifest(project, rid0, is_git=is_git)
         target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
         if target is None:
             known = ", ".join(w["name"] for w in manifest.get("workers", []))
@@ -5669,6 +7441,9 @@ class FleetManager:
             "diff_stat": entry.get("diff_stat", ""),
             "patch": entry.get("patch") if diff else None,
             "ro_workspace_clean": collected.get("ro_workspace_clean"),
+            "supervision": self._status_supervision(
+                self._run_paths(project, str(manifest["run_id"]), is_git), manifest
+            ),
         })
         if log_tail is not None:
             view["log_tail"] = tail_text
@@ -5685,10 +7460,23 @@ class FleetManager:
         timeout: int = 180,
         followup: bool = False,
         force: bool = False,
+        steer: bool = False,
+        require_supervision: bool = False,
     ) -> Dict[str, Any]:
         if timeout <= 0:
             raise ValueError("send timeout must be positive")
         project, is_git = self._resolve_workspace(project)
+        manifest_probe = self.load_manifest(project, run_id, is_git=is_git)
+        if self._is_stewarded(manifest_probe):
+            return self._send_v2(
+                project, is_git, manifest_probe, worker_name, message,
+                wait_turn=wait_turn, timeout=timeout, followup=followup,
+                force=force, steer=steer, require_supervision=require_supervision,
+            )
+        if steer:
+            raise ValueError("--steer requires a supervised warm-round run (local hc coordinator)")
+        if require_supervision:
+            raise ValueError("--require-supervision requires a supervised warm-round run (local hc coordinator)")
         with self._run_transaction(project, run_id, is_git) as manifest:
             rt = self._backend_for_manifest(manifest)
             target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
@@ -5796,6 +7584,112 @@ class FleetManager:
             "message": "message already delivered; do not resend; use fleet wait or attach" if not outcome["ok"] else "message delivered",
         }
 
+    def _stop_v2(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest_probe: Dict[str, Any],
+        worker_name: str,
+        *,
+        reason: str,
+    ) -> Dict[str, Any]:
+        rid = str(manifest_probe["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        audit: List[Dict[str, Any]] = []
+        with fs.run_lock(paths):
+            manifest = fs.read_json(paths.manifest, None)
+            if not isinstance(manifest, dict):
+                raise FileNotFoundError(f"fleet manifest not found for {rid}")
+            target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
+            if target is None:
+                known = ", ".join(w["name"] for w in manifest.get("workers", []))
+                raise ValueError(f"unknown worker {worker_name!r} in {rid}; available: {known}")
+            already_stopped = target.get("status") == "stopped"
+            if manifest.get("status") == "cleaned" and not already_stopped:
+                raise ValueError("fleet run already cleaned")
+            store = fs.SidecarStore(paths)
+            if fs.is_tombstoned(paths) and already_stopped:
+                state = store.load_state()
+                sw = (state.get("workers") or {}).get(worker_name) or {}
+                return {
+                    "run_id": rid, "backend": manifest.get("backend"), "worker": worker_name,
+                    "terminal": target.get("terminal"), "stopped": True,
+                    "already_stopped": True, "stopped_at": target.get("stopped_at") or sw.get("stopped_at"),
+                    "reason": target.get("stop_reason"), "report_path": target.get("report_path"),
+                    "sandbox": target.get("sandbox"), "stop_screen_path": target.get("stop_screen_path"),
+                }
+            rt = self._backend_for_manifest(manifest)
+            if not already_stopped:
+                before = rt.inspect_worker(target)
+                if before.get("state") not in ("live", "exited", "dead", "missing"):
+                    raise RuntimeError(f"cannot confirm state of worker {worker_name!r}; stop not recorded")
+                if before.get("state") == "live":
+                    try:
+                        screen = rt.read_screen(target, lines=120)
+                    except Exception:
+                        screen = ""
+                    if screen:
+                        rdir = self._run_dir(project, rid, is_git=is_git)
+                        spath = rdir / "workers" / f"{sanitize_slug(worker_name, max_len=64)}.stopped.log"
+                        if not spath.exists():
+                            atomic_write(spath, screen, mode=0o600)
+                        target["stop_screen_path"] = str(spath)
+                    rt.terminate_worker(target)
+                    deadline = time.monotonic() + 3.0
+                    while True:
+                        after = rt.inspect_worker(target)
+                        if after.get("state") in ("exited", "dead", "missing") and not after.get("working"):
+                            break
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(f"worker {worker_name!r} is still live or unconfirmed; stop not recorded")
+                        time.sleep(0.05)
+                    target["terminal_cleaned"] = True
+                target["status"] = "stopped"
+                target["stopped_at"] = now_utc()
+                target["stop_reason"] = reason
+                state = store.load_state()
+                queue = store.load_queue()
+                rounds = store.list_rounds()
+                changed: List[Dict[str, Any]] = []
+                sw = store.state_worker(state, worker_name)
+                for r in rounds:
+                    if r.get("worker") == worker_name and r.get("state") not in fs.TERMINAL_ROUND_STATES:
+                        r["state"] = "session_closed"
+                        r["outcome"] = "session_closed"
+                        r["final_reason"] = "worker_stopped"
+                        r["settled_at"] = now_utc()
+                        r["updated_at"] = now_utc()
+                        changed.append(r)
+                        audit.append({"event": "fleet_round_session_closed", "worker": worker_name,
+                                      "round": r.get("round"), "delivery_id": r.get("delivery_id"),
+                                      "reason": "worker_stopped"})
+                if mark_queue_items_session_closed(queue, worker_name):
+                    audit.append({"event": "fleet_queue_session_closed", "worker": worker_name})
+                sw.update({
+                    "status": "stopped", "stopped_at": target["stopped_at"],
+                    "stop_reason": reason, "phase": "stopped", "delivery_phase": "stopped",
+                    "last_delivery_unknown": False, "first_message": {**(sw.get("first_message") or {}), "sent": True},
+                })
+                sw.pop("pending_round", None)
+                if manifest.get("status") == "running" and all(
+                    w.get("status") == "stopped" for w in manifest.get("workers", [])
+                ):
+                    manifest["status"] = "settled"
+                settlement = fs.rebuild_settlement(manifest, rounds, queue)
+                store.commit_locked(
+                    manifest, state=state, queue=queue, settlement=settlement,
+                    rounds=changed, audit_events=audit,
+                    expected_epoch=(fs.read_control(paths) or {}).get("epoch"),
+                )
+        self._touch_controller(paths, manifest_probe)
+        return {
+            "run_id": rid, "backend": manifest.get("backend"), "worker": worker_name,
+            "terminal": target["terminal"], "stopped": True, "already_stopped": already_stopped,
+            "stopped_at": target.get("stopped_at"), "reason": target.get("stop_reason"),
+            "report_path": target.get("report_path"), "sandbox": target.get("sandbox"),
+            "stop_screen_path": target.get("stop_screen_path"),
+        }
+
     def stop_worker(
         self,
         project: pathlib.Path,
@@ -5806,6 +7700,9 @@ class FleetManager:
     ) -> Dict[str, Any]:
         """Explicitly stop one worker; preserve its sandbox, reports and evidence."""
         project, is_git = self._resolve_workspace(project)
+        manifest_probe = self.load_manifest(project, run_id, is_git=is_git)
+        if self._is_stewarded(manifest_probe):
+            return self._stop_v2(project, is_git, manifest_probe, worker_name, reason=reason)
         with self._run_transaction(project, run_id, is_git) as manifest:
             target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
             if target is None:
@@ -5855,6 +7752,270 @@ class FleetManager:
             "stop_screen_path": target.get("stop_screen_path"),
         }
 
+    def _ack_v2(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest_probe: Dict[str, Any],
+        worker_name: str,
+        *,
+        reason: str,
+        tool: str,
+    ) -> Dict[str, Any]:
+        rid = str(manifest_probe["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        project_events: List[Dict[str, Any]] = []
+        episode_audit: List[Dict[str, Any]] = []
+        with fs.run_lock(paths):
+            manifest = fs.read_json(paths.manifest, None)
+            if not isinstance(manifest, dict):
+                raise FileNotFoundError(f"fleet manifest not found for {rid}")
+            target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
+            if target is None:
+                known = ", ".join(w["name"] for w in manifest.get("workers", []))
+                raise ValueError(f"unknown worker {worker_name!r} in {rid}; available: {known}")
+            if manifest.get("status") in ("cleaned", "cleanup_failed", "cleaning"):
+                raise ValueError("cannot acknowledge a run undergoing cleanup")
+            store = fs.SidecarStore(paths)
+            state = store.load_state()
+            queue = store.load_queue()
+            rounds = store.list_rounds(worker_name)
+            sw = store.state_worker(state, worker_name)
+            if target.get("status") == "stopped" or sw.get("status") == "stopped":
+                raise ValueError(f"worker {worker_name!r} is stopped; there is no live delivery to acknowledge")
+            if not rounds:
+                raise RuntimeError(f"worker {worker_name!r} has no round records to acknowledge")
+            rnd = max(rounds, key=lambda r: int(r.get("round") or 0))
+            rn = int(rnd.get("round") or 0)
+            did = str(rnd.get("delivery_id") or "")
+            if rnd.get("state") in ("settled", "settled_on_close"):
+                return {
+                    "run_id": rid, "worker": worker_name, "terminal": target.get("terminal"),
+                    "acknowledged": False, "already_acknowledged": True,
+                    "delivery_acknowledged": bool(rnd.get("delivery_acknowledged")),
+                    "round_settled": True, "delivery_resolution": rnd.get("delivery_resolution"),
+                    "round": rn, "evidence": list((rnd.get("ack") or {}).get("evidence") or []),
+                    "reason": "round already settled", "message": "round already settled",
+                }
+            if rnd.get("state") in ("needs_confirmation",) and rnd.get("final_reason") in ("token_stale", "token_mismatch", "token_conflict", "content_unchanged"):
+                raise RuntimeError(
+                    f"round {rn} needs confirmation ({rnd.get('final_reason')}); manual delivery ACK does not resolve token/content conflicts"
+                )
+            evidence: List[str] = []
+            start_ev = list(rnd.get("start_evidence") or [])
+            if start_ev:
+                evidence.append("start_evidence:" + ",".join(str(x) for x in start_ev[:4]))
+            if rnd.get("natural_completion_observed"):
+                evidence.append("natural_completion_observed")
+            report_path = pathlib.Path(str((rnd.get("report") or {}).get("path") or target.get("report_path") or ""))
+            fresh = fe.read_report(report_path) if str(report_path) else {"exists": False, "non_empty": False, "text": None}
+            base_sha = (rnd.get("report") or {}).get("baseline_sha256")
+            base_exists = bool((rnd.get("report") or {}).get("baseline_exists"))
+            if fresh.get("exists") and fresh.get("non_empty"):
+                sha = fresh.get("sha256")
+                if sha and (sha != base_sha or (not base_exists and base_sha is None)):
+                    evidence.append(f"report_changed:{str(sha)[:16]}")
+                else:
+                    evidence.append("report_non_empty")
+            lo = rnd.get("last_observation") if isinstance(rnd.get("last_observation"), dict) else {}
+            if lo.get("start_reasons"):
+                for r in lo.get("start_reasons") or []:
+                    tag = f"observed:{r}"
+                    if tag not in evidence:
+                        evidence.append(tag)
+            # Require at least one observable production signal.
+            strong = any(
+                e.startswith("start_evidence:") or e.startswith("report_changed:")
+                or e in ("natural_completion_observed",) or e.startswith("observed:")
+                for e in evidence
+            )
+            if not strong:
+                raise RuntimeError(
+                    f"worker {worker_name!r} has no observable completion or production evidence for round {rn} "
+                    f"(state={rnd.get('state')}, report={report_path}); inspect the worker and retry only when it visibly ran"
+                )
+            now = fs.now_epoch()
+            ack = {
+                "automatic": False, "actor": "fleet acknowledge", "by": tool,
+                "at": now_utc(), "reason": reason, "evidence": list(evidence),
+                "round": rn, "delivery_id": did,
+            }
+            resumed = False
+            if rnd.get("state") in ("reserved", "delivery_unknown") or (
+                rnd.get("state") == "attention" and rnd.get("outcome") == "delivery_unknown"
+            ):
+                rnd["state"] = "delivered"
+                rnd["delivery_confirmed_by"] = "manual_ack"
+                rnd["delivery_known_at"] = now_utc()
+                rnd["outcome"] = None
+                rnd["settled_at"] = None
+                rnd["final_reason"] = None
+                rnd["delivery_unknown"] = False
+                sw["last_delivery_unknown"] = False
+                sw["delivery_phase"] = "delivered"
+                sw["phase"] = "running"
+                sw["pending_round"] = None
+                sw.pop("pending_round", None)
+                resumed = True
+            rnd["delivery_acknowledged"] = True
+            rnd["delivery_resolution"] = "manual_ack"
+            rnd["ack"] = ack
+            rnd["updated_at"] = now_utc()
+            if not rnd.get("delivery_confirmed_by"):
+                rnd["delivery_confirmed_by"] = "manual_ack"
+            sw.update({
+                "round": rn, "accepted_round": max(int(sw.get("accepted_round") or 0), rn),
+                "delivery_id": did, "delivery_confirmed_by": rnd.get("delivery_confirmed_by") or "manual_ack",
+                "delivery_acknowledged_at": ack["at"], "delivery_acknowledged_by": f"fleet acknowledge ({tool})",
+                "delivery_acknowledged_evidence": list(evidence),
+                "delivery_acknowledged_id": did,
+                "delivery_resolution": "manual_ack",
+                "last_delivery_unknown": False,
+                "first_message": {**(sw.get("first_message") or {}), "sent": True,
+                                  "acknowledged_after_inspection": True},
+            })
+            if rnd.get("state") == "delivered":
+                sw["phase"] = "running"
+                sw["delivery_phase"] = "delivered"
+            audit: List[Dict[str, Any]] = [{
+                "event": "fleet_delivery_acknowledged", "worker": worker_name, "round": rn,
+                "delivery_id": did, "automatic": False, "actor": "fleet acknowledge",
+                "resolution": "manual_ack", "evidence": list(evidence), "reason": reason,
+            }]
+            settled_now = False
+            if rnd.get("state") == "delivered" and lo:
+                # If the canonical settlement predicate is already satisfied in
+                # this same transaction, settle too (never auto-ACK here).
+                try:
+                    from baton_fleet_settle import evaluate_round_settlement
+                    from baton_fleet_steward import quiet_seconds as _steward_quiet_seconds
+                    report_writable = bool(rnd.get("report_writable", True))
+                    binding = str(rnd.get("binding") or "report_token")
+                    final_ev = str(manifest.get("final_evidence") or rnd.get("final_evidence") or "auto")
+                    token_pol = str(manifest.get("token_policy") or rnd.get("token_policy") or "preferred")
+                    reported = bool(fs.capabilities_for(str(target.get("agent") or ""), report_writable=True).get("reported_status"))
+                    live_status = str(lo.get("live_status") or "unknown")
+                    close_stored = rnd.get("close") if isinstance(rnd.get("close"), dict) else {}
+                    close_closed = bool(close_stored.get("closed")) or bool(lo.get("closed")) or live_status in ("exited", "missing", "dead")
+                    close_obs: Dict[str, Any] = {"closed": False}
+                    if close_closed:
+                        close_obs = {
+                            "closed": True,
+                            "elapsed": float(close_stored.get("elapsed") or 0.0),
+                            "observed_natural_completion": bool(
+                                close_stored.get("observed_natural_completion") or rnd.get("natural_completion_observed")
+                            ),
+                            "post_close_working": bool(close_stored.get("post_close_working")),
+                            "samples": close_stored.get("samples") or [],
+                            "stable": bool(close_stored.get("stable")),
+                            "stable_seconds": float(close_stored.get("stable_seconds") or 0.0),
+                            "reason": close_stored.get("reason"),
+                            "exit_code": close_stored.get("exit_code"),
+                            "signal": close_stored.get("signal"),
+                        }
+                    qsec = _steward_quiet_seconds()
+                    report_obs = dict(fresh)
+                    quiet_doc = rnd.get("quiet") or {}
+                    report_obs["absent_stable_seconds"] = float(quiet_doc.get("absent_stable_seconds") or 0.0)
+                    obs = {
+                        "delivery_started": True, "start_evidence": list(rnd.get("start_evidence") or []),
+                        "delivery_unknown": False, "steer": bool(rnd.get("steer")),
+                        "identity_changed": False, "host_restarted": False, "host_suspended": False,
+                        "live_status": live_status, "reported": reported,
+                        "working": bool(lo.get("working")),
+                        "blocked_or_error": bool(lo.get("blocked_or_error")),
+                        "prompt_ready": True, "report": report_obs, "quiet": quiet_doc,
+                        "transcript_final": {}, "screen_final": {},
+                        "close": close_obs,
+                    }
+                    prior = sorted([r for r in rounds if int(r.get("round") or 0) < rn
+                                    and r.get("state") in ("settled", "settled_on_close")],
+                                   key=lambda r: int(r.get("round") or 0))
+                    pol = {
+                        "report_writable": report_writable, "binding": binding,
+                        "final_evidence": final_ev, "token_policy": token_pol,
+                        "quiet_seconds": qsec, "reported_status": reported,
+                        "auto_ack_capable": False,
+                        "close_grace": dict(manifest.get("close_grace") or {"enabled": True, "seconds": DEFAULT_CLOSE_GRACE_SECONDS}),
+                        "previous_canonical_sha256": prior[-1].get("canonical_sha256") if prior else None,
+                        "has_previous_archive": bool(prior and prior[-1].get("canonical_sha256")),
+                        "run_id": rid, "worker": worker_name, "delivery_id": did, "round": rn,
+                    }
+                    decision = evaluate_round_settlement(rnd, obs, pol)
+                    if decision.get("action") == "settle":
+                        decision["auto_ack"] = False
+                        from baton_fleet_steward import _finalize_settle
+                        inbox = store.load_inbox()
+                        audit_events: List[Dict[str, Any]] = []
+                        _finalize_settle(
+                            rnd, decision, obs, manifest, state, sw, queue, inbox,
+                            audit_events, project_events, now, paths, store,
+                        )
+                        # _finalize_settle resets state fields; preserve manual resolution.
+                        rnd["delivery_resolution"] = "manual_ack"
+                        rnd["delivery_acknowledged"] = True
+                        sw["delivery_resolution"] = "manual_ack"
+                        sw["delivery_acknowledged_at"] = ack["at"]
+                        sw["delivery_acknowledged_by"] = f"fleet acknowledge ({tool})"
+                        sw["delivery_acknowledged_evidence"] = list(evidence)
+                        sw["delivery_acknowledged_id"] = did
+                        sw["delivery_confirmed_by"] = rnd.get("delivery_confirmed_by") or "manual_ack"
+                        audit.extend(audit_events)
+                        settled_now = True
+                except Exception as exc:
+                    # Settlement fallback must never lose the authoritative manual ACK,
+                    # but record the skip so it is visible in the run audit.
+                    audit.append({"event": "fleet_manual_ack_settle_skipped", "worker": worker_name,
+                                  "round": rn, "error": str(exc)})
+            rounds_all = store.list_rounds()
+            rounds_all = [rnd if (r.get("worker") == worker_name and int(r.get("round") or 0) == rn and r.get("delivery_id") == did) else r for r in rounds_all]
+            settlement = fs.rebuild_settlement(manifest, rounds_all, queue)
+            manifest_dirty = False
+            if settlement.get("all_settled") and manifest.get("status") == "running":
+                manifest["status"] = "settled"
+                manifest_dirty = True
+            store.commit_locked(
+                manifest if manifest_dirty else None,
+                state=state, queue=queue, settlement=settlement,
+                rounds=[rnd], audit_events=audit, expected_epoch=(fs.read_control(paths) or {}).get("epoch"),
+            )
+        for ev in project_events:
+            if is_git:
+                self.store.append_project_event(project, ev)
+            else:
+                self.store.append_event({**ev, "project": str(project), "non_git": True})
+        if not any(ev.get("kind") == "fleet_acknowledge" for ev in project_events):
+            event = {
+                "kind": "fleet_acknowledge", "tool": tool,
+                "summary": f"Acknowledged delivery for fleet {rid} worker {worker_name} ({reason})",
+                "fleet_run_id": rid, "worker": worker_name, "automatic": False,
+                "evidence": list(evidence),
+            }
+            if is_git:
+                self.store.append_project_event(project, event)
+            else:
+                self.store.append_event({**event, "project": str(project), "non_git": True})
+        self._touch_controller(paths, manifest_probe)
+        outcome_msg = (
+            f"round {rn} settled (manual acknowledge)" if settled_now
+            else "delivery acknowledged; round not settled yet"
+        )
+        return {
+            "run_id": rid, "backend": manifest_probe.get("backend"), "worker": worker_name,
+            "terminal": target.get("terminal"), "acknowledged": True, "already_acknowledged": False,
+            "delivery_acknowledged": True, "round_settled": bool(settled_now),
+            "delivery_resolution": "manual_ack",
+            "evidence": evidence, "reason": reason, "round": rn, "delivery_id": did,
+            "round_state": rnd.get("state"),
+            "queue_paused_reason": ((queue.get("workers") or {}).get(worker_name) or {}).get("paused_reason"),
+            "next_step": (
+                "round settled; queue may advance automatically"
+                if settled_now else
+                "delivery acknowledged only; round remains open/settled by the steward after evidence stabilizes; queued messages stay paused until the round settles"
+            ),
+            "message": outcome_msg,
+        }
+
     def acknowledge_worker(
         self,
         project: pathlib.Path,
@@ -5872,6 +8033,9 @@ class FleetManager:
         whose current turn advanced past delivery. It never re-sends or restarts.
         """
         project, is_git = self._resolve_workspace(project)
+        manifest_probe = self.load_manifest(project, run_id, is_git=is_git)
+        if self._is_stewarded(manifest_probe):
+            return self._ack_v2(project, is_git, manifest_probe, worker_name, reason=reason, tool=tool)
         with self._run_transaction(project, run_id, is_git) as manifest:
             target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
             if target is None:
@@ -6117,10 +8281,14 @@ class FleetManager:
         cur_round = int(worker.get("round") or 1)
         cur_delivery = worker.get("delivery_id")
         cur_baseline = str(worker.get("baseline_sha") or "")
+        epoch_mismatch = False
+        if "delivery_epoch" in worker or "delivery_epoch" in verification:
+            epoch_mismatch = int(verification.get("delivery_epoch") or 0) != int(worker.get("delivery_epoch") or 0)
         if (
             verification.get("worker_round") != cur_round
             or verification.get("delivery_id") != cur_delivery
             or verification.get("baseline_sha") != cur_baseline
+            or epoch_mismatch
         ):
             raise RuntimeError(
                 f"verification result for worker {worker_name!r} in {run_id} is stale "
@@ -6139,6 +8307,271 @@ class FleetManager:
                     "(sandbox contents changed since verification); rerun `baton fleet verify` (main worktree untouched)"
                 )
 
+    def _v2_gate_locked(
+        self,
+        manifest: Dict[str, Any],
+        state: Dict[str, Any],
+        queue: Dict[str, Any],
+        rounds: List[Dict[str, Any]],
+        worker_name: str,
+        target: Dict[str, Any],
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Return (blocking_reason, latest_settled_round) under the run lock."""
+        if manifest.get("status") in ("cleaning", "cleaned", "cleanup_failed"):
+            return ("run is undergoing or completed cleanup", None)
+        if target.get("status") == "stopped" or (state.get("workers") or {}).get(worker_name, {}).get("status") == "stopped":
+            return ("worker is stopped", None)
+        sw = (state.get("workers") or {}).get(worker_name) or {}
+        wrounds = sorted([r for r in rounds if r.get("worker") == worker_name], key=lambda r: int(r.get("round") or 0))
+        active = [r for r in wrounds if r.get("state") not in fs.TERMINAL_ROUND_STATES]
+        if active:
+            r = active[-1]
+            return (f"active unsettled round {r.get('round')} (state={r.get('state')})", None)
+        pending_q = fs.queue_pending_count(queue, worker_name)
+        if pending_q:
+            return (f"{pending_q} queued message(s) pending for worker {worker_name!r}", None)
+        if sw.get("last_delivery_unknown") or target.get("last_delivery_unknown"):
+            return ("delivery unknown; inspect/acknowledge before verify/apply", None)
+        if not wrounds:
+            return ("worker has no round records yet", None)
+        latest = wrounds[-1]
+        if latest.get("state") in ("needs_confirmation", "attention", "unconfirmed", "delivery_unknown", "failed"):
+            return (f"latest round {latest.get('round')} is {latest.get('state')} ({latest.get('final_reason') or latest.get('outcome')})", None)
+        settled = [r for r in wrounds if r.get("state") in ("settled", "settled_on_close")]
+        if not settled:
+            return ("no settled round yet", None)
+        settled_r = settled[-1]
+        if settled_r.get("binding_used") == "tokenless" and not (
+            settled_r.get("delivery_acknowledged") or settled_r.get("auto_acked")
+        ):
+            return (f"round {settled_r.get('round')} used tokenless binding and awaits manual confirmation/acknowledgement", None)
+        if settled_r.get("delivery_acknowledged") is False and settled_r.get("delivery_resolution") == "manual_ack":
+            return (f"round {settled_r.get('round')} delivery was not acknowledged", None)
+        if state.get("lease_expired") and not settled_r.get("verification_after_lease_expiry"):
+            # lease expiry alone pauses queue; a fresh verify clears it.
+            pass
+        return (None, settled_r)
+
+    def _v2_begin_operation(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest_probe: Dict[str, Any],
+        worker_name: str,
+        operation: str,
+        *,
+        ttl_seconds: float,
+    ) -> Dict[str, Any]:
+        rid = str(manifest_probe["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        from baton_fleet_steward import sentinel_alive
+        if not sentinel_alive(paths):
+            ens = self._v2_ensure(paths, project, manifest_probe, allow_start=True, refresh_controller=True)
+            if not ens.get("ok"):
+                raise RuntimeError(
+                    f"supervision required for fleet {operation} on {worker_name!r}: {ens.get('reason') or 'steward unavailable'}"
+                )
+        epoch = (fs.read_control(paths) or {}).get("epoch")
+        with fs.run_lock(paths):
+            ctl = fs.read_control(paths)
+            if ctl is None or str(ctl.get("state") or "") not in ("open",):
+                raise RuntimeError(f"fleet run {rid} control is not open ({ctl.get('state') if ctl else 'missing'}); cannot {operation}")
+            manifest = fs.read_json(paths.manifest, None)
+            if not isinstance(manifest, dict):
+                raise FileNotFoundError(f"fleet manifest not found for {rid}")
+            target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
+            if target is None:
+                known = ", ".join(w["name"] for w in manifest.get("workers", []))
+                raise ValueError(f"unknown worker {worker_name!r} in {rid}; available: {known}")
+            store = fs.SidecarStore(paths)
+            state = store.load_state()
+            queue = store.load_queue()
+            rounds = store.list_rounds()
+            reason, settled = self._v2_gate_locked(manifest, state, queue, rounds, worker_name, target)
+            if reason:
+                raise RuntimeError(f"cannot {operation} worker {worker_name!r}: {reason}")
+            if operation == "apply":
+                verif = (manifest.get("verifications") or {}).get(worker_name)
+                if not isinstance(verif, dict) or not verif.get("passed"):
+                    raise RuntimeError(
+                        f"verification gate failed for worker {worker_name!r} in {rid}; rerun `baton fleet verify` first"
+                    )
+                if verif.get("stale"):
+                    raise RuntimeError(f"verification for worker {worker_name!r} is stale: {verif.get('stale_reason')}")
+            now = fs.now_epoch()
+            cur_lease = state.get("operation_lease")
+            if (
+                isinstance(cur_lease, dict) and not cur_lease.get("expired")
+                and float(cur_lease.get("expires_epoch") or 0) >= now
+            ):
+                raise RuntimeError(
+                    f"another fleet operation ({cur_lease.get('operation')} on {cur_lease.get('worker')}) "
+                    "holds an active lease; wait for it to finish or retry after it expires"
+                )
+            ttl = max(5.0, float(ttl_seconds))
+            lease = {
+                "operation": operation, "worker": worker_name,
+                "lease_id": secrets.token_hex(8),
+                "started_at": now_utc(), "started_epoch": now,
+                "expires_epoch": now + ttl, "ttl_seconds": ttl,
+                "round": int(settled.get("round") or 0),
+                "delivery_id": str(settled.get("delivery_id") or ""),
+            }
+            state["operation_lease"] = lease
+            state["lease_expired"] = False
+            state["lease_epoch"] = epoch
+            store.commit_locked(
+                None, state=state,
+                audit_events=[{"event": f"fleet_operation_lease_{operation}", "worker": worker_name,
+                               "round": lease["round"], "delivery_id": lease["delivery_id"],
+                               "lease_id": lease["lease_id"], "expires_epoch": lease["expires_epoch"]}],
+                expected_epoch=epoch,
+            )
+            _reason, settled_after = self._v2_gate_locked(manifest, state, queue, rounds, worker_name, target)
+            merged_target = copy.deepcopy(target)
+            merged_target["round"] = int(settled_after.get("round") or settled.get("round") or 0)
+            merged_target["delivery_id"] = str(settled_after.get("delivery_id") or settled.get("delivery_id") or "")
+            merged_target["delivery_epoch"] = int(((state.get("workers") or {}).get(worker_name) or {}).get("delivery_epoch") or 0)
+            merged_target["last_delivery_unknown"] = False
+            merged_target["status"] = target.get("status") or "running"
+        self._touch_controller(paths, manifest_probe)
+        return {
+            "paths": paths, "epoch": epoch, "lease": lease,
+            "round": merged_target["round"], "delivery_id": merged_target["delivery_id"],
+            "target": merged_target, "manifest": manifest,
+        }
+
+    def _v2_end_operation(self, ctx: Dict[str, Any], *, success: bool) -> None:
+        paths: fs.RunPaths = ctx["paths"]
+        lease = ctx["lease"]
+        try:
+            with fs.run_lock(paths):
+                store = fs.SidecarStore(paths)
+                state = store.load_state()
+                cur = state.get("operation_lease")
+                if isinstance(cur, dict) and cur.get("lease_id") == lease.get("lease_id"):
+                    state["operation_lease"] = None
+                if success:
+                    queue = store.load_queue()
+                    qrec = (queue.get("workers") or {}).get(str(lease.get("worker") or ""))
+                    if qrec and qrec.get("paused_reason") == "paused_verify":
+                        if set_queue_paused_placeholder(queue, lease.get("worker"), None):
+                            store.commit_locked(None, state=state, queue=queue, expected_epoch=(fs.read_control(paths) or {}).get("epoch"))
+                            return
+                store.commit_locked(None, state=state, expected_epoch=(fs.read_control(paths) or {}).get("epoch"))
+        except Exception:
+            pass
+
+    def _v2_assert_operation_live(self, ctx: Dict[str, Any], operation: str) -> None:
+        paths: fs.RunPaths = ctx["paths"]
+        lease = ctx["lease"]
+        state = fs.SidecarStore(paths).load_state()
+        cur = state.get("operation_lease")
+        if not isinstance(cur, dict) or cur.get("lease_id") != lease.get("lease_id") or cur.get("operation") != operation:
+            raise RuntimeError(f"{operation} operation lease was revoked; rerun verify/apply")
+        if fs.now_epoch() > float(cur.get("expires_epoch") or 0):
+            raise RuntimeError(f"{operation} operation lease expired; rerun `baton fleet verify` (main worktree untouched)")
+
+    def _verify_v2(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest_probe: Dict[str, Any],
+        worker_name: str,
+        *,
+        verify_cmd: str,
+        protected_tests: Sequence[str],
+        timeout: float,
+    ) -> Dict[str, Any]:
+        rid = str(manifest_probe["run_id"])
+        ctx = self._v2_begin_operation(
+            project, is_git, manifest_probe, worker_name, "verify",
+            ttl_seconds=max(60.0, float(timeout) + 30.0),
+        )
+        success = False
+        try:
+            target = ctx["target"]
+            if target.get("mode") != "rw" or not target.get("sandbox") or not target.get("baseline_sha"):
+                raise ValueError(f"worker {worker_name!r} is read-only (`ro`) and has no writable sandbox to verify")
+            sandbox = pathlib.Path(target["sandbox"])
+            if not sandbox.is_dir():
+                raise FileNotFoundError(f"sandbox directory for {worker_name!r} no longer exists: {sandbox}")
+            pre_round = ctx["round"]
+            pre_delivery = ctx["delivery_id"]
+            pre_epoch = int(target.get("delivery_epoch") or 0)
+            baseline_sha = str(target.get("baseline_sha") or "")
+            pre_digest = self._sandbox_state_digest(sandbox, baseline_sha)
+            import baton_cast as bc
+            before = (
+                bc.snapshot_protected_tests(sandbox, protected_tests, baseline_sha=baseline_sha or None)
+                if protected_tests else {}
+            )
+            verification = bc.run_verify_gate(
+                sandbox, verify_cmd=str(verify_cmd), protected_before=before,
+                timeout=float(timeout), env=dict(os.environ),
+            )
+            post_digest = self._sandbox_state_digest(sandbox, baseline_sha)
+            sandbox_changed = post_digest != pre_digest
+            if sandbox_changed:
+                verification["passed"] = False
+                verification["sandbox_changed_during_verify"] = True
+            verification["worker"] = worker_name
+            verification["run_id"] = rid
+            verification["folder"] = str(sandbox)
+            verification["worker_round"] = pre_round
+            verification["delivery_id"] = pre_delivery
+            verification["delivery_epoch"] = pre_epoch
+            verification.update(post_digest)
+            paths: fs.RunPaths = ctx["paths"]
+            stale_race = False
+            epoch = (fs.read_control(paths) or {}).get("epoch")
+            with fs.run_lock(paths):
+                ctl = fs.read_control(paths)
+                if ctl is None or str(ctl.get("state") or "") != "open":
+                    raise RuntimeError("run control closed during verification; result not applied")
+                current = fs.read_json(paths.manifest, None)
+                if not isinstance(current, dict):
+                    raise RuntimeError("manifest missing during verification")
+                store = fs.SidecarStore(paths)
+                state = store.load_state()
+                queue = store.load_queue()
+                rounds = store.list_rounds()
+                cur_worker = next((w for w in current.get("workers", []) if w["name"] == worker_name), None)
+                cur_lease = state.get("operation_lease") if isinstance(state.get("operation_lease"), dict) else {}
+                reason, settled = self._v2_gate_locked(current, state, queue, rounds, worker_name, cur_worker or {})
+                cur_epoch = int(((state.get("workers") or {}).get(worker_name) or {}).get("delivery_epoch") or 0)
+                if (
+                    cur_worker is None or cur_lease.get("lease_id") != ctx["lease"]["lease_id"]
+                    or fs.now_epoch() > float(cur_lease.get("expires_epoch") or 0)
+                    or reason
+                    or settled is None
+                    or int(settled.get("round") or 0) != pre_round
+                    or str(settled.get("delivery_id") or "") != pre_delivery
+                    or cur_epoch != pre_epoch
+                ):
+                    stale_race = True
+                    verification["passed"] = False
+                    verification["stale"] = True
+                    verification["stale_reason"] = reason or "worker changed during verification"
+                current.setdefault("verifications", {})[worker_name] = verification
+                if not stale_race:
+                    success = bool(verification.get("passed"))
+                store.commit_locked(
+                    current,
+                    audit_events=[{"event": "fleet_verify", "worker": worker_name,
+                                   "round": pre_round, "delivery_id": pre_delivery,
+                                   "passed": bool(verification.get("passed")),
+                                   "stale": stale_race}],
+                    expected_epoch=epoch,
+                )
+            if stale_race:
+                raise RuntimeError(
+                    f"worker {worker_name!r} changed during verification; verification result invalidated"
+                )
+            return verification
+        finally:
+            self._v2_end_operation(ctx, success=success)
+
     def verify_worker(
         self,
         project: pathlib.Path,
@@ -6156,6 +8589,11 @@ class FleetManager:
         if not is_git:
             raise ValueError(f"fleet verify requires a git repository ({project} is not a git repo)")
         manifest = self.load_manifest(project, run_id, is_git=True)
+        if self._is_stewarded(manifest):
+            return self._verify_v2(
+                project, True, manifest, worker_name, verify_cmd=verify_cmd,
+                protected_tests=protected_tests, timeout=timeout,
+            )
         target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
         if target is None:
             known = ", ".join(w["name"] for w in manifest.get("workers", []))
@@ -6219,6 +8657,158 @@ class FleetManager:
             )
         return verification
 
+    def _apply_v2(
+        self,
+        project: pathlib.Path,
+        manifest_probe: Dict[str, Any],
+        worker_name: str,
+        *,
+        tool: str,
+    ) -> Dict[str, Any]:
+        rid = str(manifest_probe["run_id"])
+        ttl_env = os.environ.get("BATON_FLEET_APPLY_LEASE_SECONDS")
+        try:
+            ttl = float(ttl_env) if ttl_env else 180.0
+        except ValueError:
+            ttl = 180.0
+        ctx = self._v2_begin_operation(project, True, manifest_probe, worker_name, "apply", ttl_seconds=ttl)
+        paths: fs.RunPaths = ctx["paths"]
+        success = False
+        try:
+            target = ctx["target"]
+            if target["mode"] != "rw" or not target.get("sandbox") or not target.get("baseline_sha"):
+                raise ValueError(f"worker {worker_name!r} is read-only (`ro`) and has no sandbox patch to apply")
+            sandbox = pathlib.Path(target["sandbox"])
+            if not sandbox.is_dir():
+                raise FileNotFoundError(f"sandbox directory for {worker_name!r} no longer exists: {sandbox}")
+            manifest = ctx["manifest"]
+            verification = (manifest.get("verifications") or {}).get(worker_name)
+            self._validate_verification_binding(verification, target, sandbox, rid)
+            patch_text = self._sandbox_diff(sandbox, target["baseline_sha"], stat_only=False)
+            if isinstance(verification, dict):
+                self._validate_verification_binding(verification, target, sandbox, rid, patch_text=patch_text)
+            if not patch_text.strip():
+                success = True
+                return {
+                    "run_id": rid, "worker": worker_name, "applied": False,
+                    "message": "sandbox has no changes relative to baseline",
+                }
+            rdir = self._run_dir(project, rid, is_git=True)
+            with fs.run_lock(paths):
+                patch_file = atomic_write(rdir / f"apply-{worker_name}-{secrets.token_hex(6)}.patch", patch_text, mode=0o600)
+            chk = self._git(project, "apply", "--check", "--whitespace=nowarn", str(patch_file), timeout=30)
+            if chk.returncode != 0:
+                raise RuntimeError(
+                    f"git apply check failed for worker {worker_name!r}: {chk.stderr.strip()} "
+                    f"(main worktree untouched; patch saved at {patch_file})"
+                )
+            prefix = paths.fleets_dir / f".{rid}.lock"
+            with locked(prefix):
+                ctl = fs.read_control(paths)
+                if ctl is None or str(ctl.get("state") or "") != "open":
+                    raise RuntimeError("run control closed during apply preflight; main worktree untouched")
+                epoch = int(ctl.get("epoch") or 0)
+                current = fs.read_json(paths.manifest, None)
+                if not isinstance(current, dict):
+                    raise RuntimeError("manifest missing; main worktree untouched")
+                store = fs.SidecarStore(paths)
+                state = store.load_state()
+                queue = store.load_queue()
+                rounds = store.list_rounds()
+                cur_worker = next((w for w in current.get("workers", []) if w["name"] == worker_name), None)
+                if cur_worker is None:
+                    raise RuntimeError("worker missing; main worktree untouched")
+                cur_lease = state.get("operation_lease") if isinstance(state.get("operation_lease"), dict) else {}
+                if (
+                    cur_lease.get("lease_id") != ctx["lease"]["lease_id"]
+                    or cur_lease.get("operation") != "apply"
+                    or fs.now_epoch() > float(cur_lease.get("expires_epoch") or 0)
+                ):
+                    raise RuntimeError("apply operation lease expired or revoked; rerun `baton fleet verify` (main worktree untouched)")
+                reason, settled = self._v2_gate_locked(current, state, queue, rounds, worker_name, cur_worker)
+                if reason or settled is None or int(settled.get("round") or 0) != ctx["round"] or str(settled.get("delivery_id") or "") != ctx["delivery_id"]:
+                    raise RuntimeError(
+                        f"worker changed during preflight ({reason or 'settled round changed'}); main worktree untouched"
+                    )
+                merged_cur = copy.deepcopy(cur_worker)
+                merged_cur["round"] = ctx["round"]
+                merged_cur["delivery_id"] = ctx["delivery_id"]
+                cur_verif = (current.get("verifications") or {}).get(worker_name)
+                if cur_verif is None and verification is not None:
+                    raise RuntimeError("verification disappeared during preflight; main worktree untouched")
+                self._validate_verification_binding(
+                    cur_verif, merged_cur, sandbox, rid,
+                    patch_text=self._sandbox_diff(sandbox, merged_cur["baseline_sha"], stat_only=False),
+                )
+                if patch_file.read_bytes() != patch_text.encode("utf-8"):
+                    raise RuntimeError("patch changed during preflight")
+                events = project / ".agent-baton" / "events.jsonl"
+                with locked(self.store._lock_for(events)):
+                    touched_paths = self._patch_paths(project, patch_file)
+                    history = self.store.read_jsonl(events)
+                    if any("_malformed" in e for e in history):
+                        raise RuntimeError("cannot verify leases: malformed project events")
+                    for lease in self.store._active_from_events(history):
+                        if self.store.paths_overlap(touched_paths, lease.get("files", [])):
+                            raise RuntimeError(f"active baton lease overlaps patch: {lease.get('session_id')}")
+                    backup_dir = rdir / f"pre-apply-backup-{worker_name}"
+                    backed_up: List[str] = []
+                    for rel in touched_paths:
+                        rel_p = pathlib.PurePosixPath(rel)
+                        if rel_p.is_absolute() or ".." in rel_p.parts:
+                            continue
+                        norm_p = pathlib.Path(os.path.normpath(str(project / rel)))
+                        cur = project
+                        parent_symlink = False
+                        for part in rel_p.parts[:-1]:
+                            cur = cur / part
+                            if cur.is_symlink():
+                                parent_symlink = True
+                                break
+                        src_f = project / rel
+                        if not parent_symlink and norm_p.is_relative_to(project) and (src_f.is_symlink() or src_f.is_file()):
+                            dst_f = backup_dir / rel
+                            dst_f.parent.mkdir(parents=True, exist_ok=True)
+                            if not dst_f.exists() and not dst_f.is_symlink():
+                                shutil.copy2(src_f, dst_f, follow_symlinks=False)
+                            backed_up.append(rel)
+                    apply_res = self._git(project, "apply", "--whitespace=nowarn", str(patch_file), timeout=30)
+                    if apply_res.returncode != 0:
+                        raise RuntimeError(
+                            f"git apply failed for worker {worker_name!r}: {apply_res.stderr.strip()} "
+                            f"(patch saved at {patch_file}; backups at {backup_dir})"
+                        )
+                    applied_workers = list(current.get("applied_workers") or [])
+                    if worker_name not in applied_workers:
+                        applied_workers.append(worker_name)
+                    current["applied_workers"] = applied_workers
+                    current["applied_worker"] = worker_name
+                    current["applied_at"] = now_utc()
+                    store.commit_locked(
+                        current,
+                        audit_events=[{"event": "fleet_apply", "worker": worker_name, "round": ctx["round"],
+                                       "delivery_id": ctx["delivery_id"], "files": touched_paths}],
+                        expected_epoch=epoch,
+                    )
+            success = True
+            event = {
+                "kind": "fleet_apply", "tool": tool,
+                "summary": f"Applied fleet {rid} worker {worker_name} ({target['agent']}) patch ({len(touched_paths)} files)",
+                "fleet_run_id": rid, "files": touched_paths,
+            }
+            if tool == "steward":
+                pass
+            else:
+                self.store.append_project_event(project, event)
+            return {
+                "run_id": rid, "worker": worker_name, "agent": target["agent"],
+                "applied": True, "files": touched_paths, "patch_file": str(patch_file),
+                "backup_dir": str(backup_dir) if backed_up else None,
+                "verification": verification if isinstance(verification, dict) else None,
+            }
+        finally:
+            self._v2_end_operation(ctx, success=success)
+
     def apply_worker(
         self,
         project: pathlib.Path,
@@ -6231,6 +8821,8 @@ class FleetManager:
         if not is_git:
             raise ValueError(f"fleet apply requires a git repository ({project} is not a git repo)")
         manifest = self.load_manifest(project, run_id, is_git=True)
+        if self._is_stewarded(manifest):
+            return self._apply_v2(project, manifest, worker_name, tool=tool)
         target = next((w for w in manifest.get("workers", []) if w["name"] == worker_name), None)
         if target is None:
             known = ", ".join(w["name"] for w in manifest.get("workers", []))
@@ -6413,6 +9005,121 @@ class FleetManager:
                 errors.append(f"sandboxes: {exc}")
         return errors
 
+    def _clean_v2(
+        self,
+        project: pathlib.Path,
+        is_git: bool,
+        manifest_probe: Dict[str, Any],
+        *,
+        purge_reports: bool = False,
+    ) -> Dict[str, Any]:
+        from baton_fleet_steward import stop_supervisor
+        rid = str(manifest_probe["run_id"])
+        paths = self._run_paths(project, rid, is_git)
+        rdir = self._run_dir(project, rid, is_git=is_git)
+        with fs.run_lock(paths):
+            manifest = fs.read_json(paths.manifest, None)
+            if not isinstance(manifest, dict):
+                raise FileNotFoundError(f"fleet manifest not found for {rid}")
+            if manifest.get("status") == "cleaned":
+                return {
+                    "run_id": rid, "backend": manifest.get("backend"),
+                    "cleaned_terminals": [w["terminal"] for w in manifest.get("workers", []) if w.get("terminal_cleaned")],
+                    "cleanup_errors": [], "reports_preserved": not purge_reports,
+                    "run_dir": str(rdir) if not purge_reports and rdir.exists() else None,
+                    "already_cleaned": True,
+                }
+            store = fs.SidecarStore(paths)
+            state = store.load_state()
+            queue = store.load_queue()
+            rounds = store.list_rounds()
+            audit: List[Dict[str, Any]] = []
+            changed: List[Dict[str, Any]] = []
+            for r in rounds:
+                if r.get("state") not in fs.TERMINAL_ROUND_STATES:
+                    r["state"] = "session_closed"
+                    r["outcome"] = "session_closed"
+                    r["final_reason"] = "run_cleaned"
+                    r["settled_at"] = now_utc()
+                    r["updated_at"] = now_utc()
+                    changed.append(r)
+                    audit.append({"event": "fleet_round_session_closed", "worker": r.get("worker"),
+                                  "round": r.get("round"), "reason": "run_cleaned"})
+            for w in manifest.get("workers", []):
+                wn = str(w.get("name") or "")
+                if mark_queue_items_session_closed(queue, wn):
+                    audit.append({"event": "fleet_queue_session_closed", "worker": wn})
+                sw = store.state_worker(state, wn)
+                sw["phase"] = "cleaning"
+                sw["delivery_phase"] = "cleaning"
+                sw.pop("pending_round", None)
+            epoch = (fs.read_control(paths) or {}).get("epoch")
+            if epoch is None:
+                ctl = fs.read_control(paths)
+                if ctl is None:
+                    ctl = fs.write_control(paths, {
+                        "schema": fs.SIDECAR_SCHEMA, "run_id": rid, "state": "open",
+                        "generation": 1, "epoch": 1, "created_at": now_utc(),
+                    }, create_parent=True)
+                epoch = int(ctl.get("epoch") or 1)
+            manifest["status"] = "cleaning"
+            settlement = fs.rebuild_settlement(manifest, rounds, queue)
+            store.commit_locked(
+                manifest, state=state, queue=queue, settlement=settlement,
+                rounds=changed, audit_events=audit + [{"event": "fleet_clean_started", "workers": len(manifest.get("workers", []))}],
+                expected_epoch=epoch,
+            )
+            fs.transition_control(paths, expected_epoch=epoch, state="closing", extra={"closing_reason": "fleet clean", "closing_at": now_utc()})
+        stop_supervisor(paths, timeout=5.0)
+        workers = list(manifest.get("workers", []))
+        parent = manifest.get("parent_terminal")
+        owned = bool(manifest.get("owned_coordinator") and parent and not manifest.get("parent_cleaned"))
+        rt = self._backend_for_manifest(manifest)
+        cleanup_errors = self._terminate_batch(rt, workers, owned, parent)
+        if not cleanup_errors:
+            manifest["parent_cleaned"] = owned or bool(manifest.get("parent_cleaned", False))
+            boxes = manifest.get("rollback_sandboxes") or [
+                (w["sandbox"], w.get("isolation")) for w in workers if w.get("sandbox")
+            ]
+            cleanup_errors = self._remove_sandboxes(project, rdir, boxes)
+        if cleanup_errors:
+            manifest.update(status="cleanup_failed", cleanup_errors=cleanup_errors)
+        else:
+            manifest.pop("cleanup_errors", None)
+            manifest.update(status="cleaned", cleaned_at=now_utc())
+        with fs.run_lock(paths):
+            if paths.run_dir.is_dir():
+                self.save_manifest(project, manifest, is_git=is_git)
+        fs.write_tombstone(paths, reason="fleet clean", epoch=epoch,
+                           worker_terminals=[str(w.get("terminal") or "") for w in workers])
+        cleaned_terminals = [w["terminal"] for w in workers if w.get("terminal_cleaned")]
+        if manifest.get("parent_cleaned"):
+            cleaned_terminals.append(parent)
+        if cleanup_errors:
+            purge_reports = False
+        if purge_reports and rdir.exists():
+            shutil.rmtree(rdir)
+            latest_file = self._fleets_dir(project, is_git=is_git) / "latest"
+            if latest_file.is_file() and latest_file.read_text(encoding="utf-8").strip() == rid:
+                remaining = sorted(
+                    self._fleets_dir(project, is_git=is_git).glob("*/manifest.json"),
+                    key=self._manifest_sort_key,
+                    reverse=True,
+                )
+                if remaining:
+                    next_id = remaining[0].parent.name
+                    atomic_write(latest_file, next_id + "\n", mode=0o644)
+                else:
+                    latest_file.unlink(missing_ok=True)
+        return {
+            "run_id": rid,
+            "backend": rt.name,
+            "cleaned_terminals": cleaned_terminals,
+            "cleanup_errors": cleanup_errors,
+            "reports_preserved": not purge_reports,
+            "run_dir": str(rdir) if not purge_reports else None,
+        }
+
     def clean(
         self,
         project: pathlib.Path,
@@ -6421,6 +9128,9 @@ class FleetManager:
         purge_reports: bool = False,
     ) -> Dict[str, Any]:
         project, is_git = self._resolve_workspace(project)
+        manifest_probe = self.load_manifest(project, run_id, is_git=is_git)
+        if self._is_stewarded(manifest_probe):
+            return self._clean_v2(project, is_git, manifest_probe, purge_reports=purge_reports)
         with self._run_transaction(project, run_id, is_git) as manifest:
             rt = self._backend_for_manifest(manifest)
             rid = manifest["run_id"]

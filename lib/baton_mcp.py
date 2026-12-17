@@ -269,7 +269,7 @@ TOOLS = [
         "type": "object",
         "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
                        "run_id": {"type": "string"}, "diff": {"type": "boolean"},
-                       "log_tail": {"type": "integer"}},
+                       "log_tail": {"type": "integer"}, "ensure": {"type": "boolean"}},
         "required": ["worker"]}},
     {"name": "fleet_ask", "description": "Ask a headless read-only second opinion via baton cast scenes", "inputSchema": {
         "type": "object",
@@ -316,12 +316,14 @@ TOOLS = [
         "type": "object",
         "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
                        "any_worker": {"type": "boolean"}, "timeout": {"type": "integer"}}}},
-    {"name": "fleet_send", "description": "Send a follow-up/steering message to a live fleet worker", "inputSchema": {
+    {"name": "fleet_send", "description": "Send a follow-up/steering message to a live fleet worker (supervised warm-round runs enqueue FIFO follow-ups)", "inputSchema": {
         "type": "object",
         "properties": {"project": {"type": "string"}, "worker": {"type": "string"},
                        "message": {"type": "string"}, "run_id": {"type": "string"},
                        "wait": {"type": "boolean"}, "followup": {"type": "boolean"},
-                       "force": {"type": "boolean"}, "timeout": {"type": "integer"}},
+                       "force": {"type": "boolean"}, "steer": {"type": "boolean"},
+                       "require_supervision": {"type": "boolean"},
+                       "timeout": {"type": "integer"}},
         "required": ["worker", "message"]}},
     {"name": "fleet_stop", "description": "Stop one fleet worker preserving sandbox and reports", "inputSchema": {
         "type": "object",
@@ -349,6 +351,27 @@ TOOLS = [
         "type": "object",
         "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
                        "purge": {"type": "boolean"}}}},
+    {"name": "fleet_status", "description": "Merged read-only warm-round fleet status (manifest + authoritative sidecar, supervision, queue)", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "worker": {"type": "string"}, "ensure": {"type": "boolean"}}}},
+    {"name": "fleet_settle", "description": "Read-only canonical settlement and evidence-grade summary for fleet rounds", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "worker": {"type": "string"}}}},
+    {"name": "fleet_queue", "description": "Inspect, cancel one item, or clear a worker's FIFO follow-up queue (supervised runs only)", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "worker": {"type": "string"},
+                       "action": {"type": "string", "enum": ["view", "cancel", "clear"]},
+                       "queue_id": {"type": "string"}}}},
+    {"name": "fleet_inbox", "description": "Read-only local notification inbox episodes and Tier2 wake attempts", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"},
+                       "all": {"type": "boolean"}}}},
+    {"name": "fleet_digest", "description": "Read-only local notification digest for a fleet run", "inputSchema": {
+        "type": "object",
+        "properties": {"project": {"type": "string"}, "run_id": {"type": "string"}}}},
     {"name": "transcript", "description": "Query full lossless transcript stored inside a handoff bundle", "inputSchema": {
         "type": "object",
         "properties": {
@@ -887,6 +910,7 @@ def _handle_fleet_show(store: baton_core.Store, arguments: Dict[str, Any], proje
         run_id=_opt_str(arguments, "run_id"),
         diff=_parse_bool(arguments.get("diff"), False),
         log_tail=_parse_int(arguments.get("log_tail"), None, "log_tail", min_value=1),
+        ensure=_parse_bool(arguments.get("ensure"), False),
     )
 
 
@@ -940,6 +964,8 @@ def _handle_fleet_send(store: baton_core.Store, arguments: Dict[str, Any], proje
         timeout=timeout_v,
         followup=_parse_bool(arguments.get("followup"), False),
         force=_parse_bool(arguments.get("force"), False),
+        steer=_parse_bool(arguments.get("steer"), False),
+        require_supervision=_parse_bool(arguments.get("require_supervision"), False),
     )
 
 
@@ -993,6 +1019,60 @@ def _handle_fleet_clean(store: baton_core.Store, arguments: Dict[str, Any], proj
         project, _opt_str(arguments, "run_id"),
         purge_reports=_parse_bool(arguments.get("purge"), False),
     )
+
+
+def _handle_fleet_status(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).status(
+        project, _opt_str(arguments, "run_id"),
+        worker=_opt_str(arguments, "worker"),
+        ensure=_parse_bool(arguments.get("ensure"), False),
+    )
+
+
+def _handle_fleet_settle(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).settle_view(
+        project, _opt_str(arguments, "run_id"), worker=_opt_str(arguments, "worker"),
+    )
+
+
+def _handle_fleet_queue(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    fm = baton_fleet.FleetManager(store)
+    action = (_opt_str(arguments, "action") or "view").strip().lower()
+    if action == "view":
+        return fm.queue_view(
+            project, _opt_str(arguments, "run_id"), worker=_opt_str(arguments, "worker"),
+        )
+    if action == "cancel":
+        return fm.cancel_queued(
+            project, _req_str(arguments, "queue_id"),
+            worker=_opt_str(arguments, "worker"), run_id=_opt_str(arguments, "run_id"),
+        )
+    if action == "clear":
+        return fm.queue_clear(
+            project, _req_str(arguments, "worker"), run_id=_opt_str(arguments, "run_id"),
+        )
+    raise ValueError("action must be one of view, cancel, clear")
+
+
+def _handle_fleet_inbox(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).inbox_view(
+        project, _opt_str(arguments, "run_id"),
+        all_episodes=_parse_bool(arguments.get("all"), False),
+    )
+
+
+def _handle_fleet_digest(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
+    if baton_fleet is None:
+        raise RuntimeError("baton_fleet module unavailable")
+    return baton_fleet.FleetManager(store).digest_view(project, _opt_str(arguments, "run_id"))
 
 
 def _handle_fleet_job_start(store: baton_core.Store, arguments: Dict[str, Any], project: pathlib.Path) -> Any:
@@ -1090,6 +1170,11 @@ _TOOL_HANDLERS = {
     "fleet_verify": _handle_fleet_verify,
     "fleet_apply": _handle_fleet_apply,
     "fleet_clean": _handle_fleet_clean,
+    "fleet_status": _handle_fleet_status,
+    "fleet_settle": _handle_fleet_settle,
+    "fleet_queue": _handle_fleet_queue,
+    "fleet_inbox": _handle_fleet_inbox,
+    "fleet_digest": _handle_fleet_digest,
     "fleet_job_start": _handle_fleet_job_start,
     "fleet_job_list": _handle_fleet_job_list,
     "fleet_job_status": _handle_fleet_job_status,

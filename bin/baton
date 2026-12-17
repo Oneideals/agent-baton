@@ -740,6 +740,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     x.add_argument("--diff", dest="diff_base", default=None, help="attach git diff (HEAD or base ref; review scene attaches uncommitted diff automatically)")
     x.add_argument("--allow-nested", action="store_true", help="bypass BATON_FLEET_WORKER recursion guard (expert use only)")
+    x.add_argument("--watch-notify", choices=["attention", "none", "settled"], default=None, help="supervised warm-round coordinator wake policy (default attention)")
+    x.add_argument("--close-grace-seconds", type=int, default=None, help="post-close observation grace in seconds (3..15, supervised hc runs only)")
+    x.add_argument("--no-close-grace", action="store_true", help="disable close-grace settling: closing a worker mid-round always raises attention")
+    x.add_argument("--final-evidence", choices=["auto", "screen", "strict"], default="auto", help="structural-unwritable final evidence mode (auto=transcript_final preferred)")
+    x.add_argument("--token-policy", choices=["preferred", "strict", "off"], default="preferred", help="round report token policy")
+    x.add_argument("--require-supervision", action="store_true", help="fail dispatch unless the local hc warm-round steward handshake succeeds")
     x.add_argument("--tool", default="fleet", type=canon_tool_name)
     x.add_argument("--json", action="store_true")
 
@@ -759,12 +765,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     x = fl_sub.add_parser("send", help="steer or follow up with a live worker in its interactive PTY")
     add_project_arg(x)
-    x.add_argument("worker", help="worker name (e.g. w1-codex)")
-    x.add_argument("message", type=summary_arg, help="follow-up prompt or mid-turn steering instruction")
-    x.add_argument("--run-id", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("worker", nargs="?", default=None, help="worker name (e.g. w1-codex)")
+    x.add_argument("message", nargs="?", default=None, type=summary_arg, help="follow-up prompt or mid-turn steering instruction")
+    x.add_argument("--run-id", dest="run_id", default=None, help="fleet run_id (default: latest)")
     x.add_argument("--wait", action="store_true", help="wait for the turn started by this message to settle")
     x.add_argument("--followup", action="store_true", help="prepend the bound scene's followup review contract")
     x.add_argument("--force", action="store_true", help="override scene max_rounds or explicitly retry after inspecting an unknown delivery")
+    x.add_argument("--steer", action="store_true", help="mid-turn steering: deliver immediately and require confirmation (no auto ACK/settle/queue advance)")
+    x.add_argument("--cancel", dest="cancel_queue_id", default=None, help="cancel a queued message by queue id")
+    x.add_argument("--require-supervision", action="store_true", help="fail if the supervised steward is unavailable")
     x.add_argument("--timeout", type=int, default=180)
     x.add_argument("--json", action="store_true")
 
@@ -809,6 +818,63 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
     x.add_argument("--purge", action="store_true", help="also delete saved brief.md and worker markdown reports")
     x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("status", help="merged read-only warm-round status (manifest + authoritative sidecar)")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--worker", default=None, help="filter to one worker")
+    x.add_argument("--ensure", action="store_true", help="start an owned steward if it is not running (mutating; only owned runs)")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("watch", help="read-only wait/watch until accepted rounds settle (never starts a steward)")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--any", dest="any_worker", action="store_true", help="return as soon as any worker is settled")
+    x.add_argument("--timeout", type=int, default=300, help="watch timeout in seconds (default: 300)")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("settle", help="read-only canonical settlement and evidence summary")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--worker", default=None, help="filter to one worker")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("queue", help="inspect or clear the per-worker FIFO follow-up queue (`queue clear <worker>`)")
+    add_project_arg(x)
+    x.add_argument("queue_args", nargs="*", help="optional [worker] or [clear <worker>]")
+    x.add_argument("--run-id", dest="run_id", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("inbox", help="read-only local notification inbox episodes and attempts")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--all", dest="all_episodes", action="store_true", help="include resolved episodes")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("digest", help="read-only notification digest")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("supervise", help="inspect or ensure the warm-round steward supervisor")
+    add_project_arg(x)
+    x.add_argument("run_id", nargs="?", default=None, help="fleet run_id (default: latest)")
+    x.add_argument("--ensure", action="store_true", help="start an owned steward if it is not running")
+    x.add_argument("--json", action="store_true")
+
+    x = fl_sub.add_parser("__sentinel", help=argparse.SUPPRESS)
+    x.add_argument("--run-id", required=True)
+    x.add_argument("--fleets-dir", required=True)
+    x.add_argument("--project", required=True)
+    x.add_argument("--epoch", type=int, required=True)
+    x.add_argument("--dispatch-pid", type=int, default=0)
+    x.add_argument("--dispatch-lstart", default="")
+
+    x = fl_sub.add_parser("__steward", help=argparse.SUPPRESS)
+    x.add_argument("--run-id", required=True)
+    x.add_argument("--fleets-dir", required=True)
+    x.add_argument("--project", required=True)
+    x.add_argument("--epoch", type=int, required=True)
 
     x = fl_sub.add_parser("list", help="list recent fleet runs for a project or directory")
     add_project_arg(x)
@@ -1829,7 +1895,112 @@ def main(argv: List[str] = None) -> int:
         elif args.command == "fleet":
             fm = FleetManager(st)
             proj = pathlib.Path(getattr(args, "project", ".") or ".")
-            if args.fleet_cmd == "dispatch":
+            if args.fleet_cmd in ("__sentinel", "__steward"):
+                import baton_fleet_steward as bst
+                if args.fleet_cmd == "__sentinel":
+                    return bst.sentinel_cli(
+                        run_id=args.run_id, fleets_dir=args.fleets_dir, project=args.project,
+                        epoch=args.epoch, dispatch_pid=args.dispatch_pid, dispatch_lstart=args.dispatch_lstart,
+                    )
+                return bst.steward_cli(
+                    run_id=args.run_id, fleets_dir=args.fleets_dir, project=args.project, epoch=args.epoch,
+                )
+            if args.fleet_cmd == "status":
+                res = fm.status(proj, args.run_id, worker=args.worker, ensure=args.ensure)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    sup = res.get("supervision") or {}
+                    print(f"fleet {res['run_id']} status={res.get('status')} protocol={res.get('protocol')} supervision={sup.get('mode')}"
+                          + (f" ({sup.get('reason')})" if sup.get("reason") else ""))
+                    stl = res.get("settlement") or {}
+                    if stl.get("all_settled") is False:
+                        print(f"  all_settled=False queue_pending={res.get('queue_pending', 0)}")
+                    if res.get("queue_paused_any"):
+                        print("  queue paused (see `baton fleet queue --json` for per-worker details)")
+                    for w in res.get("workers") or []:
+                        active = f" active=r{w.get('active_round')}:{w.get('active_state')}" if w.get("active_round") else ""
+                        pend = f" pending_round={w.get('pending_round')}" if w.get("pending_round") else ""
+                        q = f" queue={w.get('queue_pending', 0)}" if w.get("queue_pending") else ""
+                        if w.get("queue_paused_reason"):
+                            q += f" (paused:{w['queue_paused_reason']})"
+                        print(f"  - {w['name']:<14} status={w.get('status')} phase={w.get('phase')} round={w.get('round')} settled={w.get('settled')}"
+                              f" latest={w.get('latest_round_state')}/{w.get('latest_outcome')}{active}{pend}{q}")
+            elif args.fleet_cmd == "watch":
+                res = fm.watch_run(proj, args.run_id, any_worker=args.any_worker, timeout=args.timeout)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"fleet {res['run_id']} ({res.get('backend')}): all_settled={res.get('all_settled')} read_only={res.get('read_only', True)}")
+                    for w in res.get("workers") or []:
+                        print(f"  - {w['name']:<14} status={w.get('live_status')} round={w.get('round')} state={w.get('latest_state')} outcome={w.get('latest_outcome')}")
+            elif args.fleet_cmd == "settle":
+                res = fm.settle_view(proj, args.run_id, worker=args.worker)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    stl = res.get("settlement") or {}
+                    print(f"fleet {res['run_id']}: all_settled={stl.get('all_settled')} queue_pending={res.get('queue_pending', 0)}")
+                    for w in res.get("rounds") or []:
+                        ack = (w.get("ack") or {}).get("automatic") if isinstance(w.get("ack"), dict) else w.get("ack")
+                        print(f"  - {w.get('worker'):<14} round={w.get('round')} state={w.get('state')} outcome={w.get('outcome')}"
+                              f" evidence={w.get('evidence_grade') or '-'} binding={w.get('binding_used') or '-'} ack={ack}")
+                    for warn_msg in res.get("warnings") or []:
+                        print(f"  warning: {warn_msg}")
+            elif args.fleet_cmd == "queue":
+                qargs = list(args.queue_args or [])
+                if qargs and qargs[0] == "clear":
+                    if len(qargs) != 2:
+                        print("usage: baton fleet queue clear <worker> [--run-id RUN]", file=sys.stderr)
+                        return 2
+                    res = fm.queue_clear(proj, qargs[1], run_id=args.run_id)
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        rem = res.get("removed")
+                        n = len(rem) if isinstance(rem, (list, tuple)) else (rem or 0)
+                        print(f"queue cleared for {res['worker']} ({n} pending item(s) marked cancelled)")
+                else:
+                    fworker = qargs[0] if len(qargs) == 1 else None
+                    if len(qargs) > 1:
+                        print("usage: baton fleet queue [worker] [--run-id RUN]", file=sys.stderr)
+                        return 2
+                    res = fm.queue_view(proj, args.run_id, worker=fworker)
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"fleet {res['run_id']} queue_pending={res.get('queue_pending', 0)}")
+                        for wname, wrec in (res.get("workers") or {}).items():
+                            items = wrec.get("items") or []
+                            print(f"  - {wname:<14} pending={len(items)} paused={wrec.get('paused_reason') or '-'}")
+                            for it in items:
+                                print(f"      {it.get('queue_id')} state={it.get('state')} from={it.get('from_terminal') or '-'} preview={str(it.get('message_preview') or '')[:60]!r}")
+            elif args.fleet_cmd == "inbox":
+                res = fm.inbox_view(proj, args.run_id, all_episodes=args.all_episodes)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                elif not res.get("episodes"):
+                    print("inbox: (empty)")
+                else:
+                    for ep in res.get("episodes") or []:
+                        print(f"[{ep.get('tier')}] {ep.get('ts') or ep.get('opened_at') or ''} {ep.get('kind')} worker={ep.get('worker') or '-'} round={ep.get('round') or '-'} state={ep.get('state')} notified={ep.get('notified')}")
+                        if ep.get("detail"):
+                            print(f"    {ep.get('detail')}")
+            elif args.fleet_cmd == "digest":
+                res = fm.digest_view(proj, args.run_id)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(res.get("digest") or "(no notifications)")
+            elif args.fleet_cmd == "supervise":
+                res = fm.supervise(proj, args.run_id, ensure=args.ensure)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    sup = res.get("supervision") or {}
+                    print(f"supervision {sup.get('mode')} ({sup.get('reason') or '-'}) sentinel_alive={sup.get('sentinel_alive')}"
+                          + (f" ensure={res.get('ensure')}" if res.get("ensure") is not None else ""))
+            elif args.fleet_cmd == "dispatch":
                 res = fm.dispatch(
                     proj,
                     goal=args.goal,
@@ -1852,11 +2023,20 @@ def main(argv: List[str] = None) -> int:
                     permission_policy=args.permissions,
                     parent_context=args.parent_context,
                     stage=args.stage,
+                    watch_notify=args.watch_notify,
+                    close_grace_seconds=args.close_grace_seconds,
+                    no_close_grace=args.no_close_grace,
+                    final_evidence=args.final_evidence,
+                    token_policy=args.token_policy,
+                    require_supervision=args.require_supervision,
                 )
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
-                    print(f"fleet dispatched: {res['run_id']} (backend={res['backend']}, parent={res['parent_terminal']}, brief={res['brief_path']})")
+                    sup = res.get("supervision") or {}
+                    if args.watch_notify and sup.get("mode") != "stewarded":
+                        print(f"WARNING: --watch-notify ignored: supervisor {sup.get('mode')} ({sup.get('reason') or 'unsupported'})", file=sys.stderr)
+                    print(f"fleet dispatched: {res['run_id']} (backend={res['backend']}, parent={res['parent_terminal']}, brief={res['brief_path']}, supervision={sup.get('mode') or '-'})")
                     for w in res["workers"]:
                         attach_hint = f" attach={w['attach_cmd']}" if w.get("attach_cmd") else ""
                         tt_hint = f" type={w['task_type']}" if w.get("task_type") else ""
@@ -1905,20 +2085,38 @@ def main(argv: List[str] = None) -> int:
                     if res.get("verification_guidance"):
                         print(f"\n[接下来] {res['verification_guidance']}")
             elif args.fleet_cmd == "send":
-                res = fm.send_to_worker(
-                    proj, args.worker, args.message,
-                    run_id=args.run_id, wait_turn=args.wait, timeout=args.timeout,
-                    followup=args.followup, force=args.force,
-                )
-                if args.json:
-                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                if args.cancel_queue_id:
+                    res = fm.cancel_queued(proj, args.cancel_queue_id, worker=args.worker, run_id=args.run_id)
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"cancelled {res['queue_id']} (worker={res.get('worker') or '-'}, cancelled={res.get('cancelled')})")
                 else:
-                    status = "sent" if res.get("delivered") else "delivery unknown"
-                    print(f"{status} to {res['worker']} (round={res['round']}, terminal={res['terminal']}, settled={res.get('settled', False)})")
-                    if not res.get("ok", True):
-                        print(res.get("message", "do not resend automatically; inspect the worker"))
-                        if res.get("timed_out"):
-                            print("wait timed out" if res.get("delivered") else "submission acknowledgement timed out")
+                    if not args.worker or args.message is None:
+                        print("usage: baton fleet send <worker> <message> or baton fleet send --cancel <queue-id>", file=sys.stderr)
+                        return 2
+                    res = fm.send_to_worker(
+                        proj, args.worker, args.message,
+                        run_id=args.run_id, wait_turn=args.wait, timeout=args.timeout,
+                        followup=args.followup, force=args.force,
+                        steer=args.steer, require_supervision=args.require_supervision,
+                    )
+                    if args.json:
+                        print(json.dumps(res, ensure_ascii=False, indent=2))
+                    else:
+                        if res.get("queued"):
+                            status = f"queued (queue_id={res.get('queue_id')}, state={res.get('state')})"
+                        elif res.get("steer") or res.get("steer_state") or res.get("steer_ambiguous"):
+                            status = f"steer {res.get('steer_state') or 'requested'}"
+                        else:
+                            status = "sent" if res.get("delivered") else "delivery unknown"
+                        print(f"{status} to {res['worker']} (round={res['round']}, terminal={res['terminal']}, settled={res.get('settled', False)})")
+                        if res.get("queue_paused_reason"):
+                            print(f"queue paused: {res['queue_paused_reason']}")
+                        if not res.get("ok", True):
+                            print(res.get("message", "do not resend automatically; inspect the worker"))
+                            if res.get("timed_out"):
+                                print("wait timed out" if res.get("delivered") else "submission acknowledgement timed out")
                 if not res.get("ok", True):
                     return 2
             elif args.fleet_cmd == "stop":
@@ -1933,7 +2131,19 @@ def main(argv: List[str] = None) -> int:
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False, indent=2))
                 else:
-                    print(f"acknowledged {res['worker']} (terminal={res['terminal']}, evidence={','.join(res.get('evidence') or []) or '-'})")
+                    status_bits = []
+                    if res.get("delivery_acknowledged", True):
+                        status_bits.append("delivery_acknowledged")
+                    if res.get("round_settled"):
+                        status_bits.append("round_settled")
+                    state_txt = ",".join(status_bits) or "acknowledged"
+                    print(f"acknowledged {res['worker']}: {state_txt} (terminal={res['terminal']}, evidence={','.join(res.get('evidence') or []) or '-'})")
+                    if res.get("delivery_resolution"):
+                        print(f"delivery_resolution={res['delivery_resolution']} round_state={res.get('round_state') or '-'}")
+                    if res.get("queue_paused_reason"):
+                        print(f"queue paused: {res['queue_paused_reason']}")
+                    if res.get("next_step"):
+                        print(f"next: {res['next_step']}")
             elif args.fleet_cmd == "attach":
                 return fm.attach_worker(proj, args.worker, run_id=args.run_id)
             elif args.fleet_cmd == "verify":

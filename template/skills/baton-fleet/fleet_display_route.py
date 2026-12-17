@@ -27,6 +27,8 @@ VALUE_OPTIONS = {
     "--to", "--diff", "--resume", "--timeout", "--max-rounds", "--web-domain",
     "--model", "--effort", "--me", "--transport", "--output-schema",
     "--verify", "--tests", "--verify-timeout", "--fixups", "--depends-on",
+    "--watch-notify", "--close-grace-seconds", "--final-evidence", "--token-policy",
+    "--cancel",
 }
 
 
