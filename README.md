@@ -275,7 +275,7 @@ baton rollback --file src/auth.py                  # 仅回滚单个文件，保
 - **全机诊断与自检**：
   - `baton doctor --hooks`：全机检查所有已注册仓库生效钩子哈希，区分 `ok` / `drift` / `missing` / `shadowed(stale)`；
   - `baton doctor --security`：审计事件与交接目录权限、软链安全性、未忽略敏感文件与潜在凭据；
-  - `baton doctor --fix`：幂等修复软链、钩子与 `.gitignore`；
+  - `baton doctor --fix`：幂等修复软链、钩子与 `.gitignore`（常规 `baton doctor` 也会给出缺失 Claude Hook、会话索引过期及近 `N` 天 0 条 `remember` 等非致命告警）；
   - `baton eval`（[`bin/baton-eval`](bin/baton-eval)）：内置 **10 个端到端自动化评测场景**；
   - [`scripts/lint_docs_cli.py`](scripts/lint_docs_cli.py)：静态自检文档中的 `baton` 命令参数、相对链接及密钥泄露。
 

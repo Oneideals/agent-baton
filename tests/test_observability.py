@@ -4,6 +4,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BATON = ROOT / "bin" / "baton"
@@ -152,6 +153,77 @@ class ObservabilityTests(unittest.TestCase):
         data = json.loads(r.stdout)
         self.assertIn("cli_symlink", data["fixed"])
         self.assertTrue((self.home / ".local" / "bin" / "baton").is_symlink())
+
+    def test_doctor_warns_when_recent_activity_has_no_recent_remember(self):
+        env = dict(
+            self.env,
+            HOME=str(self.home),
+            BATON_CONVO_DB=str(self.home / "convo-index.sqlite3"),
+        )
+        # 1. Fresh repo with no recent baton activity -> no idle-remember warning.
+        r_empty = subprocess.run(
+            [str(BATON), "doctor", "--json"], cwd=self.repo, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        empty_warnings = json.loads(r_empty.stdout)["warnings"]
+        self.assertFalse(any("no durable memories recorded" in w for w in empty_warnings), empty_warnings)
+
+        # 2. Recent baton activity without any `remember` -> advisory warning (still exit 0).
+        self.run_cli("start", "--project", str(self.repo), "--tool", "claude",
+                     "--summary", "work", "--file", "a.txt", "--session", "s-idle")
+        self.run_cli("finish", "--project", str(self.repo), "--tool", "claude",
+                     "--summary", "done", "--session", "s-idle")
+        r_idle = subprocess.run(
+            [str(BATON), "doctor", "--json"], cwd=self.repo, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_idle.returncode, 0, r_idle.stderr)
+        idle_data = json.loads(r_idle.stdout)
+        self.assertEqual(idle_data["problems"], [])
+        self.assertTrue(any("no durable memories recorded in the last 7 days" in w for w in idle_data["warnings"]), idle_data["warnings"])
+
+        # 3. Opt-out via BATON_DOCTOR_REMEMBER_IDLE_DAYS=0 and unreachable service fail open silently.
+        r_off = subprocess.run(
+            [str(BATON), "doctor", "--json"], cwd=self.repo,
+            env=dict(env, BATON_DOCTOR_REMEMBER_IDLE_DAYS="0"), capture_output=True, text=True,
+        )
+        self.assertEqual(r_off.returncode, 0, r_off.stderr)
+        self.assertFalse(any("no durable memories recorded" in w for w in json.loads(r_off.stdout)["warnings"]))
+
+        r_down = subprocess.run(
+            [str(BATON), "doctor", "--json"], cwd=self.repo,
+            env=dict(env, BATON_MEMORY_URL="http://127.0.0.1:1"), capture_output=True, text=True,
+        )
+        self.assertEqual(r_down.returncode, 0, r_down.stderr)
+        self.assertFalse(any("no durable memories recorded" in w for w in json.loads(r_down.stdout)["warnings"]))
+
+        # 4. Recording a durable memory clears the idle warning.
+        self.run_cli("remember", "--tool", "claude", "--key", "k1", "--category", "decision",
+                     "--text", "Keep verified fact", "--project", str(self.repo))
+        r_ok = subprocess.run(
+            [str(BATON), "doctor", "--json"], cwd=self.repo, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertFalse(any("no durable memories recorded" in w for w in json.loads(r_ok.stdout)["warnings"]))
+
+    def test_has_recent_memory_checks_cutoff_and_empty_scope_grant(self):
+        import datetime as dt
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        from baton_core import Store
+        from baton_memory_port import make_port
+
+        self.run_cli("remember", "--tool", "claude", "--key", "aged-key", "--category", "decision",
+                     "--text", "Recorded decision", "--project", str(self.repo))
+        store = Store(self.home / ".agent-baton")
+        with mock.patch.dict(os.environ, {"AGENT_BATON_HOME": str(self.home / ".agent-baton")}):
+            port = make_port(store, timeout=2.0, retries=0)
+            now = dt.datetime.now(dt.timezone.utc)
+            self.assertTrue(port.has_recent_memory(now - dt.timedelta(days=1)))
+            self.assertFalse(port.has_recent_memory(now + dt.timedelta(minutes=5)))
+
+        with mock.patch.dict(os.environ, {"AGENT_BATON_HOME": str(self.home / ".agent-baton"), "BATON_MEMORY_SCOPES": ""}):
+            denied_port = make_port(store, timeout=2.0, retries=0)
+            self.assertIsNone(denied_port.has_recent_memory(now - dt.timedelta(days=1)))
 
 
 if __name__ == "__main__":

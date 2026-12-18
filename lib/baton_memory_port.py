@@ -8,6 +8,7 @@ falls back to rewriting legacy JSONL.
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -1062,10 +1063,54 @@ class MemoryPort:
     def status(self) -> dict:
         return self._read(lambda: self.client.status())
 
+    def has_recent_memory(self, cutoff: dt.datetime) -> Optional[bool]:
+        """Return whether any authorized active memory was written/revised at or after `cutoff`."""
+        scopes = [s for s in self._all_candidate_scopes() if self._scope_allowed(s)]
+        if not scopes:
+            return None
+        cutoff_utc = cutoff.astimezone(dt.timezone.utc) if cutoff.tzinfo else cutoff.replace(tzinfo=dt.timezone.utc)
+        cursor: Optional[str] = None
+        seen_cursors = set()
+        pages = 0
+        while True:
+            payload: Dict[str, Any] = {"scopes": scopes, "limit": self.page_size}
+            if cursor is not None:
+                payload["cursor"] = cursor
+            body = self._read(lambda p=payload: self.client.snapshot(p))
+            pages += 1
+            items = body.get("items")
+            if not isinstance(items, list):
+                raise MemoryPortError("memory service returned an invalid snapshot", code="invalid_response", status_code=502)
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                raw_ts = item.get("valid_from") or item.get("occurred_start") or item.get("recorded_at")
+                if not isinstance(raw_ts, str) or not raw_ts:
+                    continue
+                try:
+                    parsed = dt.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                else:
+                    parsed = parsed.astimezone(dt.timezone.utc)
+                if parsed >= cutoff_utc:
+                    return True
+            if body.get("complete") is True:
+                return False
+            next_page = body.get("next_page")
+            if not isinstance(next_page, str) or next_page in seen_cursors:
+                raise MemoryPortError("memory snapshot pagination did not advance", code="invalid_response", status_code=502)
+            seen_cursors.add(next_page)
+            cursor = next_page
+            if pages > 100000:
+                raise MemoryPortError("memory snapshot pagination exceeded limit", code="invalid_response", status_code=502)
 
-def make_port(store, *, context: bool = False) -> MemoryPort:
+
+def make_port(store, *, context: bool = False, timeout: Optional[float] = None, retries: Optional[int] = None) -> MemoryPort:
     _ = backend()
     if context:
         timeout_ms = _env_int("BATON_MEMORY_CONTEXT_TIMEOUT_MS", 200)
         return MemoryPort(store, timeout=max(0.001, timeout_ms / 1000.0), retries=0)
-    return MemoryPort(store)
+    return MemoryPort(store, timeout=timeout, retries=retries)

@@ -6457,6 +6457,38 @@ class Store:
             )
         return notes
 
+    def _has_recent_baton_activity(self, cutoff: dt.datetime) -> bool:
+        """Fast pre-check for local BATON events since `cutoff` across workbench and registered repos."""
+        cutoff_epoch = cutoff.timestamp()
+        paths = [self.workbench_path]
+        for project in self.registered_projects():
+            paths.append(project / ".agent-baton" / "events.jsonl")
+        for path in paths:
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if not path.is_file() or st.st_mtime < cutoff_epoch - 60:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in reversed(text.splitlines()):
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    ev = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict) or "_malformed" in ev or ev.get("kind") == "memory":
+                    continue
+                ts = parse_ts(ev.get("ts") or "")
+                if ts is not None and ts >= cutoff:
+                    return True
+        return False
+
     def doctor_warnings(self) -> List[str]:
         """Advisory findings that must not make doctor exit non-zero.
 
@@ -6511,6 +6543,30 @@ class Store:
                     )
         except Exception:
             pass
+        try:
+            raw_days = os.environ.get("BATON_DOCTOR_REMEMBER_IDLE_DAYS", "7").strip()
+            idle_days = int(raw_days) if raw_days else 7
+        except ValueError:
+            idle_days = 7
+        if idle_days > 0:
+            cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=idle_days)
+            if self._has_recent_baton_activity(cutoff):
+                try:
+                    from baton_memory_port import make_port
+                    port = make_port(
+                        self,
+                        timeout=None if os.environ.get("BATON_MEMORY_TIMEOUT_MS") else 2.0,
+                        retries=0,
+                    )
+                    has_recent = port.has_recent_memory(cutoff)
+                except Exception:
+                    has_recent = None
+                if has_recent is False:
+                    notes.append(
+                        f"no durable memories recorded in the last {idle_days} days despite recent baton activity: "
+                        "record verified decisions/lessons via `baton finish --remember` or `baton remember` "
+                        "(see baton-memory skill writing-rules.md)"
+                    )
         notes.extend(self.host_hook_warnings())
         return notes
 
