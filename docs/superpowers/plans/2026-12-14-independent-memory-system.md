@@ -196,7 +196,7 @@ memory-service/
 | `bin/baton:1549–1654,1754`、`lib/baton_mcp.py:489–534` | 显式写入、普通与增强查询、历史、管理 | 参数和旧 JSON 类型做快照测试。普通列表模式保持列表，增强模式保留 `memories/retrieval`。原接口无法表达不可用时返回显式错误，不能伪造空列表 |
 | `lib/baton_mcp.py:898–899` | `baton://memories` 跨范围枚举 | 只枚举此身份获准的范围。私有开关不能授予权限。分页和越权测试单列 |
 | `lib/baton_core.py:1537`、`lib/baton_agent_context.py:68–107`、启动 Hooks | 会话和启动简报 | 使用短时限公开上下文，保留最多 8 条与长度限制，声明历史数据非指令。超时、缺失和无命中分别展示，不自动写入 |
-| `lib/baton_fleet.py:4194–4208` | Fleet 简报，Git 项目与非 Git 分支 | 保留最多 5 条、非 Git 仅授权全局、纯 lookup 不读。失败只跳过记忆段。派发、等待、权限判断不依赖记忆服务 |
+| `lib/baton_fleet.py:4194–4208` | Fleet 简报，Git 项目与非 Git 分支 | 保留最多 5 条、非 Git 仅授权全局、纯 lookup 不读。失败只跳过记忆段。派发、等待、权限判断不依赖记忆服务（2026-12-18 已拆分至独立项目 `baton-fleet`）|
 | `lib/baton_core.py:4586–4804,5320–5351`、`scripts/baton_daily_review.py` | 日报、索引、统一事件读取与导出 | 业务事件仍从 BATON 获取。记忆分区用服务一致性快照，按来源 ID 去重。缺任一必需来源时不覆盖既有日报，不推进游标。继续禁用模型和自动回写 |
 | `lib/baton_memory_migration.py` | 显式路径别名与身份校验 | 导入器保留宿主和旧项目身份。搬迁后绑定稳定项目 ID，拒绝含糊映射。不会继承额外跨项目权限 |
 | `lib/baton_semantic.py`、`integrations/hindsight/`、`scripts/baton_semantic_worker.py` | 现有可选索引与同步 | 开发期间日常环境不变。M6 停止旧索引任务，切换后仅由新服务管理投影与授权，不复制旧缓存 |

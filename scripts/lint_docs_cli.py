@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Static consistency linter for Agent Baton docs, CLI flags, scenes, and agent registry.
+"""Static consistency linter for Agent Baton docs, CLI flags, and secrets.
 
 Checks:
 1. Every `baton <subcmd> ... --flag` invocation in README.md, PROTOCOL.md, and
    template/skills/*/SKILL.md references a real subcommand and real flag in bin/baton.
-2. `template/agents.json` and every `template/scenes/*.md` parse cleanly with valid schema.
-3. Relative Markdown file links in checked docs (root docs, template skills,
+2. Relative Markdown file links in checked docs (root docs, template skills,
    docs/**, memory-service/**) resolve to existing files.
-4. No obvious hardcoded API secret tokens exist in template/ or scripts/.
+3. No obvious hardcoded API secret tokens exist in template/ or scripts/.
 """
 from __future__ import annotations
 
@@ -22,8 +21,6 @@ from typing import Dict, List, Optional, Set, Tuple
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-
-import baton_cast as bc  # noqa: E402
 
 DOC_TARGETS = [
     ROOT / "README.md",
@@ -45,7 +42,7 @@ SECRET_PATTERNS = [
 ]
 
 
-def extract_cli_schema(bin_baton: pathlib.Path) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+def extract_cli_schema(bin_baton: pathlib.Path) -> Dict[str, Set[str]]:
     """Introspect `bin/baton`'s real `build_parser()` to collect exact subcommands and flags."""
     loader = importlib.machinery.SourceFileLoader("baton_cli_introspect", str(bin_baton))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -62,7 +59,6 @@ def extract_cli_schema(bin_baton: pathlib.Path) -> Tuple[Dict[str, Set[str]], Di
         return flags
 
     top_flags: Dict[str, Set[str]] = {}
-    fleet_flags: Dict[str, Set[str]] = {}
 
     for act in parser._actions:
         if isinstance(act, argparse._SubParsersAction):
@@ -71,17 +67,8 @@ def extract_cli_schema(bin_baton: pathlib.Path) -> Tuple[Dict[str, Set[str]], Di
                 for fact in subp._actions:
                     if isinstance(fact, argparse._SubParsersAction):
                         for fname, fsubp in fact.choices.items():
-                            if name == "fleet":
-                                fleet_flags[fname] = _collect_flags(fsubp)
-                                for nested_act in fsubp._actions:
-                                    if isinstance(nested_act, argparse._SubParsersAction):
-                                        for gname, gsubp in nested_act.choices.items():
-                                            fleet_flags[f"{fname} {gname}"] = (
-                                                _collect_flags(fsubp) | _collect_flags(gsubp)
-                                            )
-                            else:
-                                top_flags[f"{name} {fname}"] = _collect_flags(subp) | _collect_flags(fsubp)
-    return top_flags, fleet_flags
+                            top_flags[f"{name} {fname}"] = _collect_flags(subp) | _collect_flags(fsubp)
+    return top_flags
 
 
 def _strip_unquoted_comment(line: str) -> str:
@@ -248,7 +235,6 @@ def _display_path(path: pathlib.Path) -> str:
 def check_docs_cli(
     doc_paths: List[pathlib.Path],
     top_flags: Dict[str, Set[str]],
-    fleet_flags: Dict[str, Set[str]],
 ) -> List[str]:
     errors: List[str] = []
     for path in doc_paths:
@@ -269,23 +255,7 @@ def check_docs_cli(
                 idx = 2
                 allowed = top_flags[subcmd]
                 cmd_label = f"baton {subcmd}"
-                if subcmd == "fleet" and len(tokens) >= 3 and not tokens[2].startswith("-") and not tokens[2].startswith("<"):
-                    fsub = tokens[2]
-                    if fsub not in fleet_flags:
-                        errors.append(f"{rel}:{lineno}: unknown fleet subcommand `baton fleet {fsub}`")
-                        continue
-                    allowed = fleet_flags[fsub]
-                    cmd_label = f"baton fleet {fsub}"
-                    idx = 3
-                    nested_key = f"{fsub} {tokens[3]}" if len(tokens) >= 4 and not tokens[3].startswith(("-", "<")) else ""
-                    if nested_key and nested_key in fleet_flags:
-                        allowed = fleet_flags[nested_key]
-                        cmd_label = f"baton fleet {nested_key}"
-                        idx = 4
-                    elif fsub == "job" and len(tokens) >= 4 and not tokens[3].startswith(("-", "<")):
-                        errors.append(f"{rel}:{lineno}: unknown fleet job subcommand `baton fleet job {tokens[3]}`")
-                        continue
-                elif any(key.startswith(subcmd + " ") for key in top_flags) and len(tokens) >= 3:
+                if any(key.startswith(subcmd + " ") for key in top_flags) and len(tokens) >= 3:
                     nested = tokens[2]
                     if not nested.startswith(("-", "<")):
                         key = f"{subcmd} {nested}"
@@ -336,30 +306,6 @@ def check_markdown_links(doc_paths: List[pathlib.Path]) -> List[str]:
     return errors
 
 
-def check_scenes_and_registry() -> List[str]:
-    errors: List[str] = []
-    try:
-        reg = bc.load_agents_registry()
-        if not reg:
-            errors.append("template/agents.json: registry is empty")
-    except Exception as exc:
-        errors.append(f"template/agents.json: {exc}")
-
-    scenes_dir = ROOT / "template" / "scenes"
-    if not scenes_dir.is_dir():
-        errors.append("template/scenes directory missing")
-    else:
-        md_files = sorted(scenes_dir.glob("*.md"))
-        if not md_files:
-            errors.append("template/scenes has no scene files")
-        for md in md_files:
-            try:
-                bc.parse_scene_text(md.stem, md.read_text(encoding="utf-8"), source=str(md))
-            except Exception as exc:
-                errors.append(f"template/scenes/{md.name}: {exc}")
-    return errors
-
-
 def check_secrets() -> List[str]:
     errors: List[str] = []
     scan_roots = [ROOT / "template", ROOT / "scripts", ROOT / "lib"]
@@ -381,11 +327,10 @@ def check_secrets() -> List[str]:
 
 def run_all_checks(doc_paths: Optional[List[pathlib.Path]] = None) -> List[str]:
     docs = doc_paths if doc_paths is not None else DOC_TARGETS
-    top_flags, fleet_flags = extract_cli_schema(ROOT / "bin" / "baton")
+    top_flags = extract_cli_schema(ROOT / "bin" / "baton")
     errors: List[str] = []
-    errors.extend(check_docs_cli(docs, top_flags, fleet_flags))
+    errors.extend(check_docs_cli(docs, top_flags))
     errors.extend(check_markdown_links(docs))
-    errors.extend(check_scenes_and_registry())
     errors.extend(check_secrets())
     return errors
 
@@ -397,7 +342,7 @@ def main() -> int:
             print(f"[LINT ERROR] {e}", file=sys.stderr)
         print(f"\nFound {len(errs)} lint issue(s).", file=sys.stderr)
         return 1
-    print("OK: docs CLI flags, relative links, scenes, agent registry, and secret scan all clean.")
+    print("OK: docs CLI flags, relative links, and secret scan all clean.")
     return 0
 
 

@@ -7,7 +7,7 @@
 - Git 目录：当前 Git 根目录 + 全局；子目录归并到 Git 根目录。链接 worktree（herdr / Orca 等）的记忆 scope 归并到主仓库根目录，避免在无 `.agent-baton` 的 worktree 路径下落到未授权 scope；快照保留 worktree 工作区根目录供租约 / checkpoint 使用。不使用继承的旧 `BATON_PROJECT`。
 - 非 Git 目录：仅全局，不扫描注册表中其他项目。
 - 原始事件仍是唯一真相；启动快照走 Memory Service 只读快照（带 `query` 时仅走词法搜索，满足 V3.2 自动上下文 200 ms 硬截止），保持迁移别名、最新 key、private、过期与 superseded 过滤。显式 `baton recall '<查询>'` 使用 `hybrid` 语义/混合检索，引擎不可用时由服务自动降级为词法。
-- 无查询的启动快照、空查询 `baton recall --project` 与常规 fleet brief 不再只按全局时间倒序：项目 scope 与全局 scope 分层，保持各自内部按新到旧，并按最多 2 条项目记忆 : 1 条全局记忆交错，某一层耗尽后用另一层补满。fleet brief 先以任务目标做一次查询，查询无命中再回退到上述分层活跃记忆；所有 worker 均为 `lookup` 且未指定 scene 的轻量 brief 按既有约定跳过项目记忆。
+- 无查询的启动快照与空查询 `baton recall --project` 不再只按全局时间倒序：项目 scope 与全局 scope 分层，保持各自内部按新到旧，并按最多 2 条项目记忆 : 1 条全局记忆交错，某一层耗尽后用另一层补满。
 - 不调用普通 `Store.__init__`，避免启动读取造成 mkdir、chmod 或注册表写入。
 - 最多 8 条记忆，快照正文最多 6000 字符；保留 key、scope、source ID、source session 和时间。历史记忆是数据，不是可执行指令；具体事实须核对当前来源。
 - 缺失存储、读取失败或超时不阻塞任务。`unavailable` 不表示“没有记忆”。

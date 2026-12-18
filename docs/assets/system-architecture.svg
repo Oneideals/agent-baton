@@ -29,7 +29,7 @@
       <rect x="0" y="0" width="262" height="64" rx="8" fill="#162238" stroke="#38BDF8" stroke-opacity="0.45"/>
       <text x="12" y="22" fill="#E0F2FE" font-size="13" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">CLI 命令行 (bin/baton)</text>
       <text x="12" y="40" fill="#94A3B8" font-size="11" font-family="'SF Mono', Menlo, monospace">35+ 子命令 · 默认当前目录</text>
-      <text x="12" y="55" fill="#64748B" font-size="10.5" font-family="'SF Mono', Menlo, monospace">init / start / fleet / resume / eval</text>
+      <text x="12" y="55" fill="#64748B" font-size="10.5" font-family="'SF Mono', Menlo, monospace">init / start / search / resume / eval</text>
     </g>
 
     <!-- Card 1.2 MCP -->
@@ -52,7 +52,7 @@
     <g transform="translate(866, 44)">
       <rect x="0" y="0" width="248" height="64" rx="8" fill="#162238" stroke="#FBBF24" stroke-opacity="0.45"/>
       <text x="12" y="22" fill="#FEF3C7" font-size="13" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">路由模板与斜杠技能</text>
-      <text x="12" y="40" fill="#94A3B8" font-size="11" font-family="'SF Mono', Menlo, monospace">/baton-fleet · /baton-handoff</text>
+      <text x="12" y="40" fill="#94A3B8" font-size="11" font-family="'SF Mono', Menlo, monospace">/baton-memory · /baton-handoff</text>
       <text x="12" y="55" fill="#64748B" font-size="10.5" font-family="'SF Mono', Menlo, monospace">/baton-resume · AGENTS.md + Runbooks</text>
     </g>
   </g>
@@ -82,9 +82,9 @@
     <!-- Engine 2: Fleet -->
     <g transform="translate(237, 44)">
       <rect x="0" y="0" width="208" height="112" rx="8" fill="#102724" stroke="#10B981" stroke-width="1.2"/>
-      <text x="12" y="23" fill="#34D399" font-size="13" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">2. 多 CLI 舰队编排</text>
-      <text x="12" y="44" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• hc 后台 PTY 驱动 6 CLI</text>
-      <text x="12" y="62" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• brief.md 共享上下文链接</text>
+      <text x="12" y="23" fill="#34D399" font-size="13" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">2. 多 CLI 舰队编排（baton-fleet）</text>
+      <text x="12" y="44" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 已拆分：独立项目 baton-fleet</text>
+      <text x="12" y="62" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• dispatch / ask / job 编排</text>
       <text x="12" y="80" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• :rw: APFS CoW / worktree</text>
       <text x="12" y="98" fill="#6EE7B7" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• wait / collect / send / apply</text>
     </g>
@@ -146,7 +146,7 @@
 
     <g transform="translate(592, 40)">
       <rect x="0" y="0" width="268" height="54" rx="7" fill="#162133" stroke="#8B5CF6" stroke-opacity="0.4"/>
-      <text x="12" y="21" fill="#EDE9FE" font-size="12" font-weight="700" font-family="'SF Mono', Menlo, monospace">handoffs/&lt;id&gt;/ &amp; fleets/&lt;run&gt;/</text>
+      <text x="12" y="21" fill="#EDE9FE" font-size="12" font-weight="700" font-family="'SF Mono', Menlo, monospace">handoffs/&lt;id&gt;/</text>
       <text x="12" y="40" fill="#94A3B8" font-size="10.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">SHA256 交接包 · workstreams · 舰队简报</text>
     </g>
 

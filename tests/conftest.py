@@ -236,7 +236,6 @@ _SERVICE_ONLY_MODULES = frozenset({
     "test_core",
     "test_optimizations",
     "test_observability",
-    "test_fleet",
     "test_handoff_bundle",
     "test_audit_fixes",
 })

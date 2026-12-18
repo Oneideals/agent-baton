@@ -2,11 +2,11 @@
 
 Thank you for your interest in contributing to **Agent Baton**!
 
-Agent Baton is designed as a **zero-dependency, pure Python standard-library** coordination, handoff, fleet orchestration, and safety-gate infrastructure for local AI coding CLIs.
+Agent Baton is designed as a **zero-dependency, pure Python standard-library** coordination, handoff, and safety-gate infrastructure for local AI coding CLIs.
 
 ## Engineering Principles
 
-1. **Zero External Runtime Dependencies**: All modules under [`bin/`](bin/), [`lib/`](lib/), [`hooks/`](hooks/), and [`scripts/`](scripts/) must run exclusively on the Python 3 standard library (`3.11+` for core/fleet/CLI; `3.9+` compatible for Git/agent hooks and `baton_cast`). Never introduce third-party pip runtime dependencies.
+1. **Zero External Runtime Dependencies**: All modules under [`bin/`](bin/), [`lib/`](lib/), [`hooks/`](hooks/), and [`scripts/`](scripts/) must run exclusively on the Python 3 standard library (`3.11+` for core/CLI; `3.9+` compatible for Git/agent hooks). Never introduce third-party pip runtime dependencies.
 2. **Read-Only External Tool Guarantees**: Transcript adapters in [`lib/baton_transcripts.py`](lib/baton_transcripts.py) must strictly read local databases/files (`mode=ro` or temporary isolated snapshots) and never mutate upstream AI CLI state.
 3. **High-Discrimination Tests**: Every bug fix or new feature should include tests that fail cleanly on unpatched behavior and pass on the fix (no superficial "happy path only" assertions).
 4. **Docs & CLI Schema Consistency**: Every `baton ...` example documented in `README.md`, `PROTOCOL.md`, and `template/skills/*/SKILL.md` must stay synchronized with `bin/baton`'s real `argparse` schema.
@@ -55,7 +55,6 @@ python3 bin/baton-eval
 
 ## Where to Contribute
 
-- **Tool & Adapter Integrations**: Add or harden read-only session adapters in [`lib/baton_transcripts.py`](lib/baton_transcripts.py) or headless/ACP agents in [`template/agents.json`](template/agents.json).
-- **Orchestration & Sandboxing**: Improve backend support (`hc`, `tmux`, stdlib `pty`) and workspace isolation in [`lib/baton_fleet.py`](lib/baton_fleet.py) and [`lib/baton_cast.py`](lib/baton_cast.py).
+- **Tool & Adapter Integrations**: Add or harden read-only session adapters in [`lib/baton_transcripts.py`](lib/baton_transcripts.py).
 - **Security & Gates**: Strengthen lexical command analysis, protected-path guards, and secret redaction in [`hooks/agent_push_gate.py`](hooks/agent_push_gate.py).
-- **Docs & Scene Templates**: Refine built-in scenes under [`template/scenes/`](template/scenes/) or onboarding runbooks under [`docs/runbooks/`](docs/runbooks/).
+- **Docs & Runbooks**: Refine onboarding runbooks under [`docs/runbooks/`](docs/runbooks/).

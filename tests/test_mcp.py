@@ -529,9 +529,9 @@ class McpSurfaceTests(unittest.TestCase):
         }, self.store)
         self.assertTrue(bad_rc["result"]["isError"])
 
-        # 3. Exposed fleet / hooks_drift MCP tools work cleanly
+        # 3. Exposed hooks_drift MCP tool works cleanly
         tlist = {t["name"] for t in bm.handle_request({"jsonrpc": "2.0", "id": 63, "method": "tools/list"}, self.store)["result"]["tools"]}
-        for expected_tool in ("hooks_drift", "fleet_list", "fleet_collect", "fleet_show", "fleet_ask", "fleet_wait", "fleet_send", "fleet_stop", "fleet_acknowledge", "fleet_verify", "fleet_apply", "fleet_clean", "fleet_job_start", "fleet_job_list", "fleet_job_status", "fleet_job_result", "fleet_job_cancel", "fleet_job_trace"):
+        for expected_tool in ("hooks_drift",):
             self.assertIn(expected_tool, tlist)
         drift_res = bm.handle_request({"jsonrpc": "2.0", "id": 64, "method": "tools/call", "params": {"name": "hooks_drift", "arguments": {}}}, self.store)
         self.assertFalse(drift_res["result"]["isError"])
@@ -673,89 +673,6 @@ class McpSurfaceTests(unittest.TestCase):
             }, self.store)
         self.assertFalse(res["result"].get("isError"), res)
         self.assertIsNone(amend_mock.call_args.kwargs["tier"])
-
-
-    def test_fleet_show_returns_worker_report_patch_and_log_tail(self):
-        self.assertIsNotNone(bm.baton_fleet)
-        rdir = self.project / ".agent-baton" / "fleets" / "run-show"
-        rdir.mkdir(parents=True)
-        log_path = rdir / "fix.log"
-        log_path.write_text("line1\nline2\nline3\n", encoding="utf-8")
-        report_path = rdir / "fix.md"
-        report_path.write_text("FULL REPORT\n", encoding="utf-8")
-        manifest = {
-            "run_id": "run-show",
-            "backend": "hc",
-            "goal": "inspect worker",
-            "brief_path": str(rdir / "brief.md"),
-            "workers": [{
-                "name": "fix",
-                "agent": "codex",
-                "mode": "rw",
-                "task": "fix task",
-                "terminal": "t-fix",
-                "report_path": str(report_path),
-                "log_path": str(log_path),
-                "sandbox": str(rdir / "sbox"),
-                "baseline_sha": "abc123",
-            }],
-        }
-        (rdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        collected = {
-            "run_id": "run-show",
-            "backend": "hc",
-            "goal": "inspect worker",
-            "scene": None,
-            "ro_workspace_clean": True,
-            "workers": [{
-                "name": "fix",
-                "agent": "codex",
-                "mode": "rw",
-                "task": "fix task",
-                "summary": "FULL REPORT",
-                "diff_stat": "1 file changed",
-                "patch": "diff --git a/a.py b/a.py\n+hello",
-            }],
-        }
-        with mock.patch.object(bm.baton_fleet.FleetManager, "collect", return_value=collected) as collect_mock:
-            res = bm.handle_request({
-                "jsonrpc": "2.0", "id": 920, "method": "tools/call",
-                "params": {"name": "fleet_show", "arguments": {
-                    "project": str(self.project), "worker": "fix",
-                    "run_id": "run-show", "diff": True, "log_tail": 2,
-                }},
-            }, self.store)
-            self.assertFalse(res["result"].get("isError"), res)
-            data = json.loads(res["result"]["content"][0]["text"])
-            self.assertEqual(data["report"], "FULL REPORT")
-            self.assertIn("diff --git a/a.py", data["patch"])
-            self.assertEqual(data["log_tail"], "line2\nline3")
-            self.assertEqual(data["sandbox"], str(rdir / "sbox"))
-            self.assertEqual(data["baseline_sha"], "abc123")
-            self.assertTrue(data["ro_workspace_clean"])
-            kwargs = collect_mock.call_args.kwargs
-            self.assertEqual(kwargs.get("full_worker"), "fix")
-            self.assertEqual(kwargs.get("diff_worker"), "fix")
-
-            no_diff = bm.handle_request({
-                "jsonrpc": "2.0", "id": 921, "method": "tools/call",
-                "params": {"name": "fleet_show", "arguments": {
-                    "project": str(self.project), "worker": "fix", "run_id": "run-show",
-                }},
-            }, self.store)
-            self.assertFalse(no_diff["result"].get("isError"), no_diff)
-            self.assertIsNone(json.loads(no_diff["result"]["content"][0]["text"])["patch"])
-            self.assertIsNone(collect_mock.call_args.kwargs.get("diff_worker"))
-
-            unknown = bm.handle_request({
-                "jsonrpc": "2.0", "id": 922, "method": "tools/call",
-                "params": {"name": "fleet_show", "arguments": {
-                    "project": str(self.project), "worker": "missing", "run_id": "run-show",
-                }},
-            }, self.store)
-            self.assertTrue(unknown["result"].get("isError"), unknown)
-            self.assertIn("unknown worker", unknown["result"]["content"][0]["text"])
-            self.assertEqual(collect_mock.call_count, 2)
 
 
 if __name__ == "__main__":

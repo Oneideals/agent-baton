@@ -18,7 +18,6 @@ PRE_PUSH = ROOT / "hooks" / "pre-push"
 sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "hooks" / "codex"))
 import baton_core as bc  # noqa: E402
-import baton_fleet as bf  # noqa: E402
 import baton_mcp as bm  # noqa: E402
 import baton_transcripts as bt  # noqa: E402
 import _common as codex_common  # noqa: E402
@@ -425,99 +424,6 @@ class CoreSecurityAndBugTests(unittest.TestCase):
         }, self.store)
         self.assertTrue(bad_commit["result"]["isError"])
         self.assertIn("U+FFFD", bad_commit["result"]["content"][0]["text"])
-
-    def test_fleet_non_ascii_non_utf8_hook_resilience_and_osc_cache_overwrite(self):
-        rp = self._init_repo("fleet_repo")
-        (rp / "中文.py").write_text("a = 1\n", encoding="utf-8")
-        _git(rp, "add", "中文.py", env=self.env)
-        _git(rp, "commit", "-qm", "add zh", env=self.env)
-        (rp / "中文.py").write_text("a = 2\nb = 3\n", encoding="utf-8")
-
-        fm = bf.FleetManager(self.store)
-        stats = fm._porcelain_dirty_stats(rp)
-        self.assertIn("中文.py", stats)
-
-        # Failing local pre-commit hook must NOT break sandbox baseline commit
-        hook_pc = rp / ".git" / "hooks" / "pre-commit"
-        hook_pc.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        hook_pc.chmod(0o755)
-        sb = self.home / "sb"
-        _, bsha = fm._create_rw_sandbox(rp, sb, "worktree")
-        self.assertEqual(_git(sb, "status", "--porcelain", env=self.env).stdout.strip(), "")
-        (sb / "bin.dat").write_bytes(b"caf\xe9 = 1\n")
-        _git(sb, "add", "bin.dat", env=self.env)
-        diff_txt = fm._sandbox_diff(sb, bsha, stat_only=False)
-        self.assertIn("bin.dat", diff_txt)
-
-        # OSC log cache must handle both append AND in-place truncation/rewrite cleanly
-        osc_log = self.home / "pty.raw"
-        osc_log.write_bytes(b"\x1b]7501;state=working\x07")
-        self.assertEqual(bf._read_osc_file(str(osc_log))["state"], "working")
-        with open(osc_log, "ab") as fh:
-            fh.write(b"\x1b]7501;state=done\x07")
-        r_done = bf._read_osc_file(str(osc_log))
-        self.assertEqual(r_done["state"], "done")
-        self.assertEqual(r_done["turn"], 1)
-        osc_log.write_bytes(b"new header padding \x1b]7501;state=blocked:kind=perm:msg=ok\x07")
-        r_rewritten = bf._read_osc_file(str(osc_log))
-        self.assertEqual(r_rewritten["state"], "blocked")
-
-    def test_fleet_worker_dedupe_year_slug_cli_amend_manifest_and_rescue_cleanup(self):
-        rp = self._init_repo("extra_repo")
-        fm = bf.FleetManager(self.store)
-
-        # Mock backend + delivery so dispatch tests name deduplication & YYYYMMDDHHMMSS run_id without spawning OS processes
-        fake_rt = mock.MagicMock()
-        fake_rt.name = "pty"
-        fake_rt.prepare_ui.return_value = {}
-        fake_rt.prepare_parent.return_value = ("coord-1", False)
-        fake_rt.spawn_worker.side_effect = lambda **kw: {"terminal": f"t-{kw['worker']['name']}"}
-        with mock.patch("baton_fleet.get_backend", return_value=fake_rt), \
-             mock.patch.object(fm, "_bootstrap_and_deliver", return_value=None):
-            dis = fm.dispatch(
-                rp,
-                goal="collision check",
-                worker_specs=["a:claude:ro:first", "a-3:claude:ro:second", "a:claude:ro:third"],
-                isolation="auto",
-                bg=True,
-                tool="codex",
-            )
-        worker_names = [w["name"] for w in dis["workers"]]
-        self.assertEqual(len(worker_names), len(set(worker_names)), worker_names)
-        self.assertRegex(dis["run_id"], r"^fl-20\d{12}-[0-9a-f]{4}$")
-
-        # CLI `amend --manifest` without explicit `--tier` preserves manifest's `tier: compact`
-        (rp / "a.py").write_text("x = 42\n", encoding="utf-8")
-        c_res = self.store.commit(
-            rp, tool="codex", commit_type="feat", summary="formal base",
-            problem="p", cause="c", solution="s", release_notes=["Released"], verifications=["ok"],
-            stage_all=True,
-        )
-        self.assertTrue(c_res["committed"])
-        mf = self.home / "amend_manifest.json"
-        mf.write_text(json.dumps({"tier": "compact", "type": "fix", "summary": "downgrade to compact"}), encoding="utf-8")
-        cli_am = subprocess.run(
-            [sys.executable, str(CLI), "amend", "--project", str(rp), "--tool", "codex", "--manifest", f"@{mf}", "--json"],
-            env=self.env, capture_output=True, text=True,
-        )
-        self.assertEqual(cli_am.returncode, 0, cli_am.stderr)
-        self.assertEqual(json.loads(cli_am.stdout)["tier"], "compact")
-
-        # Rescue mode cleans up orphaned pending rescue handoff if pickup() raises
-        cc_dir = self.home / "cc_res" / "projects" / f"-{rp.name}"
-        cc_dir.mkdir(parents=True)
-        (cc_dir / "cc-fail.jsonl").write_text(
-            json.dumps({
-                "type": "user", "sessionId": "cc-fail", "cwd": str(rp),
-                "timestamp": "2026-12-07T06:00:00Z", "message": {"role": "user", "content": "rescue me"},
-            }) + "\n",
-            encoding="utf-8",
-        )
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home / "cc_res")}):
-            with mock.patch.object(self.store, "pickup", side_effect=RuntimeError("boom")):
-                with self.assertRaises(RuntimeError):
-                    self.store.resume(rp, tool="codex", session_id="cx-fail", rescue=True)
-        self.assertEqual(self.store.pickup(rp, tool="codex", accept=False), [])
 
 
 if __name__ == "__main__":
