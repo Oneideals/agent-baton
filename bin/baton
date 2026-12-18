@@ -656,6 +656,25 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--include-private", action="store_true", help="include private memories (owner channel; hidden by default)")
     x.add_argument("--json", action="store_true")
 
+    x = sub.add_parser("search", help="search local AI conversation transcripts across tools (FTS5 trigram)")
+    x.add_argument("query", nargs="?", default="")
+    x.add_argument("--limit", type=int, default=12)
+    x.add_argument("--tool", default="", help="filter by tool slug (claude/codex/alma/...)")
+    x.add_argument("--days", type=int, default=0, help="only turns newer than N days")
+    x.add_argument("--recent", action="store_true", help="list recently updated sessions instead of searching")
+    x.add_argument("--build", action="store_true", help="refresh the local conversation index first")
+    x.add_argument("--force", action="store_true", help="with --build: reindex every session")
+    x.add_argument("--stats", action="store_true", help="show conversation index stats")
+    x.add_argument("--json", action="store_true")
+    x.add_argument("--export", default="", help="export matched/all indexed conversations to this path")
+    x.add_argument("--format", default="jsonl", choices=["jsonl", "md"])
+    x.add_argument("--watch", action="store_true", help="keep the index fresh: loop incremental build every --interval seconds")
+    x.add_argument("--interval", type=int, default=300)
+
+    x = sub.add_parser("recall-ledger", help="show memory recall usage ledger stats (written by every recall)")
+    x.add_argument("--days", type=int, default=30)
+    x.add_argument("--json", action="store_true")
+
     x = sub.add_parser("why", help="show a memory's source and evolution chain")
     x.add_argument("key")
     x.add_argument("--project", help="optional project filter")
@@ -1760,6 +1779,94 @@ def main(argv: List[str] = None) -> int:
                 print(json.dumps(memories, ensure_ascii=False, indent=2))
             else:
                 print_memories(memories)
+        elif args.command == "search":
+            import baton_convo_search as bcs
+            if args.watch:
+                import time as _time
+                interval = max(5, args.interval)
+                try:
+                    while True:
+                        info = bcs.build_index()
+                        print(f"{_time.strftime('%Y-%m-%d %H:%M:%S')} indexed={info['indexed']} "
+                              f"skipped={info['skipped']} turns={info['turns']}", flush=True)
+                        _time.sleep(interval)
+                except KeyboardInterrupt:
+                    return 0
+            if args.build:
+                info = bcs.build_index(force=args.force)
+                if args.json:
+                    print(json.dumps(info, ensure_ascii=False, indent=2))
+                else:
+                    print(
+                        f"indexed sessions={info['indexed']} turns={info['turns']} "
+                        f"chars={info['chars']} in {info['elapsed_s']}s -> {info['db']}"
+                    )
+                if not (args.query or args.recent or args.stats):
+                    return 0
+            if args.stats:
+                si = bcs.stats()
+                if args.json:
+                    print(json.dumps(si, ensure_ascii=False, indent=2))
+                else:
+                    print(
+                        f"db={si.get('db')} sessions={si.get('sessions', 0)} "
+                        f"turns={si.get('turns', 0)} chars={si.get('chars', 0)} "
+                        f"bytes={si.get('db_bytes', 0)} attachments={si.get('attachments', 0)}"
+                    )
+                    for row in si.get("by_tool", []):
+                        print(f"  {row['tool']:<12} sessions={row['sessions']}")
+                    print(
+                        f"ingestions={si.get('ingestions', 0)} batches={si.get('ingest_batches', 0)} "
+                        f"last_batch={si.get('last_batch')}"
+                    )
+                return 0
+            if args.recent:
+                rows = bcs.recent(days=args.days, limit=args.limit)
+                if args.json:
+                    print(json.dumps(rows, ensure_ascii=False, indent=2))
+                else:
+                    for row in rows:
+                        print(
+                            f"{row['updated_at']}  [{row['tool']}]  turns={row['turn_count']}  "
+                            f"{(row['title'] or '')[:90]}  ({row['session_id'][:12]})"
+                        )
+                return 0
+            if args.export:
+                keys = None
+                if args.query:
+                    hit_res = bcs.search(args.query, limit=10 ** 6, tool=args.tool, days=args.days)
+                    keys = [h["session_key"] for h in hit_res["hits"]]
+                info = bcs.export(path=args.export, fmt=args.format, tool=args.tool,
+                                  days=args.days, session_keys=keys)
+                if args.json:
+                    print(json.dumps(info, ensure_ascii=False, indent=2))
+                else:
+                    print(f"exported {info['sessions']} sessions / {info['turns']} turns "
+                          f"-> {info['path']}")
+                return 0
+            if not args.query:
+                print("ERROR: need a query (or --recent / --stats / --build)", file=sys.stderr)
+                return 2
+            res = bcs.search(args.query, limit=args.limit, tool=args.tool, days=args.days)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"-- {len(res['hits'])} hits in {res['ms']:.0f} ms ({res['mode']}) --")
+                for h in res["hits"]:
+                    print(f"[{h['tool']}] {h['title'] or '(no title)'}  |  {h['role']} {h['ts']}")
+                    print(f"  {h['snippet']}")
+            return 0
+        elif args.command == "recall-ledger":
+            import baton_memory_port as bmp
+            res = bmp.recall_ledger_stats(st, days=args.days)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"path={res['path']} days={res.get('days')} total={res.get('total', 0)} "
+                      f"ok={res.get('ok', 0)} with_hits={res.get('with_hits', 0)}")
+                for q, c in res.get("top_queries", []):
+                    print(f"  {c:4d}  {q[:90]}")
+            return 0
         elif args.command == "why":
             project = pathlib.Path(args.project) if args.project else None
             result = st.why(args.key, include_private=args.include_private, project=project)

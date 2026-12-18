@@ -117,7 +117,7 @@ class McpSurfaceTests(unittest.TestCase):
             self.assertNotIn("project", by_name[tname]["inputSchema"].get("required", []), tname)
         self.assertEqual(len(resources["result"]["resources"]), 6)
         self.assertIn("baton://handoffs", [r["uri"] for r in resources["result"]["resources"]])
-        self.assertEqual(len(prompts["result"]["prompts"]), 3)
+        self.assertEqual(len(prompts["result"]["prompts"]), 5)
 
     def test_tool_call_status_remember_recall(self):
         remembered = bm.handle_request({

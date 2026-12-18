@@ -6436,6 +6436,27 @@ class Store:
             "canonical_dir": str(canonical_dir),
         }
 
+    def host_hook_warnings(self) -> List[str]:
+        """Advisory: host-agent SessionStart hooks that inject the BATON startup context.
+
+        Claude Code is inspected separately via baton_agent_context.claude_hook_status
+        (~/.claude/settings.json is protected by the agent tamper gate, so the user
+        applies it); Codex's hooks.json is owned by `baton install --user`.
+        """
+        home = pathlib.Path.home()
+        notes: List[str] = []
+        codex_hooks = home / ".codex" / "hooks.json"
+        try:
+            codex_text = codex_hooks.read_text(encoding="utf-8") if codex_hooks.exists() else ""
+        except OSError:
+            codex_text = ""
+        if codex_hooks.exists() and "session-context.sh" not in codex_text and "baton_agent_context.py" not in codex_text:
+            notes.append(
+                "Codex SessionStart hook (session-context.sh) is missing from ~/.codex/hooks.json; "
+                "run `baton install --user --force` to repair it"
+            )
+        return notes
+
     def doctor_warnings(self) -> List[str]:
         """Advisory findings that must not make doctor exit non-zero.
 
@@ -6466,6 +6487,7 @@ class Store:
                     )
         except Exception:
             pass
+        notes.extend(self.host_hook_warnings())
         return notes
 
     def doctor(self) -> List[str]:
