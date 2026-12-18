@@ -83,6 +83,13 @@ TOOLS = [
         "properties": {"query": {"type": "string"}, "project": {"type": "string"},
                        "category": {"type": "string"}, "limit": {"type": "integer"},
                        "top_k": {"type": "integer"}, "include_private": {"type": "boolean"}}}},
+    {"name": "conversation_search", "description": "Full-text search over local AI conversation transcripts (all agent tools): keyword search of raw past sessions, not the curated memory store. Use when the user asks what was discussed before / to recall past context across tools; also available as `baton search '<query>'`.", "inputSchema": {
+        "type": "object",
+        "properties": {"query": {"type": "string", "description": "keyword or phrase (>=3 chars for FTS; shorter falls back to LIKE)"},
+                       "limit": {"type": "integer"},
+                       "tool": {"type": "string", "description": "tool slug filter: claude/codex/alma/..."},
+                       "days": {"type": "integer", "description": "only turns newer than N days"}},
+        "required": ["query"]}},
     {"name": "why", "description": "Inspect a memory key's source and evolution chain", "inputSchema": {
         "type": "object",
         "properties": {"key": {"type": "string"}, "project": {"type": "string"},
@@ -365,12 +372,16 @@ PROMPTS = [
     {"name": "session-start", "description": "Start-of-session baton checklist"},
     {"name": "pre-release", "description": "Pre-release verification and five-section checklist"},
     {"name": "handoff-template", "description": "Structured cross-agent handoff template"},
+    {"name": "recall-context", "description": "Recover earlier context from other AI tools via baton search + recall, then summarize it"},
+    {"name": "recent-work", "description": "Summarize what was worked on recently from local conversation sessions"},
 ]
 
 PROMPT_TEXT = {
     "session-start": "Run `baton status <project>` and `baton recall --project <project>` before editing. Check for pending handoffs with `baton resume <project> --tool <tool>` (or `--rescue` if the previous account hit quota abruptly). Register files with `baton start`. Checkpoints default to zero-pollution `ref` mode.",
     "pre-release": "Run the full test suite, inspect `baton trace` and `baton checkpoints`, create clean commits with `baton commit` (or amend unpushed HEAD with `baton amend`), then only with explicit user approval push via `USER_APPROVED=1 baton sync-git --squash` with real verification, problem/cause/solution, and release notes (no placeholders).",
     "handoff-template": "Create a lossless L0+L1+L2 handoff with `baton handoff --project <dir> --tool <tool> --account <acct> --summary <text> --goal <goal> --breakpoint <file:line> --decision <dead-end-or-choice> --next <step> --verification <cmd> --constraint <rule> --rollback <anchor>`. If switching abruptly after quota exhaustion, run `baton resume <dir> --tool <new-tool> --rescue` in the new session.",
+    "recall-context": "The user asks to recover earlier context, or to continue something discussed in another AI tool. Search local conversation transcripts first: `baton search '<keywords>' --limit 10` (MCP: conversation_search), and `baton recall '<query>'` for curated long-term memory. Read the top hits, then summarize: background/goal, settled conclusions, current stage, next step. Cite the tool and time; do not invent details the records do not show. If the index is missing or stale run `baton search --build` first.",
+    "recent-work": "The user asks what they worked on recently. Run `baton search --recent --days 2 --limit 20` to list recently updated local sessions, then `baton search '<topic>'` to drill in; group the result by theme with dates. For committed work use `baton timeline --limit 50`.",
 }
 
 
@@ -588,6 +599,15 @@ def _handle_recall(store: baton_core.Store, arguments: Dict[str, Any], _project:
         query, project, category, limit,
         top_k=top_k_v, include_private=include_private,
     )
+
+
+def _handle_conversation_search(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
+    import baton_convo_search as bcs
+    query = _req_str(arguments, "query")
+    limit_v = _parse_int(arguments.get("limit"), 12, "limit", min_value=1)
+    days_v = _parse_int(arguments.get("days"), 0, "days", min_value=0)
+    tool = _opt_str(arguments, "tool") or ""
+    return bcs.search(query, limit=limit_v or 12, tool=tool, days=days_v or 0)
 
 
 def _handle_why(store: baton_core.Store, arguments: Dict[str, Any], _project: pathlib.Path) -> Any:
@@ -1034,6 +1054,7 @@ _TOOL_HANDLERS = {
     "checkpoint": _handle_checkpoint,
     "remember": _handle_remember,
     "recall": _handle_recall,
+    "conversation_search": _handle_conversation_search,
     "why": _handle_why,
     "timeline": _handle_timeline,
     "checkpoints": _handle_checkpoints,

@@ -112,6 +112,61 @@ def _env_int(name: str, default: int) -> int:
     return value
 
 
+def recall_ledger_path(store) -> pathlib.Path:
+    """Local append-only usage ledger for `recall` calls."""
+    root = getattr(store, "root", None)
+    if root is None:
+        root = pathlib.Path(os.environ.get("AGENT_BATON_HOME", "~/.agent-baton")).expanduser()
+    return pathlib.Path(root) / "recall-ledger.jsonl"
+
+
+def _ledger_ts() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _append_recall_ledger(store, record: Dict[str, Any]) -> None:
+    try:
+        path = recall_ledger_path(store)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def recall_ledger_stats(store, days: int = 30) -> Dict[str, Any]:
+    """Summarize the recall usage ledger: totals, hit rate, top queries, recent rows."""
+    path = recall_ledger_path(store)
+    if not path.exists():
+        return {"exists": False, "path": str(path), "days": days, "total": 0, "ok": 0,
+                "with_hits": 0, "top_queries": [], "recent": []}
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - max(0, days) * 86400))
+    total = ok = with_hits = 0
+    by_query: Dict[str, int] = {}
+    recent: List[Dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if str(rec.get("ts") or "") < cutoff:
+            continue
+        total += 1
+        if rec.get("ok"):
+            ok += 1
+        if (rec.get("returned") or 0) > 0:
+            with_hits += 1
+        q = str(rec.get("query") or "(empty)")
+        by_query[q] = by_query.get(q, 0) + 1
+        recent.append(rec)
+    return {
+        "exists": True, "path": str(path), "days": days, "total": total, "ok": ok,
+        "with_hits": with_hits,
+        "top_queries": sorted(by_query.items(), key=lambda kv: -kv[1])[:10],
+        "recent": recent[-20:],
+    }
+
+
 class MemoryPort:
     """Minimal memory facade: remember, recall, list_active, why, context, snapshot, status."""
 
@@ -542,6 +597,35 @@ class MemoryPort:
         }
 
     def recall(self, query: str = "", project: Optional[pathlib.Path] = None, category: Optional[str] = None,
+               limit: int = 20, top_k: Optional[int] = None, include_private: bool = False,
+               *, strict: bool = False) -> List[dict]:
+        """recall + append one local usage-ledger record (never breaks recall on IO error)."""
+        t0 = time.monotonic()
+        try:
+            events = self._recall_impl(
+                query, project=project, category=category, limit=limit,
+                top_k=top_k, include_private=include_private, strict=strict,
+            )
+        except Exception as exc:
+            _append_recall_ledger(self.store, {
+                "ts": _ledger_ts(), "query": (query or "")[:200],
+                "project": str(project) if project is not None else None,
+                "category": category, "limit": top_k if top_k is not None else limit,
+                "returned": 0, "ok": False, "error": type(exc).__name__,
+                "ms": round((time.monotonic() - t0) * 1000, 1),
+            })
+            raise
+        _append_recall_ledger(self.store, {
+            "ts": _ledger_ts(), "query": (query or "")[:200],
+            "project": str(project) if project is not None else None,
+            "category": category, "limit": top_k if top_k is not None else limit,
+            "returned": len(events), "ok": True,
+            "keys": [e.get("memory_key") or e.get("key") or e.get("id") for e in events[:5]],
+            "ms": round((time.monotonic() - t0) * 1000, 1),
+        })
+        return events
+
+    def _recall_impl(self, query: str = "", project: Optional[pathlib.Path] = None, category: Optional[str] = None,
                limit: int = 20, top_k: Optional[int] = None, include_private: bool = False,
                *, strict: bool = False) -> List[dict]:
         effective_limit = top_k if top_k is not None else limit

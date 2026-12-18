@@ -6256,6 +6256,38 @@ class Store:
             "canonical_dir": str(canonical_dir),
         }
 
+    def host_hook_warnings(self) -> List[str]:
+        """Advisory: host-agent SessionStart hooks that inject the BATON startup context.
+
+        ~/.claude/settings.json is protected by the agent tamper gate, so the Claude
+        Code hook has to be added by the user; Codex's hooks.json is owned by
+        `baton install --user`.
+        """
+        home = pathlib.Path.home()
+        notes: List[str] = []
+        claude_settings = home / ".claude" / "settings.json"
+        try:
+            claude_text = claude_settings.read_text(encoding="utf-8") if claude_settings.exists() else ""
+        except OSError:
+            claude_text = ""
+        if "session-context.sh" not in claude_text and "baton_agent_context.py" not in claude_text:
+            notes.append(
+                "Claude Code SessionStart hook is not configured: add the baton startup-context "
+                "hook to ~/.claude/settings.json hooks.SessionStart (see "
+                "docs/runbooks/agent-startup-context.md; the file is protected, apply it yourself)"
+            )
+        codex_hooks = home / ".codex" / "hooks.json"
+        try:
+            codex_text = codex_hooks.read_text(encoding="utf-8") if codex_hooks.exists() else ""
+        except OSError:
+            codex_text = ""
+        if codex_hooks.exists() and "session-context.sh" not in codex_text and "baton_agent_context.py" not in codex_text:
+            notes.append(
+                "Codex SessionStart hook (session-context.sh) is missing from ~/.codex/hooks.json; "
+                "run `baton install --user --force` to repair it"
+            )
+        return notes
+
     def doctor_warnings(self) -> List[str]:
         """Advisory findings that must not make doctor exit non-zero.
 
@@ -6264,6 +6296,11 @@ class Store:
         granted to this identity) belongs here rather than in ``doctor()``.
         """
         from baton_memory_migration import warnings as memory_scope_warnings
+        notes: List[str] = []
+        for project in self.registered_projects():
+            notes.extend(memory_scope_warnings(self, project.resolve()))
+        notes.extend(self.host_hook_warnings())
+        return notes
         notes: List[str] = []
         for project in self.registered_projects():
             notes.extend(memory_scope_warnings(self, project.resolve()))

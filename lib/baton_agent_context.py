@@ -56,6 +56,7 @@ def instructions(tool):
 - 收尾检查是否有已确认、可复用的决策、教训、偏好或项目事实。只在确有价值时显式执行 baton remember --tool {tool} --key '<稳定 key>' --category '<类别>' --text '<已核验事实>' --source-session '<当前会话 ID>' [--project '<当前 Git 根目录>']。项目事实必须传当前项目；全局偏好才省略项目。
 - 同一事实复用同一 scope/key，写入前查已有记忆；不要记录临时成功标记、未经验证的推断、凭据或完整对话。有隐私的数据不入公共记忆。没有稳定事实就不记；不得为了补数量批量回写。
 - 只在实际核验后标记 --verified；不自动启用语义增强，不扫描其他 Agent 的会话文件或其他项目。
+- 想回忆以前跨工具聊过的原始对话（不是长期记忆）时，用 `baton search '<关键词>'`（本地 FTS 索引，`baton search --build` 刷新）或 MCP 工具 conversation_search。
 """
 
 

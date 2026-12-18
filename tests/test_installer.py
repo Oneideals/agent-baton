@@ -168,10 +168,11 @@ class InstallerTests(unittest.TestCase):
         forced = self.run_cli("install", "--project", "--skills", "--force")
         self.assertEqual(forced.returncode, 0, forced.stderr)
         payload = json.loads(forced.stdout)
-        self.assertEqual(len(payload["skills"]), 3)
+        self.assertEqual(len(payload["skills"]), 4)
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-fleet").is_symlink())
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-handoff").is_symlink())
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-resume").is_symlink())
+        self.assertTrue((self.repo / ".agents" / "skills" / "baton-memory").is_symlink())
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-handoff.bak").is_dir())
 
 

@@ -275,6 +275,7 @@ if root:
         f"想回退执行 `baton rollback` 或 `baton rollback --pre-turn`（毁灭命令与回滚前均有 `undo` 备份，可用 `baton rollback --undo --force` 救回）；释放租约后,用户确认验收通过方可 `USER_APPROVED=1 baton sync-git <root> --tool {tool_arg} --squash --release --from-context --summary '<type>(<scope>): <总结> [DONE]' --problem '<现象>' --cause '<根因>' --solution '<方案>' --release-note '<发布日志>' --verification '<验证>'`（`pre-push` 拦截未授权推送及主干强推，禁止 `未提供` 空占位）;"
         f"若已有活跃租约覆盖同一批文件则停下协调或另开 worktree;产出可复用结论用 `baton remember --tool {tool_arg} --key <key> --category <decision|lesson|plan|preference|progress|project> --text <事实>`;"
         "**PROGRESS.md 是自动生成的只读投影,禁止手工编辑——下一次 baton 事件就会整文件覆盖它;要记里程碑用 `baton remember --category progress` 或写项目自己的 docs/milestones.md**。"
+        f"想回忆以前跨工具聊过的原始对话时用 `baton search '<关键词>'`(本地 FTS 索引，`baton search --build` 刷新);"
     )
 else:
     priority_parts.append(f"当前不在 Git 项目内 (cwd: {cwd})\n")
@@ -303,7 +304,7 @@ else:
                 recall_part = "[活跃记忆暂不可用] 未读取到快照，不代表没有记忆；请显式 recall 核对。\n"
     except Exception:
         recall_part = "[活跃记忆暂不可用] 启动上下文读取异常，不阻塞会话，不自动写入。\n"
-    rule = f"本会话若修改任何文件:因不在 Git 项目内,不走租约,但必须记录 `baton workbench --tool {tool_arg} --file <绝对路径> --summary <改了什么/为什么>`。"
+    rule = f"本会话若修改任何文件:因不在 Git 项目内,不走租约,但必须记录 `baton workbench --tool {tool_arg} --file <绝对路径> --summary <改了什么/为什么>`。想回忆过去跨工具聊过的原始对话时用 `baton search '<关键词>'`。"
 
 priority_text = "\n".join(priority_parts)
 LIMIT = 4000
