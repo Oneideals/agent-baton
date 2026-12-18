@@ -82,8 +82,8 @@
     <!-- Engine 2: Fleet -->
     <g transform="translate(237, 44)">
       <rect x="0" y="0" width="208" height="112" rx="8" fill="#102724" stroke="#10B981" stroke-width="1.2"/>
-      <text x="12" y="23" fill="#34D399" font-size="13" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">2. 多 CLI 舰队编排（baton-fleet）</text>
-      <text x="12" y="44" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 已拆分：独立项目 baton-fleet</text>
+      <text x="12" y="23" fill="#34D399" font-size="13" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">2. 多 CLI 舰队编排（agent-fleet）</text>
+      <text x="12" y="44" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• 已拆分：独立项目 agent-fleet</text>
       <text x="12" y="62" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• dispatch / ask / job 编排</text>
       <text x="12" y="80" fill="#CBD5E1" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• :rw: APFS CoW / worktree</text>
       <text x="12" y="98" fill="#6EE7B7" font-size="11" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif">• wait / collect / send / apply</text>

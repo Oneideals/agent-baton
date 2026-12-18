@@ -38,7 +38,7 @@
 
 > ### 🆕 近期重点更新（v2.4+ 演进亮点）
 >
-> - **MCP 服务（23 Tools / 6 Resources / 5 Prompts）**：[`lib/baton_mcp.py`](lib/baton_mcp.py) 提供租约/状态、记忆、会话检索、交接、Hooks 漂移检查等工具，并新增 `conversation_search` 与 `recall-context` / `recent-work` 两个 prompt 模板。多 CLI 编排（fleet）已拆到独立项目 `baton-fleet`。
+> - **MCP 服务（23 Tools / 6 Resources / 5 Prompts）**：[`lib/baton_mcp.py`](lib/baton_mcp.py) 提供租约/状态、记忆、会话检索、交接、Hooks 漂移检查等工具，并新增 `conversation_search` 与 `recall-context` / `recent-work` 两个 prompt 模板。多 CLI 编排（fleet）已拆到独立项目 `agent-fleet`。
 > - **双锚点快照、无弹窗安全网与自动提交规范化**：废弃弹窗阻塞，在写操作与生命周期入口自动记录 `pre-turn` 基线，毁灭清理命令前落盘 `refs/baton/undo/*` 备份；新增 `prepare-commit-msg` 自动剥离 AI 署名并补齐前缀与逐文件增删行数，日常常规提交统一采用紧凑规范，仅 `--release` / `[RELEASE]` 启用五段式；新增 `post-commit` 防漏提交提醒与 `pre-push` 主干 `main`/`master` 强推 `ALLOW_FORCE_PUSH=1` 守卫。
 
 ### 系统架构全景
