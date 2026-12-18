@@ -24,4 +24,5 @@ This file is the compact always-on router. Do not copy the full protocol here.
 - Session start checklist: `docs/runbooks/session-start.md`
 - Release and five-section body: `docs/runbooks/release.md`
 - Cross-agent handoff: `docs/runbooks/handoff.md`
+- Memory writing rules: `docs/runbooks/memory-writing.md` (and `baton-memory` skill `writing-rules.md`)
 - Full protocol: `PROTOCOL.md`

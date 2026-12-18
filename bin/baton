@@ -431,6 +431,8 @@ def build_parser() -> argparse.ArgumentParser:
     sq_grp.add_argument("--squash", action="store_true", help="squash local checkpoints on push; history is preserved by default")
     sq_grp.add_argument("--no-squash", action="store_true", help="do not squash local checkpoints on push; keep commit history")
     add_commit_body_args(x)
+    x.add_argument("--remember", action="append", default=[], metavar="CATEGORY:KEY:TEXT",
+                   help="also write a long-term memory after finishing: '<category>:<key>:<text>' (repeatable)")
 
     x = sub.add_parser("heartbeat")
     add_project_arg(x)
@@ -956,6 +958,26 @@ def main(argv: List[str] = None) -> int:
                     # 租约已关闭、事件已落盘,但发版没完成。旧实现照样返回 0,
                     # 上层 agent 以为已经推送成功。3 = 收尾成功但发版失败。
                     return 3
+            if args.remember:
+                for spec in args.remember:
+                    parts_ = spec.split(":", 2)
+                    if len(parts_) != 3 or not all(p.strip() for p in parts_):
+                        print(f"remember-warning: --remember expects '<category>:<key>:<text>', got {spec!r}", file=sys.stderr)
+                        continue
+                    mcat, mkey, mtext = (p.strip() for p in parts_)
+                    if mcat not in MEMORY_CATEGORIES:
+                        print(f"remember-warning: unknown category {mcat!r} (choose from {', '.join(sorted(MEMORY_CATEGORIES))})", file=sys.stderr)
+                        continue
+                    try:
+                        mem = st.remember(args.tool, mkey, mcat, mtext, project=pathlib.Path(args.project))
+                        print(f"remembered: {mem['id']}")
+                    except Exception as exc:
+                        print(f"remember-warning: {exc}", file=sys.stderr)
+            print(
+                "hint: 有已确认、可复用的决策/教训/偏好时 → `baton remember --tool <tool> --key '<key>' --category <decision|lesson|preference|project> --text '<事实>'`"
+                "（或 `baton finish --remember '<category>:<key>:<text>'`；判据见 baton-memory 技能 writing-rules.md）；没有就不写",
+                file=sys.stderr,
+            )
         elif args.command == "heartbeat":
             print(st.heartbeat(pathlib.Path(args.project), args.tool, args.session, args.summary)["id"])
         elif args.command == "abort":

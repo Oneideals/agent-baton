@@ -212,6 +212,34 @@ class CliTests(unittest.TestCase):
         pages = "".join(pathlib.Path(p).read_text() for p in result["pages"])
         self.assertIn("language", pages)
 
+    def test_finish_prints_remember_hint_and_accepts_remember_flag(self):
+        self.run_cli("init", str(self.repo))
+        r = self.run_cli("start", "--project", str(self.repo), "--tool", "claude",
+                         "--summary", "edit", "--file", "a", "--session", "s-hint")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.repo / "a").write_text("y")
+        r = self.run_cli(
+            "finish", "--project", str(self.repo), "--tool", "claude",
+            "--summary", "done", "--session", "s-hint",
+            "--remember", "decision:finish-remember:finish flag stores the verified fact",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("baton remember", r.stderr)
+        self.assertIn("remembered: ", r.stdout)
+        rr = self.run_cli("recall", "finish", "--project", str(self.repo), "--json")
+        self.assertEqual(rr.returncode, 0, rr.stderr)
+        self.assertIn("finish-remember", [m["memory_key"] for m in json.loads(rr.stdout)])
+
+        # a bad spec is reported but does not fail the finish
+        r = self.run_cli("start", "--project", str(self.repo), "--tool", "claude",
+                         "--summary", "edit2", "--file", "a", "--session", "s-hint2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r2 = self.run_cli("finish", "--project", str(self.repo), "--tool", "claude",
+                          "--summary", "done2", "--session", "s-hint2",
+                          "--remember", "not-a-valid-spec")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("remember-warning", r2.stderr)
+
     def test_cli_finish_and_sync_git(self):
         self.run_cli("init", str(self.repo))
         self.run_cli("start", "--project", str(self.repo), "--tool", "trae", "--summary", "add feature", "--file", "a", "--session", "s1")

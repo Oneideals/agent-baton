@@ -488,7 +488,7 @@ def main() -> None:
             "3. 本地 Git 提交（无感规范化 + 防漏提醒）: 使用 `baton commit --project <root> --all --from-context --why '<原因>'`（全部常规类型日常均默认走 Tier 1 紧凑结构；直接 `git commit -m` 也会由 `prepare-commit-msg` 自动剥离 AI 署名并补齐前缀与改动明细，`post-commit` 自动提醒未提交文件；仅正式发版加 `--release` 或 `[RELEASE]` 走 Tier 2 五段式）；未推送修正用 `baton amend`，溯源用 `baton trace`。\n"
             "4. 📌 每轮回复末尾必须附上【版本快照与回滚卡片】: 标明本轮快照 SHA/ref、修改摘要与快捷回退指令（`baton rollback`、`baton rollback --pre-turn` 或 `baton rollback --checkpoint <ref>`；误操作可用 `baton rollback --undo --force` 撤回）！\n"
             "5. 用户确认验证通过 / 明确指示推送时: 方可带授权执行 `USER_APPROVED=1 baton sync-git <root> --tool antigravity --squash --release --from-context --summary '<type>(<scope>): <总结> [DONE]' --problem '<现象>' --cause '<根因>' --solution '<方案>' --release-note '<用户向发布日志>' --verification '<验证证据>'`（`hooks/pre-push` 拦截未授权推送及主干强推；禁止 `未提供` 占位）\n"
-            "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`\n"
+            "6. 沉淀关键认知/避坑经验: `baton remember --tool antigravity --key <stable-key> --category <lesson|decision|plan|preference> --text '<事实>' --project <root>`（或 `baton finish --remember '<category>:<key>:<text>'`；写入判据见 baton-memory 技能 writing-rules.md）\n"
             "7. `PROGRESS.md` 是自动生成的只读投影，**严禁手工编辑**——下一次 baton 事件就会整文件覆盖它。"
             "要记里程碑用 `baton remember --category progress`，或写项目自己的 `docs/milestones.md`。"
         )

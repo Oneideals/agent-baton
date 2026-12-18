@@ -294,7 +294,7 @@ baton prune [--json]
 baton status [项目路径] [--json]
 baton start [--project 路径] --tool T --summary '...' [--file F ...] [--session S] [--pid PID] [--intent read|write|delete|generate]
 baton heartbeat [--project 路径] --tool T --session S [--summary '...']
-baton finish [--project 路径] --tool T --session S --summary '...' [--issue ID:open|resolved|superseded:TEXT ...] [--push] [--squash | --no-squash] [--why ...] [--problem ... --cause ... --solution ... --tradeoff ... --compat ...] [--root-cause <JSON|@file> ...] [--release-note <TEXT> ...] [--file-note <PATH=说明> ...] [--verification <TEXT> ...] [--risk <TEXT> ...] [--rollback <TEXT>]
+baton finish [--project 路径] --tool T --session S --summary '...' [--issue ID:open|resolved|superseded:TEXT ...] [--remember CATEGORY:KEY:TEXT ...] [--push] [--squash | --no-squash] [--why ...] [--problem ... --cause ... --solution ... --tradeoff ... --compat ...] [--root-cause <JSON|@file> ...] [--release-note <TEXT> ...] [--file-note <PATH=说明> ...] [--verification <TEXT> ...] [--risk <TEXT> ...] [--rollback <TEXT>]
 baton abort [--project 路径] --tool T --session S --summary '<原因>'
 baton lease-break [--project 路径] [--session S] [-f/--force] [--stale]
 baton lease-drift [--project 路径] --tool T --file F [--session S]
@@ -371,7 +371,7 @@ baton migrate [项目路径]
 ```
 
 - **唯一真相源与可丢弃缓存**：事件均以只追加 JSONL 持久化，`PROGRESS.md`、`current.md`、`overview.md` 与 `index.sqlite3` 均属可再生索引与视图。
-- **按需查阅文档**：[`PROTOCOL.md`](PROTOCOL.md)（完整协议）· [`docs/runbooks/session-start.md`](docs/runbooks/session-start.md) · [`docs/runbooks/handoff.md`](docs/runbooks/handoff.md) · [`docs/runbooks/release.md`](docs/runbooks/release.md) · [`template/AGENTS.md`](template/AGENTS.md) · [`bin/handoff`](bin/handoff)（兼容旧入口）。
+- **按需查阅文档**：[`PROTOCOL.md`](PROTOCOL.md)（完整协议）· [`docs/runbooks/session-start.md`](docs/runbooks/session-start.md) · [`docs/runbooks/handoff.md`](docs/runbooks/handoff.md) · [`docs/runbooks/release.md`](docs/runbooks/release.md) · [`docs/runbooks/memory-writing.md`](docs/runbooks/memory-writing.md) · [`template/AGENTS.md`](template/AGENTS.md) · [`bin/handoff`](bin/handoff)（兼容旧入口）。
 
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: baton-memory
-description: Use when the user asks what was discussed or done before, wants to recover context from earlier sessions across AI tools, or asks to look up durable baton memory (baton search / baton recall; MCP conversation_search / recall).
+description: Use when the user asks what was discussed or done before, wants to recover context from earlier sessions across AI tools, asks to look up durable memory, or when deciding whether and how to record durable facts with baton remember / finish --remember.
 ---
 
 # Baton Memory — Recall Past Context and Durable Memories
@@ -36,14 +36,19 @@ baton recall '<query>' --project <root>
 - MCP equivalent: `recall`.
 - If a returned memory matters, cite its key; if it conflicts with current code, verify first.
 
-## 3. Write a durable memory only when it is stable and reusable
+## 3. Decide and write durable memory
+
+Write 0–3 entries only when **all three** hold: (1) needed across future sessions, (2) not trivially discoverable from code, `git log`, or `baton search`, and (3) verified/confirmed (never guesses, secrets, or daily logs).
+
+Read [`writing-rules.md`](writing-rules.md) before writing or when unsure whether a fact qualifies (covers the 6 category boundaries, routing non-memory items, key/scope lock-in rules, and post-write verification).
 
 ```bash
-baton remember --tool <tool> --key '<stable-key>' --category decision --text '<verified fact>'
+baton remember --tool <tool> --key '<stable-key>' --category decision --text '<verified fact>' --project <root>
+baton finish --project <root> --tool <tool> --session <sid> --summary '<summary>' --remember 'decision:<stable-key>:<verified fact>'
 ```
 
-- Never record temporary success markers, unverified guesses, credentials, or whole conversations.
-- Same key = same fact (revisions append).
+- Pass `--project <root>` for project facts (linked worktrees resolve to the main repo root); omit `--project` only for global cross-repo preferences.
+- Same key in the same scope appends a new revision (category and `--private` visibility cannot be narrowed/changed casually). Check existing keys with `baton recall` or `baton why` first.
 
 ## 4. Check whether memory is actually being used
 

@@ -66,7 +66,7 @@ TOOLS = [
                        "phase": {"type": "string", "enum": ["manual", "pre-turn", "post-turn", "pre-destructive"]},
                        "auto": {"type": "boolean"}},
         "required": ["tool"]}},
-    {"name": "remember", "description": "Store a durable memory", "inputSchema": {
+    {"name": "remember", "description": "Store a curated, verified, reusable durable memory (decision/lesson/preference/project/plan/progress; reuse stable key; omit project only for global preferences; see baton-memory writing-rules.md)", "inputSchema": {
         "type": "object",
         "properties": {"tool": {"type": "string"}, "key": {"type": "string"},
                        "category": {"type": "string"}, "text": {"type": "string"},

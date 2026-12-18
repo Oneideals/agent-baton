@@ -116,6 +116,8 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
    nobody re-reads it. Requires baton 2.3+; check with `baton --version`.
 3. If the task produced reusable context, explicitly record it with a stable key:
    `baton remember --tool <tool> --key <key> --category <preference|decision|plan|project|progress|lesson> --text <fact> [--project <root>]`
+   (or pass `--remember '<category>:<key>:<text>'` directly to `baton finish`; `baton finish` also prints a
+   reminder when a reusable conclusion may exist — skip it when this round has none.)
 4. Record open issues with stable IDs:
    `--issue '<id>:open:<description>'`
 5. Close completed issues explicitly:
