@@ -1,6 +1,7 @@
 """Tests for baton_convo_search (FTS5 conversation index) and the recall usage ledger."""
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 import tempfile
@@ -76,6 +77,18 @@ class ConvoSearchTests(unittest.TestCase):
         r2 = bcs.build_index(db=self.db)
         self.assertEqual(r2["indexed"], 0)
 
+    def test_multi_word_and_miss_falls_back_to_or(self):
+        bcs.build_index(db=self.db)
+
+        res = bcs.search("记忆系统 没有的词xyz", db=self.db)
+        self.assertEqual(res["mode"], "fts-or")
+        self.assertGreaterEqual(len(res["hits"]), 1)
+
+        # single unknown term -> plain fts, no hits (no OR retry for one word)
+        res2 = bcs.search("完全不存在的词组xyz", db=self.db)
+        self.assertEqual(res2["mode"], "fts")
+        self.assertEqual(res2["hits"], [])
+
     def test_recent(self):
         bcs.build_index(db=self.db)
         rows = bcs.recent(db=self.db, days=0, limit=10)
@@ -126,3 +139,21 @@ class RecallLedgerTests(unittest.TestCase):
             st = bmp.recall_ledger_stats(port.store, days=30)
             self.assertEqual(st["total"], 1)
             self.assertEqual(st["ok"], 0)
+
+class DoctorConvoIndexWarningTests(unittest.TestCase):
+    def test_doctor_warns_when_conversation_index_is_missing(self):
+        from unittest import mock
+        import baton_core
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "baton-home"
+            store = baton_core.Store(root)
+            env = {"AGENT_BATON_HOME": str(root),
+                   "BATON_CONVO_DB": str(root / "convo-index.sqlite3")}
+            with mock.patch.dict(os.environ, env):
+                notes = store.doctor_warnings()
+            self.assertTrue(any("conversation search index not built yet" in n for n in notes), notes)
+
+
+if __name__ == "__main__":
+    unittest.main()

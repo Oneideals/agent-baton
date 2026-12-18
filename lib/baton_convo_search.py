@@ -121,6 +121,14 @@ def _match_expr(q: str) -> str:
     return " AND ".join('"' + p.replace('"', '""') + '"' for p in parts)
 
 
+def _or_expr(q: str) -> str:
+    """OR variant of ``_match_expr``: any word may match (fallback when AND has no hits)."""
+    parts = [p for p in (q or "").strip().split() if p]
+    if not parts:
+        raise ValueError("empty query")
+    return " OR ".join('"' + p.replace('"', '""') + '"' for p in parts)
+
+
 def build_index(
     db: Optional[pathlib.Path] = None,
     *,
@@ -273,7 +281,7 @@ def search(
 ) -> Dict[str, Any]:
     """Full-text search over indexed conversation turns.
 
-    Returns {"hits": [...], "ms": float, "mode": "fts"|"like"}.
+    Returns {"hits": [...], "ms": float, "mode": "fts"|"fts-or"|"like"}.
     """
     db = pathlib.Path(db).expanduser() if db else default_db_path()
     conn = sqlite3.connect(str(db))
@@ -283,8 +291,8 @@ def search(
         raise ValueError("empty query")
     t0 = time.time()
     rows: List[Dict[str, Any]] = []
-    mode = "fts"
-    if len(q.replace(" ", "")) >= 3:
+
+    def _fts(expr: str) -> List[Dict[str, Any]]:
         sql = (
             "SELECT s.tool, s.title, t.role, t.ts,"
             "       snippet(turns_fts, 0, '⟪', '⟫', '…', 24), s.session_key"
@@ -293,7 +301,7 @@ def search(
             " JOIN sessions s ON s.session_key = t.session_key"
             " WHERE turns_fts MATCH ?"
         )
-        params: List[Any] = [_match_expr(q)]
+        params: List[Any] = [expr]
         if tool:
             sql += " AND s.tool = ?"
             params.append(tool)
@@ -302,11 +310,22 @@ def search(
             params.append(_cutoff_iso(days))
         sql += " ORDER BY bm25(turns_fts) LIMIT ?"
         params.append(limit)
+        out: List[Dict[str, Any]] = []
         for tool_, title, role, ts, snip, key in conn.execute(sql, params):
-            rows.append({
+            out.append({
                 "tool": tool_, "title": title or "", "role": role, "ts": ts,
                 "snippet": snip or "", "session_key": key,
             })
+        return out
+
+    mode = "fts"
+    if len(q.replace(" ", "")) >= 3:
+        rows = _fts(_match_expr(q))
+        # multi-word AND can be too strict (one rare word kills the hit): retry with OR
+        if not rows and len(q.split()) > 1:
+            rows = _fts(_or_expr(q))
+            if rows:
+                mode = "fts-or"
     else:
         mode = "like"
         rows = _like_fallback(conn, q, limit=limit, tool=tool, days=days)
@@ -355,6 +374,7 @@ def stats(*, db: Optional[pathlib.Path] = None) -> Dict[str, Any]:
         "ingestions": conn.execute("SELECT count(*) FROM ingestion_events").fetchone()[0],
         "ingest_batches": conn.execute("SELECT count(DISTINCT batch_id) FROM ingestion_events").fetchone()[0],
         "last_batch": (conn.execute("SELECT batch_id FROM ingestion_events ORDER BY captured_at DESC LIMIT 1").fetchone() or [None])[0],
+        "last_captured_at": (conn.execute("SELECT max(captured_at) FROM ingestion_events").fetchone() or [None])[0],
     }
     conn.close()
     return out

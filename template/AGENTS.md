@@ -4,6 +4,7 @@ This file is the compact always-on router. Do not copy the full protocol here.
 
 ## Before work
 - Run `baton status <root>` and `baton recall --project <root> [query]`.
+- Earlier raw conversations across tools: `baton search '<keywords>'` (or MCP `conversation_search`).
 - If a pending handoff exists, run `baton resume <root> --tool <tool> [--account <acct>] [--session <id>]` (if the previous account stopped abruptly from quota exhaustion, run with `--rescue`).
 - Register edits with `baton start --project <root> --tool <tool> --session <id> --summary <task> --file <path>` when the repository uses BATON leases.
 - If a covering lease exists, coordinate or use a separate worktree.

@@ -13,7 +13,9 @@ Important: the conversation skill named `handoff` is unrelated to this CLI.
    record milestones with `baton remember --category progress`, or keep them in your own `docs/milestones.md`).
 3. If `pending-handoffs` is shown, resume it with `baton resume <project-root> --tool <tool> [--account <acct>] [--session <sid>]` (transfers active leases atomically, supports same-tool cross-account switching). If the previous account exhausted quota abruptly without creating a handoff, run `baton resume <project-root> --tool <tool> --rescue` to recover full context read-only from the 9 local tool stores.
 4. Read relevant long-term context without loading the whole vault:
-   `baton recall --project <project-root> [query]`.
+   `baton recall --project <project-root> [query]`. For raw local conversation
+   transcripts from earlier sessions across tools, run `baton search '<keywords>'`
+   (FTS5 index; `baton search --build` refreshes it; `--tool` / `--days` filter).
 5. Check active leases, open issues (`[TODO]`), branch, base HEAD, and current Git changes.
 6. Before editing, register intent:
    `baton start --project <root> --tool <tool> --summary <task> --session <session-id> --file <path> ...`
@@ -137,6 +139,7 @@ Long-term memories are deliberately separate from lease and status events:
 - `--status superseded` invalidates a fact without deleting the append-only event;
 - `baton recall --project <root>` returns global memories plus that project's active memories; no-query results (and startup snapshots) prioritize project scope memories over global recency (up to 2 project : 1 global, then drain the remaining bucket). Linked worktrees resolve memory scope to the main repository root;
 - `baton review` writes a dated public event digest and the active memory index into Obsidian.
+- `baton search '<query>'` searches local AI conversation transcripts across all tools (FTS5 index at `~/.agent-baton/convo-index.sqlite3`); `--tool` / `--days` filter, `--recent` lists recently updated sessions, `--export` exports, `--build` refreshes the index. MCP equivalent: `conversation_search`.
 
 An optional, explicitly installed local daily renderer,
 `scripts/baton_daily_review.py`, supports a 22:00 Asia/Shanghai schedule,
@@ -166,6 +169,8 @@ Project path parameters (`[project]`, `[path]`, `--project <path>`) default to t
 - `baton lease-break --stale`: clear only leases whose registering process is gone — the sanctioned way to clean crash leftovers.
 - `baton remember ...`: append or supersede a keyed long-term memory.
 - `baton recall [query] [--project <root>]`: retrieve scoped active memories.
+- `baton search '<query>' [--tool T] [--days N] [--recent] [--stats] [--build] [--export FILE] [--json]`: search local AI conversation transcripts (FTS5).
+- `baton recall-ledger [--days 30]`: recall usage ledger stats.
 - `baton review [--date yesterday]`: project public BATON events into Obsidian.
 - `baton overview`: atomically refresh the central read-only view.
 - `baton doctor`: validate event stores and registered projects.

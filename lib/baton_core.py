@@ -6487,6 +6487,30 @@ class Store:
                     )
         except Exception:
             pass
+        try:
+            import baton_convo_search as _bcs
+            info = _bcs.stats()
+            if not info.get("exists"):
+                notes.append(
+                    "conversation search index not built yet: run `baton search --build` "
+                    "(indexes local AI conversations for `baton search` / conversation_search)"
+                )
+            else:
+                last = info.get("last_captured_at") or ""
+                stale_days = None
+                if last:
+                    try:
+                        when = dt.datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+                        stale_days = (dt.datetime.now(dt.timezone.utc) - when).total_seconds() / 86400
+                    except ValueError:
+                        stale_days = None
+                if stale_days is not None and stale_days > 3:
+                    notes.append(
+                        f"conversation search index is stale ({stale_days:.1f} days since last build): "
+                        "run `baton search --build`"
+                    )
+        except Exception:
+            pass
         notes.extend(self.host_hook_warnings())
         return notes
 

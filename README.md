@@ -240,6 +240,7 @@ baton rollback --file src/auth.py                  # 仅回滚单个文件，保
 - **`baton recall` & `baton why <key>`**：按权重要素排序并自动对中文执行 Bigram 部分匹配；作废历史保留可追溯演进链。
 - **项目搬迁后的记忆恢复**：`baton migrate-memory --project /path/to/current --from /path/to/old` 默认只预览，显式 `--apply` 写入当前项目的路径映射，不改写事件；`doctor` 检测未映射身份。见 [项目记忆路径迁移](docs/runbooks/memory-path-migration.md)。
 - **`baton review`**：渲染每日复盘与分类永久记忆索引到 Obsidian Vault（或环境变量 `BATON_MEMORY_VAULT`，默认 `~/.agent-baton/memory`）。
+- **`baton search`（本地会话全文检索）**：跨本机 9 个 AI 工具的原始会话 transcript 建 FTS5(trigram) 索引（`~/.agent-baton/convo-index.sqlite3`，可丢弃重建）；`--tool`/`--days` 过滤、`--recent` 看最近、`--export` 导出、`--build` 增量刷新；MCP `conversation_search`。
 
 ### 本地 Stdio MCP 服务（[`bin/baton-mcp`](bin/baton-mcp)）
 
@@ -325,6 +326,8 @@ baton handoff-dismiss [<handoff-id>] [--project 路径] [--stale-rescue] [--all-
 baton workbench [--project 路径] --tool T --summary '...' [--file /abs/path ...] [--session S] [--private]
 baton remember --tool T --key <key> --category <decision|lesson|plan|preference|progress|project> --text '<事实>' [--project P] [--private] [--expires-at ISO8601]
 baton recall [query] [--project P] [--category C] [--limit 20] [--top-k N] [--include-private] [--json]
+baton search '<query>' [--limit 12] [--tool T] [--days N] [--recent] [--stats] [--build] [--force] [--export FILE] [--format jsonl|md] [--watch] [--interval 300] [--json]
+baton recall-ledger [--days 30] [--json]
 baton why <key> [--project P] [--include-private] [--json]
 baton review [--date today|yesterday|YYYY-MM-DD] [--vault <path>] [--timezone Asia/Shanghai] [--json]
 baton log [project] [--kind K] [--limit 20] [--json]
@@ -349,6 +352,7 @@ baton migrate [项目路径]
 ├── projects.json                        # 已注册 Git 项目清单
 ├── workbench.jsonl                      # 非项目文件事件与全局记忆
 ├── index.sqlite3                        # 可丢弃重建的全局 SQLite 索引 (0600)
+├── convo-index.sqlite3                  # 会话全文 FTS 索引 (baton search --build 重建)
 ├── views/overview.md                    # 全局只读总览
 ├── archive/ & backups/ & hooks/         # 归档历史、迁移备份与用户级 hooks
 
