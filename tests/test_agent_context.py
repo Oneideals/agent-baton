@@ -307,6 +307,45 @@ class AgentContextTests(unittest.TestCase):
             installer.install("pi", self.home, sys.executable)
         self.assertEqual(before, self.files())
 
+    def test_pi_omp_installer_wires_client_exec_and_supports_force_upgrade(self):
+        wrapper = self.home / ".config" / "memory-service" / "bin" / "client-exec"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+
+        for tool in ["pi", "omp"]:
+            result = installer.install(tool, self.home, sys.executable)
+            self.assertEqual(result["status"], "installed")
+            self.assertEqual(result["client_exec"], str(wrapper))
+            dest = Path(result["path"])
+            text = dest.read_text(encoding="utf-8")
+            self.assertIn(f'const WRAPPER = {json.dumps(str(wrapper))}', text)
+            self.assertNotIn("__BATON_", text)
+
+            # Without force, changing wrapper mode raises; with --force it backs up and upgrades.
+            with self.assertRaises(ValueError):
+                installer.install(tool, self.home, sys.executable, no_wrapper=True)
+
+            upgraded = installer.install(tool, self.home, sys.executable, no_wrapper=True, force=True)
+            self.assertEqual(upgraded["status"], "installed")
+            self.assertIsNone(upgraded["client_exec"])
+            self.assertIn('const WRAPPER = ""', dest.read_text(encoding="utf-8"))
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+            self.assertTrue((dest.with_name(dest.name + ".bak")).is_file())
+
+            # Upgrade back via CLI with --force to use detected client-exec.
+            cli_res = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "scripts" / "install_agent_context.py"),
+                 "--tool", tool, "--home", str(self.home), "--python", sys.executable, "--force"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
+            payload = json.loads(cli_res.stdout)
+            self.assertEqual(payload["client_exec"], str(wrapper))
+
+        with self.assertRaises(ValueError):
+            installer.install("pi", self.home, sys.executable, client_exec=self.home / "missing-exec", force=True)
+
     def _prepare_claude_settings(self):
         claude_dir = self.home / ".claude"
         claude_dir.mkdir(exist_ok=True)

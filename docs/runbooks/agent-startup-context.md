@@ -19,9 +19,10 @@
 ```sh
 python3 -I scripts/install_agent_context.py --tool pi
 python3 -I scripts/install_agent_context.py --tool omp
+# 已有旧扩展需升级（如接入 client-exec）时追加 --force（会先备份 *.bak）
 ```
 
-安装位置分别为 `~/.pi/agent/extensions/baton-context.ts` 与 `~/.omp/agent/extensions/baton-context.ts`。安装时固定本仓库的脚本路径和 Python 可执行文件。仓库或解释器迁移后需人工检查更新；相同安装为 no-op，不覆盖内容不同的已有文件或 symlink 目标。
+安装位置分别为 `~/.pi/agent/extensions/baton-context.ts` 与 `~/.omp/agent/extensions/baton-context.ts`。安装时固定本仓库的脚本路径和 Python 可执行文件；若检测到 `~/.config/memory-service/bin/client-exec`，自动将其包装在命令最前以注入受保护的 `BATON_MEMORY_*` 环境（可用 `--client-exec <路径>` 指定或 `--no-wrapper` 跳过）。仓库、解释器或包装器变更后可用 `--force` 备份并刷新；默认相同安装为 no-op，不覆盖内容不同的已有文件或 symlink 目标。
 
 PI 已安装版本的扩展文档支持该全局自动发现目录；OMP 使用其全局 agent 扩展目录。重启对应 Agent 加载；PI 也可用 `/reload`。不启动 Agent 或模型来完成安装。
 

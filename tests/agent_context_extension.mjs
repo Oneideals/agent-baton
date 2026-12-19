@@ -152,3 +152,33 @@ test('subagent and OMP revive do not run recall or modify prompt', async () => {
     assert.equal(handlers.get('context')({messages:[]}, ctx('hang','sub',{agent:{kind:'sub'}})), undefined);
   });
 });
+
+test('extension spawns via WRAPPER when configured and executes python -I script', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'baton-wrapper-'));
+  try {
+    const script = join(dir, 'reader.mjs');
+    await writeFile(script, `
+      let input = ''; for await (const chunk of process.stdin) input += chunk;
+      const data = JSON.parse(input);
+      const tool = process.argv[process.argv.indexOf('--tool') + 1];
+      console.log(JSON.stringify({tool, status:'ready', count:1, model_writeback:false,
+        instructions:'WRAPPED_' + process.env.WRAPPER_TOKEN, context:JSON.stringify(data)}));
+    `);
+    const python = join(dir, 'python-stand-in');
+    await writeFile(python, '#!/bin/sh\nexec ' + JSON.stringify(process.execPath) + ' ' + JSON.stringify(script) + ' "$@"\n', {mode:0o700});
+    const wrapper = join(dir, 'client-exec');
+    await writeFile(wrapper, '#!/bin/sh\nexport WRAPPER_TOKEN=ok\nexec "$@"\n', {mode:0o700});
+    let source = await readFile(join(ROOT, 'integrations/agent-context/extension.ts'), 'utf8');
+    assert.ok(source.includes('"__BATON_WRAPPER__"'), 'extension.ts missing __BATON_WRAPPER__ placeholder');
+    source = source.replace('"__BATON_TOOL__"', JSON.stringify('pi'))
+      .replace('"__BATON_PYTHON__"', JSON.stringify(python))
+      .replace('"__BATON_SCRIPT__"', JSON.stringify(script))
+      .replace('"__BATON_WRAPPER__"', JSON.stringify(wrapper));
+    const modPath = join(dir, 'extension.mjs');
+    await writeFile(modPath, source);
+    const mod = await import(pathToFileURL(modPath).href);
+    const snap = await mod.readSnapshot({cwd: 'proj', session_id: 's1'});
+    assert.equal(snap.status, 'ready');
+    assert.equal(snap.instructions, 'WRAPPED_ok');
+  } finally { await rm(dir, {recursive:true, force:true}); }
+});

@@ -1,10 +1,11 @@
-// Native PI/OMP extension. Render the three JSON literals when installing.
+// Native PI/OMP extension. Render the four JSON literals when installing.
 // Only Node built-ins; no MCP calls, model calls, persisted messages or writes.
 import { spawn } from "node:child_process";
 
 const TOOL = "__BATON_TOOL__";
 const PYTHON = "__BATON_PYTHON__";
 const SCRIPT = "__BATON_SCRIPT__";
+const WRAPPER = "__BATON_WRAPPER__";
 const TYPE = "agent-baton/startup-context/v1";
 const LIMIT = 65536;
 
@@ -18,7 +19,10 @@ export function readSnapshot(payload, timeoutMs = 2500) {
       resolve(value);
     };
     try {
-      child = spawn(PYTHON, ["-I", SCRIPT, "--tool", TOOL], {
+      const hasWrapper = Boolean(WRAPPER) && !WRAPPER.startsWith("__");
+      const cmd = hasWrapper ? WRAPPER : PYTHON;
+      const args = hasWrapper ? [PYTHON, "-I", SCRIPT, "--tool", TOOL] : ["-I", SCRIPT, "--tool", TOOL];
+      child = spawn(cmd, args, {
         stdio: ["pipe", "pipe", "ignore"],
       });
       timer = setTimeout(() => { child.kill("SIGKILL"); finish(null); }, timeoutMs);
