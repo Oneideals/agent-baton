@@ -405,6 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
     scope.add_argument("--user", action="store_true")
     scope.add_argument("--project", action="store_true")
     x.add_argument("--skills", action="store_true", help="also symlink baton-handoff and baton-resume slash skills")
+    x.add_argument("--extensions", action="store_true", help="also install/sync pi and omp startup context extensions")
     x.add_argument("--force", action="store_true", help="replace existing files after creating .bak backups")
 
     x = sub.add_parser("status")
@@ -741,8 +742,15 @@ def main(argv: List[str] = None) -> int:
             print(f"registered: {root}")
         elif args.command == "install":
             if args.user:
-                result = st.install_user(HERE.parent, force=args.force, include_skills=args.skills)
+                result = st.install_user(
+                    HERE.parent,
+                    force=args.force,
+                    include_skills=args.skills,
+                    include_extensions=args.extensions,
+                )
             else:
+                if args.extensions:
+                    raise ValueError("--extensions is only supported with --user")
                 result = st.install_project(pathlib.Path("."), HERE.parent, force=args.force, include_skills=args.skills)
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "unregister":

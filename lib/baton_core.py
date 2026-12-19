@@ -5519,6 +5519,77 @@ class Store:
             return []
         return sorted(p for p in sdir.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
 
+    @staticmethod
+    def _user_skill_dirs(home: pathlib.Path, *, include_default_agents: bool = True) -> List[pathlib.Path]:
+        candidates: List[pathlib.Path] = []
+        if include_default_agents or (home / ".agents").is_dir():
+            candidates.append(home / ".agents" / "skills")
+        for agent_root, rel in (
+            (home / ".claude", "skills"),
+            (home / ".codex", "skills"),
+            (home / ".gemini" / "config", "skills"),
+            (home / ".gemini" / "antigravity-cli", "skills"),
+            (home / ".pi" / "agent", "skills"),
+            (home / ".omp", "skills"),
+        ):
+            if agent_root.is_dir():
+                candidates.append(agent_root / rel)
+        seen = set()
+        out: List[pathlib.Path] = []
+        for d in candidates:
+            try:
+                key = d.resolve()
+            except OSError:
+                key = d
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(d)
+        return out
+
+    def _stale_skill_symlinks(
+        self,
+        source_root: pathlib.Path,
+        skill_dirs: Iterable[pathlib.Path],
+    ) -> List[pathlib.Path]:
+        skills_root = source_root / "template" / "skills"
+        valid_names = {p.name for p in self._skill_sources(source_root)}
+        root_candidates = {os.path.normpath(str(skills_root.absolute()))}
+        try:
+            root_candidates.add(os.path.normpath(str(skills_root.resolve())))
+        except OSError:
+            pass
+        stale: List[pathlib.Path] = []
+        for base_dir in skill_dirs:
+            if not base_dir.is_dir():
+                continue
+            try:
+                entries = sorted(base_dir.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_symlink():
+                    continue
+                try:
+                    raw = os.readlink(entry)
+                except OSError:
+                    continue
+                target = pathlib.Path(os.path.normpath(os.path.join(str(entry.parent), raw)))
+                parents = {os.path.normpath(str(target.parent))}
+                try:
+                    parents.add(os.path.normpath(str(target.parent.resolve())))
+                except OSError:
+                    pass
+                if not (parents & root_candidates):
+                    continue
+                if (
+                    entry.name not in valid_names
+                    or target.name not in valid_names
+                    or not (entry / "SKILL.md").is_file()
+                ):
+                    stale.append(entry)
+        return stale
+
     def _install_skills_to_dirs(
         self,
         source_root: pathlib.Path,
@@ -5684,6 +5755,7 @@ class Store:
         force: bool = False,
         *,
         include_skills: bool = False,
+        include_extensions: bool = False,
     ) -> Dict[str, Any]:
         home = pathlib.Path.home()
         changes = []
@@ -5725,18 +5797,28 @@ class Store:
         ch_action = self._install_codex_hooks_json(codex_hooks_json, hooks_dir, session_ctx_dst, force=force)
         changes.append({"path": str(codex_hooks_json), "action": ch_action})
         if include_skills:
-            skill_dirs = [home / ".agents" / "skills"]
-            for agent_root, rel in (
-                (home / ".claude", "skills"),
-                (home / ".codex", "skills"),
-                (home / ".gemini" / "config", "skills"),
-                (home / ".gemini" / "antigravity-cli", "skills"),
-                (home / ".pi" / "agent", "skills"),
-                (home / ".omp", "skills"),
-            ):
-                if agent_root.is_dir():
-                    skill_dirs.append(agent_root / rel)
+            skill_dirs = self._user_skill_dirs(home, include_default_agents=True)
+            for stale in self._stale_skill_symlinks(source_root, skill_dirs):
+                stale.unlink()
+                changes.append({"path": str(stale), "action": "removed_stale"})
             changes.extend(self._install_skills_to_dirs(source_root, skill_dirs, force=force))
+        if include_extensions:
+            installer_path = source_root / "scripts" / "install_agent_context.py"
+            if installer_path.is_file():
+                import importlib.util
+                import sys as _sys
+                spec = importlib.util.spec_from_file_location("baton_install_agent_context", str(installer_path))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    for tool in ("pi", "omp"):
+                        if (home / f".{tool}" / "agent").is_dir():
+                            res = mod.install(tool, home, _sys.executable, force=force)
+                            changes.append({
+                                "path": res["path"],
+                                "action": res["status"],
+                                "client_exec": res.get("client_exec"),
+                            })
         return {"scope": "user", "force": force, "changes": changes}
 
     def _sync_project_hooks_and_gitignore(
@@ -6234,6 +6316,12 @@ class Store:
             action = self._repair_cli_symlink(cli_src, cli_target, warnings)
             if action:
                 fixed.append(action)
+        for stale in self._stale_skill_symlinks(
+            src_root,
+            self._user_skill_dirs(pathlib.Path.home(), include_default_agents=False),
+        ):
+            stale.unlink()
+            fixed.append(f"removed_stale_skill:{stale.name}")
         try:
             root = self.project_root(project)
         except (ValueError, FileNotFoundError):
@@ -6455,6 +6543,17 @@ class Store:
                 "Codex SessionStart hook (session-context.sh) is missing from ~/.codex/hooks.json; "
                 "run `baton install --user --force` to repair it"
             )
+        if (home / ".gemini" / "antigravity-cli").is_dir():
+            agy_hooks = home / ".gemini" / "config" / "hooks.json"
+            try:
+                agy_text = agy_hooks.read_text(encoding="utf-8", errors="replace") if agy_hooks.exists() else ""
+            except OSError:
+                agy_text = ""
+            if "antigravity-baton-hook.py" not in agy_text:
+                notes.append(
+                    "Antigravity Baton hook (antigravity-baton-hook.py) is missing from ~/.gemini/config/hooks.json; "
+                    "run `baton install-hooks --antigravity` to register it"
+                )
         return notes
 
     def _has_recent_baton_activity(self, cutoff: dt.datetime) -> bool:
@@ -6568,6 +6667,64 @@ class Store:
                         "(see baton-memory skill writing-rules.md)"
                     )
         notes.extend(self.host_hook_warnings())
+        source_root = pathlib.Path(__file__).resolve().parents[1]
+        home = pathlib.Path.home()
+        skill_dirs = self._user_skill_dirs(home, include_default_agents=False)
+        for stale in self._stale_skill_symlinks(source_root, skill_dirs):
+            notes.append(
+                f"stale/dangling bundled skill symlink {stale} (points into template/skills); "
+                "run `baton install --user --skills` or `baton doctor --fix` to remove"
+            )
+        bundled_names = [p.name for p in self._skill_sources(source_root)]
+        for sdir in skill_dirs:
+            missing = [
+                name for name in bundled_names
+                if not (sdir / name / "SKILL.md").is_file()
+            ]
+            if missing:
+                notes.append(
+                    f"missing Baton skill(s) in {sdir}: {', '.join(missing)}; "
+                    "run `baton install --user --skills`"
+                )
+        wrapper_path = home / ".config" / "memory-service" / "bin" / "client-exec"
+        wrapper_exe = str(wrapper_path) if wrapper_path.is_file() and os.access(wrapper_path, os.X_OK) else None
+        for tool in ("pi", "omp"):
+            agent_dir = home / f".{tool}" / "agent"
+            if not agent_dir.is_dir():
+                continue
+            ext = agent_dir / "extensions" / "baton-context.ts"
+            if not ext.exists():
+                notes.append(
+                    f"{tool} startup context extension missing ({ext}); "
+                    "run `baton install --user --extensions`"
+                )
+                continue
+            if not ext.is_file() or ext.is_symlink():
+                continue
+            try:
+                ext_text = ext.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "baton_agent_context.py" not in ext_text:
+                continue
+            match = re.search(r'^const WRAPPER = ("(?:\\.|[^"\\])*");', ext_text, re.M)
+            installed_wrapper = None
+            if match:
+                try:
+                    val = json.loads(match.group(1))
+                    installed_wrapper = val if isinstance(val, str) and val else None
+                except ValueError:
+                    installed_wrapper = None
+            if wrapper_exe and installed_wrapper != wrapper_exe:
+                notes.append(
+                    f"{tool} startup context extension ({ext}) does not use client-exec ({wrapper_exe}); "
+                    "run `baton install --user --extensions --force` to upgrade"
+                )
+            elif not match:
+                notes.append(
+                    f"{tool} startup context extension ({ext}) predates client-exec wrapper support; "
+                    "run `baton install --user --extensions --force` to upgrade"
+                )
         return notes
 
     def doctor(self) -> List[str]:

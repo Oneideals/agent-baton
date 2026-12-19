@@ -592,6 +592,41 @@ class AgentContextTests(unittest.TestCase):
                                 cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_doctor_warnings_reports_cross_tool_drift_without_modifying_files(self):
+        claude_skills = self.home / ".claude" / "skills"
+        claude_skills.mkdir(parents=True, exist_ok=True)
+        stale_link = claude_skills / "baton-removed"
+        stale_link.symlink_to(ROOT / "template" / "skills" / "baton-removed")
+
+        (self.home / ".gemini" / "antigravity-cli").mkdir(parents=True, exist_ok=True)
+
+        wrapper = self.home / ".config" / "memory-service" / "bin" / "client-exec"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+
+        pi_ext = self.home / ".pi" / "agent" / "extensions" / "baton-context.ts"
+        pi_ext.parent.mkdir(parents=True, exist_ok=True)
+        pi_ext.write_text('const TOOL = "pi";\nconst SCRIPT = "baton_agent_context.py";\n', encoding="utf-8")
+        before_pi = pi_ext.read_text(encoding="utf-8")
+
+        (self.home / ".omp" / "agent").mkdir(parents=True, exist_ok=True)
+
+        store = Store(self.root)
+        with mock.patch.object(Path, "home", return_value=self.home):
+            notes = store.doctor_warnings()
+
+        joined = "\n".join(notes)
+        self.assertIn("baton-removed", joined)
+        self.assertIn("missing Baton skill", joined)
+        self.assertIn("pi startup context extension", joined)
+        self.assertIn("client-exec", joined)
+        self.assertIn("omp startup context extension missing", joined)
+        self.assertIn("Antigravity Baton hook", joined)
+        self.assertTrue(stale_link.is_symlink())
+        self.assertEqual(pi_ext.read_text(encoding="utf-8"), before_pi)
+        self.assertFalse((self.home / ".gemini" / "config" / "hooks.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -234,6 +234,97 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-memory").is_symlink())
         self.assertTrue((self.repo / ".agents" / "skills" / "baton-handoff.bak").is_dir())
 
+    def test_install_user_with_skills_cleans_stale_baton_symlink_and_deduplicates_skill_dirs(self):
+        cfg_skills = self.home / ".gemini" / "config" / "skills"
+        cfg_skills.mkdir(parents=True, exist_ok=True)
+        agy_dir = self.home / ".gemini" / "antigravity-cli"
+        agy_dir.mkdir(parents=True, exist_ok=True)
+        (agy_dir / "skills").symlink_to(cfg_skills)
+
+        claude_skills = self.home / ".claude" / "skills"
+        claude_skills.mkdir(parents=True, exist_ok=True)
+        stale_link = claude_skills / "baton-removed"
+        stale_link.symlink_to(ROOT / "template" / "skills" / "baton-removed")
+
+        foreign_dir = self.home / "custom-skill"
+        foreign_dir.mkdir(parents=True, exist_ok=True)
+        (foreign_dir / "SKILL.md").write_text("---\nname: custom-skill\n---\n", encoding="utf-8")
+        foreign_link = claude_skills / "custom-skill"
+        foreign_link.symlink_to(foreign_dir)
+
+        r = self.run_cli("install", "--user", "--skills")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertFalse(stale_link.is_symlink() or stale_link.exists())
+        self.assertTrue(foreign_link.is_symlink())
+        self.assertTrue((agy_dir / "skills").is_symlink())
+        self.assertEqual((agy_dir / "skills").resolve(), cfg_skills.resolve())
+        self.assertTrue((cfg_skills / "baton-memory").is_symlink())
+        skill_paths = [
+            pathlib.Path(c["path"]) for c in payload["changes"]
+            if c.get("action") in ("linked", "unchanged") and "skills" in c["path"]
+        ]
+        resolved_paths = [str(p.parent.resolve() / p.name) for p in skill_paths]
+        self.assertEqual(len(resolved_paths), len(set(resolved_paths)), resolved_paths)
+        self.assertTrue(any(c.get("action") == "removed_stale" and c["path"] == str(stale_link) for c in payload["changes"]))
+
+    def test_install_user_with_extensions_installs_and_upgrades_pi_omp(self):
+        home = self.home.resolve()
+        env = dict(self.env, HOME=str(home), AGENT_BATON_HOME=str(home / ".agent-baton"))
+        for tool in ("pi", "omp"):
+            (home / f".{tool}" / "agent").mkdir(parents=True, exist_ok=True)
+        wrapper = home / ".config" / "memory-service" / "bin" / "client-exec"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+
+        def run_resolved(*args):
+            return subprocess.run(
+                [str(BATON), *args], cwd=self.repo, env=env,
+                capture_output=True, text=True,
+            )
+
+        r = run_resolved("install", "--user", "--extensions")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        payload = json.loads(r.stdout)
+        for tool in ("pi", "omp"):
+            ext = home / f".{tool}" / "agent" / "extensions" / "baton-context.ts"
+            self.assertTrue(ext.is_file(), f"missing {ext}")
+            self.assertIn(json.dumps(str(wrapper)), ext.read_text(encoding="utf-8"))
+        self.assertFalse((home / ".claude").exists())
+        self.assertTrue(any(c.get("action") == "installed" and "baton-context.ts" in c["path"] for c in payload["changes"]))
+
+        pi_ext = home / ".pi" / "agent" / "extensions" / "baton-context.ts"
+        pi_ext.write_text("// old version\n", encoding="utf-8")
+        denied = run_resolved("install", "--user", "--extensions")
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("existing extension differs", denied.stderr)
+
+        forced = run_resolved("install", "--user", "--extensions", "--force")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertIn(json.dumps(str(wrapper)), pi_ext.read_text(encoding="utf-8"))
+        self.assertTrue((pi_ext.with_name(pi_ext.name + ".bak")).is_file())
+
+    def test_doctor_fix_removes_stale_skill_symlink_and_is_idempotent(self):
+        codex_skills = self.home / ".codex" / "skills"
+        codex_skills.mkdir(parents=True, exist_ok=True)
+        stale_link = codex_skills / "baton-old"
+        stale_link.symlink_to(ROOT / "template" / "skills" / "baton-old")
+        foreign_target = self.home / "foreign-skill"
+        foreign_target.mkdir(parents=True, exist_ok=True)
+        foreign_link = codex_skills / "foreign-skill"
+        foreign_link.symlink_to(foreign_target)
+
+        first = self.run_cli("doctor", "--fix", "--json")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertFalse(stale_link.is_symlink() or stale_link.exists())
+        self.assertTrue(foreign_link.is_symlink())
+        self.assertIn("removed_stale_skill:baton-old", json.loads(first.stdout)["fixed"])
+
+        second = self.run_cli("doctor", "--fix", "--json")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout)["fixed"], [])
+
 
 class AgentsRouterTests(unittest.TestCase):
     def test_agents_template_is_a_compact_router(self):
